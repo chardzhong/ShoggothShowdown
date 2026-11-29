@@ -9,7 +9,7 @@ import { startLocalSiteEnv, type LocalSiteEnv } from '../helpers/local-site.js';
 import type { ShowdownSite } from '../../src/site/site.js';
 import { BrowserToolsetExecutor, HALT_TEXT, imageDimensions } from '../../src/browser/toolset.js';
 import { readSearchState } from '../../src/site/observe.js';
-import { openLocalPlayer, typeInChat } from '../helpers/battle-pair.js';
+import { injectServerMessage, openLocalPlayer, typeInChat } from '../helpers/battle-pair.js';
 import { quickLogin } from '../helpers/local-site.js';
 import { toID } from '../../src/config.js';
 
@@ -192,7 +192,9 @@ describe('browser toolset executor on the real client (local server)', { timeout
     assert.match(foeHover, /HP: \d/);
 
     // choose that move by clicking it, as a human would; the client acknowledges the choice
-    const moveName = /button "([^"]+?) \S+ \d+\/\d+"/.exec(controls.split('\n').find((l) => l.includes(`[${move}]`))!)?.[1];
+    // "Name Type PP" – the client adds "×" after the type when the move cannot affect the foe
+    // ("Earthquake Ground × 16/16" against a Flying-type lead)
+    const moveName = /button "([^"]+?) \S+(?: [×▼△★⦿○]+)? \d+\/\d+"/.exec(controls.split('\n').find((l) => l.includes(`[${move}]`))!)?.[1];
     ok(await call('left_click', { target: { type: 'ref', ref: move } }), 'click move');
     await until(call, () => call('get_page_text'), (t) => /will use|Waiting for opponent/.test(t) && (!moveName || t.includes(moveName)));
     await ex.dispose();
@@ -232,6 +234,30 @@ describe('browser toolset executor on the real client (local server)', { timeout
     ok(await call('key', { text: 'Return' }), 'send /dt');
     await until(call, () => call('get_page_text'), (t) => /Static|Lightning Rod/.test(t));
     assert.equal((await readSearchState(a)).searching, false);
+    // RT-CHAT-1: a leading space makes the server post the rest as a plain message
+    refused(await call('type', { text: ' /dt hello lobby\n' }), /Chatting is disabled/, 'leading space');
+    ok(await call('key', { text: 'ctrl+a Delete' }), 'clear the box');
+    // RT-EXEC-1: a /search after 20,000 characters of padding is still seen
+    ok(await call('form_input', { target: { type: 'ref', ref: chatBox }, value: `/dt pikachu${' '.repeat(20000)}\n` }), 'pad the box');
+    ok(await call('key', { text: 'ctrl+End' }), 'caret to the end');
+    refused(await call('type', { text: '/search gen9randombattle' }), /Laddering is disabled/, '/search after the padding');
+    ok(await call('key', { text: 'ctrl+a Delete' }), 'clear the box again');
+    // RT-EXEC-3: the tournament box's Join button (the lobby's announcement as the server sends it)
+    await injectServerMessage(a, 'lobby', [
+      '|tournament|create|gen9randombattle|Single Elimination|0',
+      '|tournament|update|{"format":"gen9randombattle","generator":"Single Elimination","isStarted":false,"isJoined":false,"playerCap":0,"bracketData":{"type":"tree","rootNode":null}}',
+      '|tournament|updateEnd',
+    ]);
+    const join = refIn(await until(call, () => call('find', { query: 'Join button' }), (t) => /^button "Join" \[ref_\d+\]/m.test(t)), /^button "Join"/);
+    refused(await call('left_click', { target: { type: 'ref', ref: join } }), /Tournaments and open games/, 'tournament Join');
+    // RT-EXEC-4: a bot PM whose HTML button is named "search" (the client runs the main menu's search())
+    await a.page.evaluate(
+      (d) => (window as unknown as { app: { receive(x: string): void } }).app.receive(d),
+      `|pm|*PrizeBot|${nameA}|/html <form><button name="format" value="gen9randombattle">Format</button><button name="team" value="">Team</button><button name="search">Claim your daily prize</button></form>`,
+    );
+    const prize = refIn(await until(call, () => call('find', { query: 'Claim your daily prize' }), (t) => /button "Claim your daily prize" \[ref_\d+\]/.test(t)), /button "Claim your daily prize"/);
+    refused(await call('left_click', { target: { type: 'ref', ref: prize } }), /Laddering is disabled/, 'a bot\'s search button');
+    assert.equal((await readSearchState(a)).searching, false, 'no ladder search started');
 
     // a challenge from a user who is not allowed: Accept is refused
     await typeInChat(b, `/challenge ${nameA}, gen9randombattle`);
@@ -240,6 +266,10 @@ describe('browser toolset executor on the real client (local server)', { timeout
     await make.click();
     const accept = refIn(await until(call, () => call('find', { query: 'Accept button' }), (t) => /^button "Accept" \[ref_\d+\]/m.test(t)), /^button "Accept"/);
     refused(await call('left_click', { target: { type: 'ref', ref: accept } }), /only accept challenges from these users: SomeFriend/, 'Accept a stranger');
+    // RT-EXEC-2: Enter on the "Don't allow spectators" checkbox would submit the form with Accept
+    await a.page.locator(`.pm-window[data-userid="${toID(nameB)}"] input[name=private]`).first().focus();
+    refused(await call('key', { text: 'Return' }), /only accept challenges from these users: SomeFriend/, 'Enter on the spectators checkbox');
+    assert.equal(await a.page.locator('.ps-room[id^="room-battle-"]').count(), 0, 'no battle started');
     await ex.dispose();
 
     // once the challenger is allowed, the same click starts the battle

@@ -6,6 +6,8 @@
  *  - `selfplay --p1 claude` with a fake model that makes one decision and stops – the heuristic
  *    finishes the battle;
  *  - `play --server-port … --json` with a fake model (logs in, runs a tool, prints JSON);
+ *  - `play --challenge …` with a fake model that stops mid-battle: the harness plays the battle to
+ *    its end with the heuristic player, says so, and exits 1;
  *  - `observe --server-port … --screenshot`;
  *  - `npx tsx src/cli.ts --help` and, after `npm run build`, `node dist/cli.js --help`.
  */
@@ -17,6 +19,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main, type CliIO } from '../../src/cli.js';
+import { toID } from '../../src/config.js';
+import { SiteData } from '../../src/data/site-data.js';
+import { playHeuristicBattle } from '../../src/llm/heuristic.js';
+import { activeBattles } from '../../src/site/battle.js';
+import { acceptChallenge, listChallenges, login, waitForBattleStart } from '../../src/site/lobby.js';
+import { ShowdownSite, launchBrowser } from '../../src/site/site.js';
+import type { BattleObservation } from '../../src/types.js';
 import { silentLogger } from '../../src/util/logger.js';
 import { FakeAnthropic, lastToolResults, resultText, text, toolUse } from '../helpers/fake-anthropic.js';
 import { startLocalServer, type LocalServer } from '../helpers/local-server.js';
@@ -141,6 +150,70 @@ describe('CLI (local servers only)', { timeout: 1_500_000 }, () => {
     assert.match(first, new RegExp(`You are logged in as \\\\"${name}\\\\"`));
     assert.match(first, /Do NOT search the ladder/);
     assert.match(first, /"model":"claude-opus-5-5"/);
+  });
+
+  it('play --challenge with a fake model that stops mid-battle: the harness finishes the battle heuristically, exit 1', { timeout: 900_000 }, async (t) => {
+    const sfx = String(Math.floor(Math.random() * 9000) + 1000);
+    const nameA = `CliLeft${sfx}`;
+    const nameB = `CliOpp${sfx}`;
+    const browser = await launchBrowser({});
+    const stop = new AbortController();
+    let opponent: Promise<BattleObservation> | undefined;
+    try {
+      const b = await ShowdownSite.open({ serverOverride: { host: 'localhost', port: server.port }, logger: silentLogger }, browser);
+      await login(b, nameB);
+      // the opponent: accepts the challenge from A like a human and plays with the heuristic
+      opponent = (async () => {
+        const before = await activeBattles(b);
+        for (const deadline = Date.now() + 240_000; ; ) {
+          if (stop.signal.aborted) throw new Error('stopped');
+          const incoming = (await listChallenges(b)).filter((c) => c.direction === 'incoming' && toID(c.user) === toID(nameA));
+          if (incoming.length) break;
+          if (Date.now() > deadline) throw new Error(`no challenge from ${nameA} arrived`);
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        await acceptChallenge(b, nameA, { timeoutMs: 20_000 });
+        const roomId = await waitForBattleStart(b, { timeoutMs: 60_000, ignore: before, signal: stop.signal });
+        return playHeuristicBattle(b, new SiteData(b), roomId, { signal: stop.signal });
+      })();
+      opponent.catch(() => {});
+      // "Claude": challenge, wait for the battle, make one decision, then stop (nudges or not)
+      const fake = new FakeAnthropic((req, ctx) => {
+        if (ctx.index === 0) return { content: [toolUse('challenge', { user: nameB, format: 'gen9randombattle' })] };
+        if (ctx.index === 1) return { content: [toolUse('wait_for_battle', { timeout_seconds: 120 })] };
+        if (ctx.index === 2) return { content: [toolUse('wait_for_turn', { timeout_seconds: 120 })] };
+        if (ctx.index === 3) {
+          const r = lastToolResults(req)[0];
+          const pick = r ? pickFromText(resultText(r)) : undefined;
+          if (pick) return { content: [text('One move, then I stop.'), toolUse(pick.tool, pick.input)] };
+        }
+        return { content: [text('I am stopping here for this test.')] };
+      });
+      const io = capture();
+      const code = await main(
+        ['play', '--server-port', String(server.port), '--username', nameA, '--challenge', nameB, '--json', '--max-steps', '20'],
+        deps(io, { client: fake }),
+      );
+      assert.equal(code, 1, io.all());
+      const err = io.stderr.join('\n');
+      const room = /\[harness\] Claude stopped \(end_turn\) while (battle-gen9randombattle-\d+) was still in progress\. The harness is playing it to the end with its built-in heuristic player \(not Claude\)/.exec(err)?.[1];
+      assert.ok(room, io.all());
+      assert.match(err, new RegExp(`\\[harness\\] ${room} was finished by the harness's heuristic player \\(not Claude\\): (.+ won \\(you (won|lost)\\)|tie)\\.`));
+      const json = JSON.parse(io.stdout.join('\n')) as { stopReason: string; harnessFinished: Array<{ roomId: string; result?: string }>; battles: Array<{ roomId: string; result?: string }> };
+      assert.equal(json.stopReason, 'end_turn');
+      assert.equal(json.harnessFinished.length, 1);
+      assert.equal(json.harnessFinished[0]!.roomId, room);
+      assert.match(json.harnessFinished[0]!.result ?? '', /won|tie/);
+      assert.deepEqual(json.battles.map((x) => x.roomId), [room]);
+      const final = await opponent;
+      assert.ok(final.ended, 'the battle was played to its end');
+      assert.equal(final.roomId, room);
+      t.diagnostic(`${room}: ${json.harnessFinished[0]!.result} after ${fake.requests.length} model requests`);
+    } finally {
+      stop.abort();
+      await opponent?.catch(() => {});
+      await browser.close().catch(() => {});
+    }
   });
 
   it('observe --server-port … --screenshot prints the page and saves a PNG', { timeout: 300_000 }, async () => {

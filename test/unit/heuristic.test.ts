@@ -1,13 +1,16 @@
 /**
  * Heuristic policy on synthetic battle observations, with a stub SiteData (dex entries +
- * the real gen 9 type chart captured from the client).
+ * the real gen 9 type chart captured from the client); playHeuristicBattle on a fixture page.
  */
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import type { Browser, Page } from 'playwright';
 import { toID } from '../../src/config.js';
 import { DexNotFoundError, type DexMoveData, type DexSpeciesData, type SiteData, type StatId, type TypeChartData } from '../../src/data/site-data.js';
-import { decideHeuristic, fallbackDecision, learnOwnSpecies, speciesFromTooltip, withOwnSpecies } from '../../src/llm/heuristic.js';
+import { decideHeuristic, fallbackDecision, learnOwnSpecies, playHeuristicBattle, speciesFromTooltip, withOwnSpecies } from '../../src/llm/heuristic.js';
+import { installEvalShim, launchBrowser, resolveSiteOptions, type ShowdownSite } from '../../src/site/site.js';
+import { silentLogger } from '../../src/util/logger.js';
 import type { BattleObservation, ControlsState, GimmickToggleView, MoveButtonView, SwitchButtonView, TeamIconView } from '../../src/types.js';
 
 const chart = JSON.parse(readFileSync(new URL('../fixtures/data/typechart-gen9.json', import.meta.url), 'utf8')) as TypeChartData;
@@ -497,5 +500,93 @@ describe('heuristic: review regressions', () => {
     await decideHeuristic(unknown, data);
     await decideHeuristic(unknown, data);
     assert.equal(calls.xyzzy, 1, 'not-found answers are cached');
+  });
+
+  it('heur-7: no optional switch while the client warns "You might be trapped" (unrevealed Shadow Tag, Arena Trap…)', async () => {
+    const warned = (o: BattleObservation): BattleObservation => ({
+      ...o,
+      controls: { ...o.controls, statusText: "You might be trapped, so you won't be able to cancel a switch!" },
+    });
+    // outmatched: without the warning it switches to Skarmory (see above) – with it, it fights
+    const d = await decideHeuristic(warned(buildObs({ me: 'Pikachu', foe: 'Garchomp', moves: ['Thunderbolt', 'Volt Switch', 'Quick Attack'], switches: TEAM })), stubData());
+    assert.deepEqual([d?.action, d?.choice], ['move', 'Quick Attack'], d?.reason);
+    // no move does anything: a move with some effect rather than a switch that may be refused…
+    const moves = ['Thunderbolt', 'Volt Switch', 'Thunder Wave', 'Substitute'];
+    const team = [{ name: 'Pikachu', active: true }, { name: 'Blissey' }];
+    const sub = await decideHeuristic(warned(buildObs({ me: 'Pikachu', meHp: 50, foe: 'Piloswine', moves, switches: team })), stubData());
+    assert.deepEqual([sub?.action, sub?.choice], ['move', 'Substitute'], sub?.reason);
+    // …but when every move is futile, try the switch anyway
+    const futile = await decideHeuristic(warned(buildObs({ me: 'Pikachu', meHp: 20, foe: 'Piloswine', moves, switches: team })), stubData());
+    assert.deepEqual([futile?.action, futile?.choice], ['switch', 'Blissey'], futile?.reason);
+  });
+});
+
+describe('heuristic: playing a battle in a page (real Chromium, fixture page)', () => {
+  let browser: Browser;
+  let page: Page;
+  let site: ShowdownSite;
+  before(async () => {
+    browser = await launchBrowser({ proxy: null });
+    page = await browser.newPage();
+    await installEvalShim(page);
+    const options = resolveSiteOptions({ proxy: null });
+    site = { page, logger: silentLogger, options, clientUrl: options.clientUrl } as unknown as ShowdownSite;
+  });
+  after(async () => {
+    await browser?.close();
+  });
+
+  it('a late "[Invalid choice]" (after the choice was shown as made) is answered with another choice, not by giving up (T3)', { timeout: 60_000 }, async () => {
+    const roomId = 'battle-gen9randombattle-507';
+    const html = readFileSync(new URL('../fixtures/battle/singles-waiting.html', import.meta.url), 'utf8');
+    await page.setContent(
+      `<html><body>${html}<script>
+        // like the client: a move click shows "Waiting for opponent... [Cancel]", Cancel brings the moves back;
+        // the second move played makes the server start turn 2
+        const controls = () => document.querySelector('.battle-controls .controls');
+        const waitingHtml = controls().innerHTML;
+        const move = (i, name, type) => '<button name="chooseMove" value="' + i + '" class="movebutton" data-move="' + name + '">' + name + '<br><small class="type">' + type + '</small> <small class="pp">16/16</small></button>';
+        const moveMenu = '<div class="whatdo">What will <strong>Quagsire</strong> do?</div><div class="movemenu">' + move(1, 'Earthquake', 'Ground') + move(2, 'Surf', 'Water') + '</div>';
+        controls().innerHTML = moveMenu;
+        window.__moves = [];
+        document.addEventListener('click', (e) => {
+          const b = e.target.closest('button');
+          if (!b) return;
+          if (b.name === 'undoChoice') controls().innerHTML = moveMenu;
+          if (b.name !== 'chooseMove') return;
+          window.__moves.push(b.dataset.move);
+          if (window.__moves.length === 1) { controls().innerHTML = waitingHtml.replace('Earthquake', b.dataset.move); return; }
+          const h2 = document.createElement('h2');
+          h2.className = 'battle-history';
+          h2.textContent = 'Turn 2';
+          document.querySelector('#room-${roomId} .battle-log .inner').appendChild(h2);
+          document.querySelector('#room-${roomId} .battle .turn').textContent = 'Turn 2';
+          controls().innerHTML = moveMenu;
+        }, true);
+      </script></body></html>`,
+      { waitUntil: 'domcontentloaded' },
+    );
+    const moves = () => page.evaluate(() => (window as unknown as { __moves: string[] }).__moves);
+    // no dex data: the heuristic falls back to the first usable move
+    const data = { entry: async () => undefined, typeChart: async () => { throw new Error('no type chart'); } } as unknown as SiteData;
+    const log: string[] = [];
+    const playing = playHeuristicBattle(site, data, roomId, { maxDecisions: 2, onDecision: (t) => log.push(t) });
+    // the first choice registers; then the server's rejection arrives (server lag)
+    for (let i = 0; i < 100 && (await moves()).length < 1; i++) await new Promise((r) => setTimeout(r, 100));
+    // …after chooseMove stopped watching for one (700 ms), while waitForTurn waits
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.deepEqual(await moves(), ['Earthquake']);
+    await page.evaluate((id) => {
+      const div = document.createElement('div');
+      div.className = 'chat message-error';
+      div.textContent = "[Invalid choice] Can't move: Quagsire's Earthquake is disabled";
+      document.querySelector(`#room-${id} .battle-log .inner`)!.appendChild(div);
+    }, roomId);
+    const final = await playing;
+    assert.deepEqual(await moves(), ['Earthquake', 'Surf'], 'chose again, not the rejected move');
+    assert.equal(final.turn, 2);
+    assert.equal(final.controls.state, 'move');
+    assert.ok(log.some((l) => /^Turn 1: ERROR The server rejected your last choice .*\[Invalid choice\] Can't move/.test(l)), log.join('\n'));
+    assert.ok(log.some((l) => /^Turn 1: Heuristic: Surf \(instead of Earthquake, which the server rejected\)/.test(l)), log.join('\n'));
   });
 });

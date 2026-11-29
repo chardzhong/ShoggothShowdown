@@ -1,13 +1,16 @@
 /**
  * Spawns a local Pokémon Showdown server for development and tests, configured for bots:
- * no login server (`noguestsecurity`), no throttles, bound to 127.0.0.1.
+ * no login server (`noguestsecurity`, and `loginserver` points at an unroutable local URL, so the
+ * server never POSTs replays or user stats to the official login server), no throttles, bound to
+ * 127.0.0.1.
  *
  * The server comes from the `pokemon-showdown` package (a devDependency of this project). It is
  * resolved at runtime so that the rest of ShoggothShowdown works without it; set
  * SHOGGOTH_PS_DIR to use another checkout of the server.
  *
  * The local-test settings are applied in memory by a small preload in the server process (on top
- * of whatever config/config.js says), so an existing config/config.js is never modified; one is
+ * of whatever config/config.js says – a developer's own file, or one an earlier ShoggothShowdown
+ * version wrote, whatever its marker), so an existing config/config.js is never modified; one is
  * only created (as a copy of config-example.js) when the checkout has none. The same preload makes
  * the server exit when the process that started it goes away, even if that process is SIGKILLed.
  *
@@ -46,11 +49,19 @@ const MARKER_PREFIX = '// --- shoggoth local test overrides';
 const MARKER = `${MARKER_PREFIX} v3 ---`;
 
 /**
+ * Where a local server's login-server requests go: the discard port on the loopback interface (an
+ * unroutable local URL: normally nothing listens there, so a request fails at once). The server POSTs `addreplay` (/savereplay), `updateuserstats` and other
+ * actions to Config.loginserver; a local test server must never send those to the official one.
+ */
+export const LOCAL_LOGIN_SERVER = 'http://127.0.0.1:9/';
+
+/**
  * The settings for local bot testing. They are applied over the server's config/config.js in memory,
  * in the server process (the file itself is not changed).
  */
 export const LOCAL_CONFIG_OVERRIDES: Readonly<Record<string, string | number | boolean>> = Object.freeze({
   bindaddress: '127.0.0.1',
+  loginserver: LOCAL_LOGIN_SERVER,
   noguestsecurity: true,
   nothrottle: true,
   subprocesses: 0,

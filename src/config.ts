@@ -11,6 +11,16 @@ export const SITE = {
 } as const;
 
 export const DEFAULT_FORMAT = 'gen9randombattle';
+
+/**
+ * The client's own popups: Popup.show appends them to <body> (modal ones inside a .ps-overlay).
+ * A ".ps-popup" anywhere else is someone's room HTML (anyone who may post HTML can style a box
+ * that way), so it is never read, closed, filled in or clicked as a popup.
+ */
+export const CLIENT_POPUPS = 'body > .ps-popup, body > .ps-overlay > .ps-popup';
+/** CLIENT_POPUPS as one compound selector, to prefix descendant selectors (`${POPUP} button[name=close]`). */
+export const POPUP = `:is(${CLIENT_POPUPS})`;
+
 export const DEFAULT_MODEL = 'claude-opus-5-5';
 
 /** Analytics / ad hosts aborted by default (they are noise for an agent and often blocked by proxies). */

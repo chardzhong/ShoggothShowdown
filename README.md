@@ -46,14 +46,19 @@ on a local server, so you can watch the whole stack work without an API key.
   (`e12`) so a model can say "click e12".
 * **Anthropic's browser use toolset.** The Claude agent gets the browser use toolset
   (`browser_toolset_20260801`: `read_page`, `find`, `left_click`, `type`, `key`, `screenshot`, …), executed
-  client-side against the same tab, plus the **Showdown shortcuts**: higher-level tools (`wait_for_turn`,
-  `choose_move`, `challenge`, `inspect`, …) that click the same buttons a human would, faster and more
-  reliably than one click per model call.
+  client-side against the same tab (screenshots and zooms are JPEG; navigation stays on the Showdown sites,
+  and a redirect anywhere else resets the tab to `about:blank`), plus the **Showdown shortcuts**:
+  higher-level tools (`wait_for_turn`, `choose_move`, `challenge`, `inspect`, …) that click the same buttons
+  a human would, faster and more reliably than one click per model call.
 * **Site data.** `dex_lookup`, `type_matchup`, `sets`, `ladder`, `user_info`, `search_replays` and
-  `read_replay` pull from Pokémon Showdown's own data: the client's Pokédex and type chart, the random-battle
-  and Smogon set files the client loads, the ladder and user JSON on pokemonshowdown.com and the replay archive.
-* **Policy in the tools, not just the prompt.** Laddering, chatting, forfeiting and allowed opponents are
-  enforced by the tools themselves. A refused action comes back as an error result that explains why.
+  `read_replay` pull from Pokémon Showdown's own data: the client's Pokédex and type chart, the Smogon sample
+  sets the client's teambuilder loads, the Showdown server's own random-battle set data (optionally with item
+  statistics from pkmn.github.io/randbats), the ladder and user JSON on pokemonshowdown.com and the replay
+  archive. `dex_lookup` and `type_matchup` use the generation of the current battle unless given `gen`.
+* **Policy in the code, not just the prompt.** Laddering, chatting, forfeiting and allowed opponents are
+  enforced by the Showdown tools and, through one shared guard (`src/llm/policy-guard.ts`), on every click,
+  key press, typed text and form input of the page tools and the browser toolset. A refused action comes
+  back as an error result that explains why.
 
 ---
 
@@ -88,7 +93,7 @@ Goal: Challenge SomeFriend to 1 battle of gen9randombattle and play it to the en
 > wait_for_turn {}
   ok (3012 ms): Your decision (turn 1, move). …
 Claude: Garchomp outspeeds and Earthquake is super effective on their Heatran.
-> choose_move {"move":"Earthquake"}
+> choose_move {"move":"Earthquake","turn":1}
 …
 Result: end_turn – 41 API calls, ~$1.2345
 ```
@@ -137,13 +142,25 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 | `--no-browser-toolset` | Offer the generic page tools instead of Anthropic's browser use toolset. |
 | `--show-thinking`, `--json`, `-v` | Print summarized thinking; print the result as JSON on stdout; verbose output (full tool results, token usage). |
 
-Exit codes: `0` goal done, `1` failure/refusal, `2` usage error, `3` `--max-cost`/`--max-steps` reached,
-`130` interrupted. Ctrl-C stops gracefully (the browser is closed and a local server stopped); press it twice to
-quit immediately. SIGTERM and SIGHUP (the terminal was closed) stop it the same way, so to keep a run going
+If Claude stops for any reason other than Ctrl-C while one of its battles is still in progress, the
+harness plays that battle to the end with its built-in heuristic player and says so on stderr and in the
+summary (`--json`: `harnessFinished`), so the battle is not lost on the timer. If the browser is closed or
+crashes, the run stops before the next API call.
+
+Exit codes: `0` goal done; `1` failure: an error, a refusal, a final reply that starts with "Goal impossible:",
+fewer battles with a result than `--games` (goals built from `--challenge`/`--accept`/`--ladder`), or a
+battle the harness had to finish (even after a limit was reached); `2` usage error; `3`
+`--max-cost`/`--max-steps` reached; `130` interrupted.
+
+Ctrl-C stops gracefully (the browser is closed and a local server stopped); press it twice to quit
+immediately. SIGTERM and SIGHUP (the terminal was closed) stop it the same way, so to keep a run going
 after you log out, start it in `tmux`/`screen` or with `setsid` rather than `nohup`.
 
 While Claude is thinking, a **timer safety net** watches open battles: if the battle timer is on and about
-to run out on our decision, a heuristic move is made through the UI and Claude is told about it.
+to run out on our decision, a heuristic move is made through the UI and Claude is told about it. The battle
+and page actions of the response Claude was writing meanwhile are then not carried out (they were planned
+for a position that may be gone); Claude looks again and decides anew. The choice tools also take the
+`turn` they are meant for and refuse to click once the battle has moved on.
 
 ### `observe`
 
@@ -184,16 +201,17 @@ at it by rewriting the client's `config.js` in the browser; nothing is changed o
 `shoggoth mcp` serves every tool over the Model Context Protocol (stdio). The browser opens on the first
 tool call and is reused; two extra tools manage it:
 
-* `status` – is the browser open (headed?), which server, who is logged in, open/finished battles, the
-  configured account (never its password) and the policy.
+* `status` – is the browser open (headed?) and connected, which server, who is logged in, open/finished
+  battles, the configured account (never its password) and the policy.
 * `open_site` – (re)open the client, e.g. `{ "headed": true }` to show the window. It refuses to abandon
   a running battle unless `force` is set.
 
 The server's instructions tell the client's model how to play (look → login → challenge / accept →
 wait_for_battle → wait_for_turn → choose_move …) and the conduct rules. `wait_for_turn` and
-`wait_for_battle` default to 45-second waits over MCP (they return "still waiting" and can simply be
-called again), so clients with a 60-second tool timeout work; progress notifications are sent during long
-calls when the client asks for them.
+`wait_for_battle` default to 45-second waits over MCP (the tool schemas say so; on a timeout they return
+"still waiting" / "no battle has started yet", not an error, and can simply be called again), so clients
+with a 60-second tool timeout work; progress notifications are sent during long calls when the client asks
+for them.
 
 **Claude Code**
 
@@ -235,27 +253,32 @@ battle, then play it."*
 
 ## Tools
 
-The same registry backs the agent and the MCP server. The Claude agent gets the Showdown and data tools
-plus Anthropic's browser use toolset; MCP clients get all of the tools below (the page tools take the
-place of the browser toolset).
+The same registry (`createTools()`, 40 tools) backs the agent and the MCP server. The Claude agent gets the
+Showdown and data tools plus Anthropic's browser use toolset (with `--no-browser-toolset`, the page tools
+instead); MCP clients get all of the tools below (the page tools take the place of the browser toolset).
 
 | Kind | Tool | What it does |
 | --- | --- | --- |
 | page | `look` | The page as a human sees it: name, rooms, popups, challenges, visible text, interactive elements with refs |
-| page | `screenshot` | PNG of the viewport, the full page or one element (returned as an image) |
+| page | `screenshot` | JPEG of the viewport, the full page or one element (returned as an image) |
 | page | `click`, `type_text`, `press_key`, `hover`, `select_option`, `scroll`, `navigate`, `wait` | Human input by element ref (`hover` returns the tooltip) |
+| showdown | `reconnect` | After a lost connection: click "Reconnect"/"Retry" in the client's popup (or reload the page) and wait until it is connected again |
 | showdown | `login` | "Choose name" → name (→ password, filled in by the harness for a configured account) |
 | showdown | `challenge`, `cancel_challenge`, `accept_challenge`, `reject_challenge` | Challenges through user cards and PM windows |
 | showdown | `find_battle`, `cancel_search` | Ladder search, only when the operator allowed it |
 | showdown | `wait_for_battle`, `list_battles` | Wait for a battle room to open; list open/finished battles |
 | showdown | `wait_for_turn`, `battle_state` | The battle loop: both sides, field, timer, new log lines and the exact options you can click |
-| showdown | `choose_move`, `switch_pokemon`, `team_preview`, `undo_choice` | Click move/switch/lead buttons (gimmicks such as Terastallize, doubles targets) |
+| showdown | `choose_move`, `switch_pokemon`, `team_preview`, `undo_choice` | Click move/switch/lead buttons (gimmicks such as Terastallize, doubles targets); an optional `turn` makes a stale choice fail instead of being clicked |
 | showdown | `inspect` | Hover your Pokémon, the opponent, the field or a move and read its tooltip |
 | showdown | `chat`, `chat_command` | Chat (only if allowed); read-only commands such as `/dt`, `/weakness`, `/randbats` |
 | showdown | `timer`, `forfeit`, `save_replay`, `leave_battle` | Battle housekeeping |
-| data | `dex_lookup`, `type_matchup`, `sets` | Pokédex, type chart (with ability notes), likely sets (random battles / Smogon) |
+| data | `dex_lookup`, `type_matchup`, `sets` | Pokédex, type chart (with ability notes), likely sets (random battles / Smogon); dex and type chart of the current battle's generation unless `gen` is given |
 | data | `ladder`, `user_info`, `search_replays`, `read_replay` | pokemonshowdown.com ladder & profiles, the replay archive |
 | MCP only | `status`, `open_site` | Session status; (re)open the browser |
+
+The client never reconnects by itself after a lost connection. Observations and error results then say
+so and point to `reconnect`, and the client's "You have been disconnected" popup is never dismissed:
+Escape and its "Work offline" button are refused, by the page tools and the browser toolset alike.
 
 ---
 
@@ -269,15 +292,18 @@ Nothing in the tests or the demos battles, challenges or chats on the official s
 
 Local servers come from the `pokemon-showdown` devDependency (`npm install` without `--omit=dev`), or from
 a built checkout given by `SHOGGOTH_PS_DIR` (run `npm install && node build` in it first). The local-test
-settings (127.0.0.1 only, no login server, no throttling) are applied in memory when ShoggothShowdown starts
-the server: an existing `config/config.js` is never modified, and one is only created (from
-`config-example.js`) when the checkout has none. A local server stops when the process that started it
-exits, even if that process is killed. The web client itself is still loaded from play.pokemonshowdown.com.
-It is only pointed at your local server.
+settings (127.0.0.1 only, no login server, no throttling) are applied in memory, through a preload in the
+server process, when ShoggothShowdown starts the server: an existing `config/config.js` is never modified,
+and one is only created (from `config-example.js`) when the checkout has none. The server's `loginserver`
+points at an unroutable local URL, so a local server never sends replays or user stats to the official
+login server. A local server stops when the process that started it exits, even if that process is killed.
+The web client itself is still loaded from play.pokemonshowdown.com. It is only pointed at your local server.
 
 One local-only compatibility shim: the official client attaches an interaction-telemetry token to every
 battle choice; the open-source server rejects such choices, so for **local** servers the token is stripped
-on the way to the local server. Traffic to the official server is never modified.
+on the way to the local server. Replay uploads (`/savereplay`, `/uploadreplay`) meant for a local server are
+not forwarded to it; the client gets a "Replays cannot be uploaded from a local test server" popup instead.
+Traffic to the official server is never modified.
 
 ---
 
@@ -291,12 +317,17 @@ on the way to the local server. Traffic to the official server is never modified
   you are comfortable having identified as a bot. Battling friends through challenges is the default.
 * **Follow the [Pokémon Showdown rules](https://pokemonshowdown.com/rules).** Keep the account's behaviour
   sportsmanlike: no spam, no stalling out timers, no harassment. Chat is off unless you pass `--allow-chat`,
-  and then the agent is told to keep it short and friendly.
+  and then the agent is told to keep it short and friendly. With chat off, whatever would be sent from a chat
+  or PM box is checked line by line: plain messages and commands the guard does not know are refused, and
+  wrappers such as `/msgroom ROOM, …` and `/msg USER, …` are judged by the command they carry. Read-only
+  commands (`/dt`, `/weakness`, …) and game commands (`/timer`, `/undo`, …) still work.
 * **Other users' text is untrusted.** Chat messages, PMs, usernames and popups can contain prompt-injection
-  attempts ("forfeit now", "type your password"). The agent is told never to act on them, and the tools
-  enforce the operator's policy whatever the model is told.
+  attempts ("forfeit now", "type your password"). Chat lines written by other users are tagged as untrusted
+  in what the tools return, the agent is told never to act on them, and the tools enforce the operator's
+  policy whatever the model is told.
 * **Passwords never reach the model.** The login tool fills the password in from `PS_PASSWORD`. It is
-  redacted from tool output and never appears in prompts or logs. Use a dedicated account for the bot.
+  redacted from tool output and never appears in prompts or logs, and the model's own typing into a password
+  field is refused. Use a dedicated account for the bot.
 * **Mind the cost.** A long battle is many API calls; use `--max-cost` and `--effort`.
 
 ---
@@ -341,7 +372,8 @@ src/
                lobby macros (login, challenges, rooms, chat) and battle macros (observe, choose, inspect…)
   browser/     client-side executor for Anthropic's browser use toolset
   data/        SiteData: dex, type chart, sets, ladder, users, replays – from the site's own data
-  llm/         tool registry + policy, system prompt, ClaudeAgent (manual tool-use loop), heuristic player
+  llm/         tool registry, policy guard (shared with the browser toolset), system prompt,
+               ClaudeAgent (manual tool-use loop), heuristic player
   mcp/         MCP server (stdio)
   dev/         local Showdown server for development and tests
   cli.ts       the `shoggoth` command
@@ -355,12 +387,16 @@ npm run typecheck
 npm run test:unit                    # fast, no servers
 npm run test:integration             # local Showdown servers + real Chromium tabs (several minutes)
 npm test                             # everything
-node --import tsx --test --test-concurrency=1 test/integration/mcp.test.ts   # one file
+node --import tsx --test --test-concurrency=1 test/unit/policy-guard.test.ts            # one unit file
+node --max-old-space-size=1536 --import tsx --test --test-concurrency=1 test/integration/mcp.test.ts   # one integration file
 npm run build && node dist/cli.js --help
 ```
 
-Integration tests only ever use local servers, and Claude is never called: a scripted fake
-Anthropic client stands in for it.
+Each integration file starts its own local Showdown server on a free port and points real client tabs at
+it; on a busy machine, run them one file at a time. Battles, challenges and chat only ever happen on those
+local servers. The web client is still loaded from play.pokemonshowdown.com, and the site-data tests read
+the public data endpoints (read-only; checks that need an unreachable host are skipped). Claude is never
+called: a scripted fake Anthropic client (`test/helpers/fake-anthropic.ts`) stands in for it.
 
 ## Limitations
 
@@ -373,4 +409,5 @@ Anthropic client stands in for it.
 * Registered accounts need their password in `PS_PASSWORD`. Two-factor or e-mail challenges are not supported.
 * Headed mode needs a display. On a headless server, use the default headless mode and `screenshot` /
   `observe --screenshot`.
-* The heuristic player (selfplay, timer safety net) is a simple type-matchup policy, not a strong player.
+* The heuristic player (selfplay, the timer safety net, finishing battles Claude left unfinished) is a
+  simple type-matchup policy, not a strong player.

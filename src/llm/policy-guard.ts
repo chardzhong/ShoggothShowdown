@@ -5,17 +5,29 @@
  * select_option) and the browser toolset executor (src/browser/toolset.ts: clicks, key, type,
  * form_input …), so that every way of acting on the page is checked the same way:
  *
- *  - chatTextRefusal: what may be submitted from a chat or PM box (deny by default: plain chat and
- *    unknown commands need allowChat; wrappers such as /msgroom and /msg are unwrapped).
- *  - clickRefusal:    activating an element (the Battle! button, Accept/Challenge in a PM window,
- *    a forfeit confirmation, buttons that send a chat command).
+ *  - chatTextRefusal: what may be submitted from a chat or PM box, read the way the client and then
+ *    the server read it (the client's own toID-matched commands such as /accept; every line; a line
+ *    that does not start with "/" or "!" is plain chat; a PM box sends "/pm USER, LINE"). Plain chat
+ *    needs allowChat; unknown commands are always refused (deny by default – server aliases and
+ *    wrappers search, challenge, accept and forfeit); wrappers (/msgroom, /msg, /noreply, /rebroadcast,
+ *    /roomsettings) are unwrapped.
+ *  - clickRefusal:    activating an element (a button named "search", "forfeit", "leaveBattle",
+ *    "joinBattle", "logout" … wherever it is – the client runs the room's method of that name –,
+ *    Accept/Challenge in a PM window, the tournament box's Join / Ready!, a forfeit confirmation,
+ *    buttons and forms that send a chat command, other named buttons inside chat logs).
  *  - keyRefusal / typeRefusal / formInputRefusal: Enter/Space on the focused element, typing into
  *    chat boxes and password fields, setting form values.
+ *
+ * Not operator policy but refused the same way: the "Work offline" button of the client's
+ * disconnected popup (clicking it, or Enter/Space while it is focused, destroys the only reconnect
+ * prompt). clickRefusal returns WORK_OFFLINE_REFUSED for it; callers that can reach the page use
+ * workOfflineRefusal() for the full reconnect instructions.
  *
  * `guardProbe` runs IN THE BROWSER (passed to evaluate), so it must stay self-contained.
  */
 import type { Locator, Page } from 'playwright';
 import { toID } from '../config.js';
+import { SiteActionError, assertNoReconnectPopup } from '../site/actions.js';
 import { EVAL_SHIM } from '../site/site.js';
 import type { ToolPolicy } from './tool-types.js';
 
@@ -34,9 +46,17 @@ export const MATCHMAKING_DISABLED =
   'Tournaments and open games pair you with opponents nobody chose, which the operator\'s rules do not allow ' +
   '(laddering is off or only certain opponents are allowed). Battle via challenges instead.';
 export const PASSWORD_REFUSED = 'Do not type passwords. Use the login tool – the harness supplies credentials without showing them to you.';
+export const VALUE_TOO_LONG =
+  'The chat box holds more text than can be checked against the operator\'s rules, so it cannot be sent or typed into. Clear it first (select all, then Delete).';
 export const LOCAL_REPLAY_REFUSED = 'Replays cannot be uploaded from this (local test) server – there is no replay to share. Skip this step.';
-const NICK_FORFEITS =
-  'Changing your name with /nick forfeits the battles you are playing, and forfeiting is disabled by the operator. Use the login tool to choose a name.';
+export const RENAME_FORFEITS =
+  'Changing your name or logging out (/nick, /trn, /logout, the "Log out" button) forfeits the rated battles you are playing, and forfeiting is disabled by the operator. Use the login tool to choose a name.';
+export const LEAVE_FORFEITS =
+  'Leaving a battle room you play in abandons the battle (the timer then ends it), and forfeiting is disabled by the operator. ' +
+  'Keep playing; leave_battle closes a battle once it is over.';
+export const WORK_OFFLINE_REFUSED =
+  'That is the "Work offline" button of the client\'s disconnected popup: it closes the only reconnect prompt for good. ' +
+  'Call reconnect instead (it clicks the popup\'s "Reconnect" button), then take a fresh observation – the battle timer keeps running while you are disconnected.';
 
 /** Extra facts the checks need besides the policy. */
 export interface GuardOptions {
@@ -80,15 +100,21 @@ const READ_ONLY_PATTERNS = [/^dt\d$/, /^(ds|ms|is|as)\d$/, /^learn\d$/, /^[a-z0-
 
 /**
  * - readonly:    shows information to you only
- * - chat:        sends a message (needs allowChat); msg/pm/… run their text as a command when it is one
- * - wrapper:     /msgroom ROOM, TEXT runs TEXT in another room (checked like TEXT itself)
- * - ladder:      /search (needs allowLadder)
+ * - chat:        sends a message or sets your status (needs allowChat); msg/pm/… run their text as a command when it is one
+ * - wrapper:     runs its text as a command: /msgroom ROOM, TEXT (in ROOM), /noreply TEXT, /rebroadcast TEXT,
+ *                /roomsettings TEXT (runs "/TEXT") – checked like that command
+ * - ladder:      /search, /battle! (needs allowLadder)
  * - matchmaking: tournaments / joining open games (needs allowLadder and no opponent restriction)
- * - forfeit:     ends or abandons a battle (/forfeit, /leavebattle, tie offers, /nick during a battle)
+ * - forfeit:     ends or abandons a battle (/forfeit, /leavebattle, tie offers)
+ * - rename:      /nick, /trn, /logout: a new name forfeits rated battles (needs allowForfeit)
+ * - leave:       /part, /leave: leaving a battle room you play in abandons the battle (needs allowForfeit then)
+ * - battle:      battle-room commands (/timer, /undo, /choose …): outside battle rooms they play room games
+ *                (hangman …) and post to everyone, which counts as chatting
  * - challenge / accept: subject to allowedOpponents
  * - replay:      /savereplay (refused on a local test server)
- * - reject, game: allowed (timer, undo, choose, joining rooms …)
- * - other:       anything unknown – refused unless the operator allowed chatting (deny by default)
+ * - reject, game: allowed (cancel search/challenge, joining rooms …)
+ * - other:       anything unknown – always refused (deny by default, also when chatting is allowed:
+ *                server aliases and wrappers can search, challenge, accept or forfeit)
  */
 export type CommandKind =
   | 'readonly'
@@ -97,6 +123,9 @@ export type CommandKind =
   | 'ladder'
   | 'matchmaking'
   | 'forfeit'
+  | 'rename'
+  | 'leave'
+  | 'battle'
   | 'challenge'
   | 'accept'
   | 'reject'
@@ -107,29 +136,35 @@ export type CommandKind =
 export const COMMAND_KINDS: Readonly<Record<string, CommandKind>> = {
   me: 'chat', mee: 'chat', msg: 'chat', pm: 'chat', w: 'chat', whisper: 'chat', r: 'chat', reply: 'chat', dm: 'chat',
   offlinemsg: 'chat', offlinepm: 'chat', opm: 'chat', offlinewhisper: 'chat', ofw: 'chat', botmsg: 'chat',
-  invite: 'chat', inv: 'chat', invitebattle: 'chat', shrug: 'chat', tableflip: 'chat', tableunflip: 'chat',
+  invite: 'chat', inv: 'chat', shrug: 'chat', tableflip: 'chat', tableunflip: 'chat',
   announce: 'chat', wall: 'chat', declare: 'chat', status: 'chat', away: 'chat', busy: 'chat', show: 'chat', requestshow: 'chat',
-  msgroom: 'wrapper',
-  search: 'ladder',
+  idle: 'chat', afk: 'chat', donotdisturb: 'chat', dnd: 'chat', back: 'chat', unaway: 'chat', unafk: 'chat', clearstatus: 'chat',
+  ignore: 'chat', unignore: 'chat',
+  msgroom: 'wrapper', noreply: 'wrapper', rebroadcast: 'wrapper', roomsettings: 'wrapper',
+  search: 'ladder', battle: 'ladder', 'battle!': 'ladder',
   tour: 'matchmaking', tours: 'matchmaking', tournament: 'matchmaking', tournaments: 'matchmaking', joingame: 'matchmaking', joinbattle: 'matchmaking',
   forfeit: 'forfeit', ff: 'forfeit', leavegame: 'forfeit', leavebattle: 'forfeit', partbattle: 'forfeit', offertie: 'forfeit',
-  offerdraw: 'forfeit', requesttie: 'forfeit', accepttie: 'forfeit', acceptdraw: 'forfeit', nick: 'forfeit',
-  challenge: 'challenge', chall: 'challenge', chal: 'challenge',
-  accept: 'accept',
+  offerdraw: 'forfeit', requesttie: 'forfeit', accepttie: 'forfeit', acceptdraw: 'forfeit',
+  nick: 'rename', trn: 'rename', logout: 'rename', signout: 'rename',
+  part: 'leave', leave: 'leave',
+  challenge: 'challenge', chall: 'challenge', chal: 'challenge', makecustomchallenge: 'challenge', invitebattle: 'challenge', addplayer: 'challenge',
+  accept: 'accept', acceptbattle: 'accept',
   reject: 'reject',
   savereplay: 'replay', uploadreplay: 'replay',
-  timer: 'game', undo: 'game', choose: 'game', move: 'game', mv: 'game', switch: 'game', sw: 'game', team: 'game',
-  cancelsearch: 'game', cancelchallenge: 'game', cchall: 'game', join: 'game', j: 'game', leave: 'game', part: 'game',
-  rejecttie: 'game', confirmready: 'game', acceptopenteamsheets: 'game', rejectopenteamsheets: 'game',
+  timer: 'battle', undo: 'battle', choose: 'battle', move: 'battle', mv: 'battle', switch: 'battle', sw: 'battle', team: 'battle',
+  rejecttie: 'battle', confirmready: 'battle', acceptopenteamsheets: 'battle', rejectopenteamsheets: 'battle',
+  cancelsearch: 'game', cancelchallenge: 'game', cchall: 'game', join: 'game', j: 'game',
 };
 
 /** PM-style chat commands whose text the server runs as a command when it is one ("/msg bob, /search …"). */
 const PM_WRAPPERS = new Set(['msg', 'pm', 'w', 'whisper', 'dm', 'offlinemsg', 'offlinepm', 'opm', 'offlinewhisper', 'ofw', 'botmsg']);
 const REPLY_WRAPPERS = new Set(['r', 'reply']);
 const MAX_NESTING = 4;
+/** The PM partner of /reply (the user you last messaged): not known to the guard. */
+const UNKNOWN_USER = '\u0000someone';
 
 export interface ParsedCommand {
-  /** Lower-case command name as the server reads it (the text up to the first space). */
+  /** Lower-case command name as the server reads it (the text up to the first space, a trailing comma dropped). */
   id: string;
   args: string;
   /** "!cmd" shows the output to everyone in the room. */
@@ -137,25 +172,32 @@ export interface ParsedCommand {
   kind: CommandKind;
 }
 
+/** The kind of a command name (exact server spelling, e.g. "battle!", then the table and the read-only list). */
+export function commandKind(id: string): CommandKind {
+  const known = Object.prototype.hasOwnProperty.call(COMMAND_KINDS, id) ? COMMAND_KINDS[id] : undefined;
+  if (known) return known;
+  if (!/^[a-z0-9]+$/.test(id)) return 'other';
+  if (READ_ONLY_COMMANDS.has(id) || READ_ONLY_PATTERNS.some((re) => re.test(id))) return 'readonly';
+  return 'other';
+}
+
 /**
- * Parse "/dt pikachu" / "!dt pikachu" the way the server does (the command is the text up to the
- * first space); undefined for plain messages (incl. "//escaped" and "!!"). A command name that is
- * not plain letters/digits ("/d-t", "/dt,x") is kind "other".
+ * Parse one line the way the server does: a command starts with "/" or "!" as its FIRST character
+ * (" /dt x" – leading whitespace – is a plain message, which the server posts as "//dt x"); the
+ * command name is the text up to the first space, lower-cased, a trailing comma dropped. Undefined
+ * for plain messages (incl. "//escaped" and "!!"). A command name that is not plain letters/digits
+ * ("/d-t", "/dt,x") and not a known spelling ("/battle!") is kind "other".
  */
 export function parseCommand(text: string): ParsedCommand | undefined {
-  const t = text.trim();
+  const t = String(text ?? '');
   if (!/^[/!]/.test(t) || t.startsWith('//') || t.startsWith('!!')) return undefined;
   // the server reads "!" + punctuation as a plain message
   if (t.startsWith('!') && /^[^A-Za-z0-9]/.test(t.charAt(1))) return undefined;
-  const space = t.search(/\s/);
+  const space = t.indexOf(' ');
   let id = (space < 0 ? t.slice(1) : t.slice(1, space)).toLowerCase();
   if (id.endsWith(',')) id = id.slice(0, -1);
   const args = space < 0 ? '' : t.slice(space + 1).trim();
-  const broadcast = t.charAt(0) === '!';
-  if (!/^[a-z0-9]+$/.test(id)) return { id, args, broadcast, kind: 'other' };
-  let kind: CommandKind = COMMAND_KINDS[id] ?? 'other';
-  if (READ_ONLY_COMMANDS.has(id) || READ_ONLY_PATTERNS.some((re) => re.test(id))) kind = 'readonly';
-  return { id, args, broadcast, kind };
+  return { id, args, broadcast: t.charAt(0) === '!', kind: commandKind(id) };
 }
 
 /** The text after the first comma ("/msgroom lobby, hi" → "hi"), or '' without a comma. */
@@ -164,32 +206,146 @@ function afterComma(args: string): string {
   return i < 0 ? '' : args.slice(i + 1).trim();
 }
 
-/**
- * Whether submitting `text` from a chat or PM box is allowed by the policy. Every line is checked
- * (each one is sent separately). Returns the refusal reason, or undefined when allowed.
- */
-export function chatTextRefusal(policy: ToolPolicy, text: string, opts: GuardOptions = {}): string | undefined {
-  return linesRefusal(policy, text, opts, 0);
+/** The text before the first comma (the server's splitUser / splitFirst). */
+function beforeComma(args: string): string {
+  const i = args.indexOf(',');
+  return (i < 0 ? args : args.slice(0, i)).trim();
 }
 
-function linesRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, depth: number): string | undefined {
-  for (const line of String(text ?? '').split(/\r\n|\r|\n/)) {
+/** Room ids that are battles (or best-of series): leaving one you play in abandons it. */
+function isBattleRoom(room: string): boolean {
+  const r = room.trim().toLowerCase();
+  return /^(battle|game)-/.test(r) || /^battle/.test(toID(r));
+}
+
+/** Where a chat or PM box is (ElementContext has these fields). */
+export interface ChatBox {
+  /** The box is a PM window's, with this user: the client sends each line as "/pm USER, LINE". */
+  pmUser?: string | null;
+  /** Id of the room the box (or button) belongs to: '' for the main menu, 'lobby', 'battle-…'; null/undefined when unknown. */
+  room?: string | null;
+}
+
+/** Where a command line runs. */
+interface LineContext {
+  depth: number;
+  /** The room it runs in ('' = none, e.g. inside a PM); null when unknown. */
+  room: string | null;
+  /** The PM partner the server falls back to for /accept, /acceptbattle (a name, UNKNOWN_USER, or null). */
+  pmTarget: string | null;
+}
+
+/**
+ * Whether submitting `text` from a chat or PM box is allowed by the policy. Returns the refusal
+ * reason, or undefined when allowed. The text is checked the way the client and then the server
+ * read it: the client's own commands first (it matches them by toID – "/acc-ept bob" accepts, and
+ * reads the whole rest of the text as the user), then every line the server runs (each line of a
+ * room box separately; a PM box sends each line as "/pm USER, LINE", so /accept and /acceptbattle
+ * there also fall back to that user). `box` says where the box is (pmUser, room); an ElementContext
+ * can be passed as it is.
+ */
+export function chatTextRefusal(policy: ToolPolicy, text: string, opts: GuardOptions = {}, box: ChatBox = {}): string | undefined {
+  const t = String(text ?? '');
+  if (!t.trim()) return undefined;
+  if (box.pmUser) return pmBoxRefusal(policy, t, opts, box.pmUser);
+  const room = box.room ?? null;
+  const client = clientCommandRefusal(policy, t);
+  if (client) return client;
+  return linesRefusal(policy, t, opts, { depth: 0, room, pmTarget: null });
+}
+
+/** Every line the server runs ("\n"-separated; blank lines do nothing). */
+function linesRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, lc: LineContext): string | undefined {
+  for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    const r = lineRefusal(policy, line, opts, depth);
+    const r = lineRefusal(policy, line, opts, lc);
     if (r) return r;
   }
   return undefined;
 }
 
-function lineRefusal(policy: ToolPolicy, line: string, opts: GuardOptions, depth: number): string | undefined {
+/**
+ * The classic client's own handling of a room chat box's text (ChatRoom.parseCommand): the command
+ * is the text up to the first space (it may span lines), matched by toID; the target is the whole
+ * rest. /accept clicks the PM window's Accept button itself, /nick and /logout rename.
+ */
+function clientCommandRefusal(policy: ToolPolicy, text: string): string | undefined {
+  if (!((text.slice(0, 2) !== '//' && text.charAt(0) === '/') || text.charAt(0) === '!')) return undefined;
+  const space = text.indexOf(' ');
+  const cmd = space > 0 ? text.slice(1, space) : text.slice(1);
+  const target = space > 0 ? text.slice(space + 1).trim() : '';
+  const id = toID(cmd);
+  switch (id) {
+    case 'accept': {
+      const user = toID(target);
+      if (!user) return policy.allowedOpponents?.length ? needsUser(`/${cmd.trim()}`, policy) : undefined;
+      return opponentRefusal(policy, user, 'accept challenges from');
+    }
+    case 'chal':
+    case 'chall':
+    case 'challenge': {
+      const user = beforeComma(target);
+      return user ? opponentRefusal(policy, user, 'challenge') : undefined;
+    }
+    case 'nick':
+      return target ? renameRefusal(policy) : undefined;
+    case 'logout':
+      return renameRefusal(policy);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * A PM window's box (MainMenuRoom.submitPM): the text is trimmed; a few commands are the client's
+ * own (/nick renames, /challenge challenges the PM partner); everything else is sent line by line
+ * as "/pm USER, LINE", which the server runs like the line itself with USER as the PM partner.
+ */
+function pmBoxRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, pmUser: string): string | undefined {
+  const t = text.trim();
+  if (!t) return undefined;
+  if ((t.slice(0, 2) !== '//' && t.charAt(0) === '/') || t.charAt(0) === '!') {
+    const space = t.indexOf(' ');
+    const cmd = (space > 0 ? t.slice(1, space) : t.slice(1)).toLowerCase();
+    const data = space > 0 ? t.slice(space + 1) : '';
+    if (cmd === 'nick') return data.trim() ? renameRefusal(policy) : undefined;
+    if (cmd === 'chal' || cmd === 'chall' || cmd === 'challenge') return opponentRefusal(policy, pmUser, 'challenge');
+  }
+  for (const line of t.split('\n')) {
+    const l = line.trim();
+    if (!l) continue;
+    const r = lineRefusal(policy, l, opts, { depth: 0, room: '', pmTarget: pmUser });
+    if (r) return r;
+  }
+  return undefined;
+}
+
+function needsUser(cmd: string, policy: ToolPolicy): string {
+  return `${cmd} needs a user name here (you may only battle ${policy.allowedOpponents!.join(', ')}).`;
+}
+
+function renameRefusal(policy: ToolPolicy): string | undefined {
+  return policy.allowForfeit ? undefined : RENAME_FORFEITS;
+}
+
+function lineRefusal(policy: ToolPolicy, line: string, opts: GuardOptions, lc: LineContext): string | undefined {
   const c = parseCommand(line);
   if (!c) return policy.allowChat ? undefined : CHAT_DISABLED;
   if (c.broadcast && !policy.allowChat) {
     return `"!${c.id}" would post its output to everyone in the room, which counts as chatting (disabled). Use "/${c.id}" to see the result privately.`;
   }
-  const nested = (inner: string): string | undefined => {
-    if (depth >= MAX_NESTING) return `/${c.id}: commands nested this deeply are not allowed.`;
-    return linesRefusal(policy, inner, opts, depth + 1);
+  const r = commandRefusal(policy, c, opts, lc);
+  if (r) return r;
+  // the same command spelled with punctuation ("/acc-ept") is what the client's toID matching sees
+  const alt = toID(c.id);
+  if (alt && alt !== c.id) return commandRefusal(policy, { ...c, id: alt, kind: commandKind(alt) }, opts, lc);
+  return undefined;
+}
+
+function commandRefusal(policy: ToolPolicy, c: ParsedCommand, opts: GuardOptions, lc: LineContext): string | undefined {
+  const nested = (inner: string, ctx: Partial<LineContext> = {}): string | undefined => {
+    if (lc.depth >= MAX_NESTING) return `/${c.id}: commands nested this deeply are not allowed.`;
+    return linesRefusal(policy, inner, opts, { ...lc, ...ctx, depth: lc.depth + 1 });
   };
   switch (c.kind) {
     case 'readonly':
@@ -198,37 +354,77 @@ function lineRefusal(policy: ToolPolicy, line: string, opts: GuardOptions, depth
       return undefined;
     case 'chat': {
       if (!policy.allowChat) return CHAT_DISABLED;
-      // "/msg bob, /search gen9ou" runs /search: check a command inside a PM like the command itself
-      const inner = REPLY_WRAPPERS.has(c.id) ? c.args : PM_WRAPPERS.has(c.id) ? afterComma(c.args) : '';
-      return inner && parseCommand(inner) ? nested(inner) : undefined;
+      // "/msg bob, /search gen9ou" runs /search, with bob as the PM partner
+      if (REPLY_WRAPPERS.has(c.id)) return parseCommand(c.args) ? nested(c.args, { room: '', pmTarget: UNKNOWN_USER }) : undefined;
+      if (PM_WRAPPERS.has(c.id)) {
+        const inner = afterComma(c.args);
+        const to = beforeComma(c.args);
+        return inner && parseCommand(inner) ? nested(inner, { room: '', pmTarget: to === '~' ? null : to || UNKNOWN_USER }) : undefined;
+      }
+      return undefined;
     }
     case 'wrapper': {
-      // "/msgroom ROOM, TEXT" runs TEXT in ROOM exactly as if it had been typed there
-      const inner = afterComma(c.args);
-      return inner ? nested(inner) : undefined;
+      if (c.id === 'msgroom') {
+        // "/msgroom ROOM, TEXT" runs TEXT in ROOM exactly as if it had been typed there
+        const inner = afterComma(c.args);
+        return inner ? nested(inner, { room: beforeComma(c.args).toLowerCase(), pmTarget: null }) : undefined;
+      }
+      // "/noreply /search x", "!rebroadcast !cmd" run their text; "/roomsettings search x" runs "/search x"
+      if (c.id === 'roomsettings') return c.args ? nested(`/${c.args}`) : undefined;
+      return c.args ? nested(c.args) : undefined;
     }
     case 'ladder':
       return policy.allowLadder ? undefined : LADDER_DISABLED;
     case 'matchmaking':
       return policy.allowLadder && !policy.allowedOpponents?.length ? undefined : MATCHMAKING_DISABLED;
     case 'forfeit':
+      return policy.allowForfeit ? undefined : FORFEIT_DISABLED;
+    case 'rename':
+      return renameRefusal(policy);
+    case 'leave': {
       if (policy.allowForfeit) return undefined;
-      return c.id === 'nick' ? NICK_FORFEITS : FORFEIT_DISABLED;
-    case 'challenge':
+      const target = c.args.trim();
+      const room = target || lc.room;
+      // unknown room without a target: the room the box is in (the client asks to confirm in a battle room only for the first command)
+      if (room === null || isBattleRoom(room)) return LEAVE_FORFEITS;
+      return undefined;
+    }
+    case 'battle':
+      // in a battle (or where the room is not known) these are game commands; elsewhere they play room games and post to everyone
+      if (lc.room === null || isBattleRoom(lc.room) || policy.allowChat) return undefined;
+      return `"/${c.id}" is a battle command; outside a battle room it plays the room's game (hangman …) and posts what you send to everyone, which counts as chatting (disabled).`;
+    case 'challenge': {
+      const user = c.id === 'makecustomchallenge' ? (/(?:^|\|)\s*user\s*=\s*([^|]*)/i.exec(c.args)?.[1] ?? '').trim() : beforeComma(c.args);
+      if (!user) return policy.allowedOpponents?.length ? needsUser(`/${c.id}`, policy) : undefined;
+      return opponentRefusal(policy, user, 'challenge');
+    }
     case 'accept': {
-      const user = c.args.split(',')[0]?.trim() ?? '';
-      if (policy.allowedOpponents?.length && !user) return `/${c.id} needs a user name here (you may only battle ${policy.allowedOpponents.join(', ')}).`;
-      return user ? opponentRefusal(policy, user, c.kind === 'challenge' ? 'challenge' : 'accept challenges from') : undefined;
+      // the server accepts the named user's challenge – or, when that user is not online, the PM partner's
+      const named = beforeComma(c.args);
+      if (!policy.allowedOpponents?.length) return undefined;
+      if (!named && !lc.pmTarget) return needsUser(`/${c.id}`, policy);
+      for (const u of [named, lc.pmTarget]) {
+        if (!u) continue;
+        if (u === UNKNOWN_USER) return `/${c.id} inside /reply would accept the challenge of whoever you last messaged; use accept_challenge instead.`;
+        const r = opponentRefusal(policy, u, 'accept challenges from');
+        if (r) return r;
+      }
+      return undefined;
     }
     case 'replay':
       return opts.localServer ? LOCAL_REPLAY_REFUSED : undefined;
     case 'other':
     default:
-      if (policy.allowChat) return undefined;
+      if (!policy.allowChat) {
+        return (
+          `"/${c.id}" is not a command you may send while chatting is disabled by the operator. Allowed are read-only information ` +
+          'commands (/dt, /weakness, /learn, /ds, /randbats, /calc …) and game commands (/timer, /undo, /choose …); the dedicated tools ' +
+          'cover everything else.'
+        );
+      }
       return (
-        `"/${c.id}" is not a command you may send while chatting is disabled by the operator. Allowed are read-only information ` +
-        'commands (/dt, /weakness, /learn, /ds, /randbats, /calc …) and game commands (/timer, /undo, /choose …); the dedicated tools ' +
-        'cover everything else.'
+        `"/${c.id}" is not a command this harness sends (unknown commands are refused even with chatting allowed: aliases and wrappers ` +
+        'can search, challenge, accept or forfeit). Use plain messages, /msg, read-only commands (/dt, /weakness …) or the dedicated tools.'
       );
   }
 }
@@ -249,26 +445,45 @@ export interface ElementContext {
   label: string;
   /** data-userid of the enclosing PM window. */
   pmUser: string | null;
+  /** Id of the enclosing room ('' = the main menu, 'lobby', 'battle-…'), null outside rooms. */
+  room: string | null;
   /** Text of the enclosing Showdown popup (≤ 300 characters). */
   popupText: string | null;
   /** A chat or PM text box (not inside a popup). */
   chatBox: boolean;
   inMainMenu: boolean;
+  /**
+   * Inside a chat, PM or battle log: content the server relays from users (messages, HTML boxes,
+   * bot pages), where a named button runs the room's method of that name.
+   */
+  inLog: boolean;
+  /** A tournament box button that joins or readies up (tournament-join, -challenge-challenge, -challenge-accept). */
+  tournament: string | null;
   /** Keys typed here are inserted as text (text inputs, textareas, contenteditable). */
   textEntry: boolean;
   password: boolean;
   /** Current value of a (non-password) text field. */
   value: string | null;
+  /** The value was too long to read in full (it is not checked: Enter and typing are refused). */
+  valueTruncated: boolean;
   selectionStart: number | null;
   selectionEnd: number | null;
   /** The command a Showdown "send" / "parseCommand" button sends when clicked (its value). */
   sendText: string | null;
-  /** data-submitsend of the enclosing form: the command a submit sends. */
+  /**
+   * The command the enclosing form's data-submitsend sends: with the form's field values filled in
+   * as the client does ("{name}"; password fields as "•••").
+   */
   formSendText: string | null;
   /** Can submit its form when activated (submit button, submit/image input). */
   submits: boolean;
-  /** For a single-line input in a form: the button an Enter key press would activate (implicit submission). */
-  implicitSubmit: ElementContext | null;
+  /**
+   * For an input in a form: every submit button of the form (incl. form= owners). Enter (implicit
+   * submission) activates one of them – Chrome skips disabled ones – so all are checked.
+   */
+  implicitSubmits: ElementContext[];
+  /** The "Work offline" button of a popup (the client's disconnected popup): activating it destroys the reconnect prompt. */
+  workOffline: boolean;
 }
 
 export type GuardProbeRequest =
@@ -293,6 +508,7 @@ export interface GuardProbeResult {
 /** Reads ElementContexts in the page. `root` is the element evaluated on (any element for point/focus). Runs in the browser. */
 export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeResult {
   const collapse = (s: string | null | undefined): string => (s ?? '').replace(/\s+/g, ' ').trim();
+  const MAX_VALUE = 200_000;
   const NON_TEXT_INPUTS = ['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'hidden', 'file', 'range', 'color'];
   const ACTIVATABLE =
     'button, input, select, textarea, summary, a[href], label, [role=button], [role=link], [role=menuitem], [role=option], [role=tab], [role=checkbox], [contenteditable=""], [contenteditable=true]';
@@ -304,6 +520,25 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
     return t;
   };
 
+  /** The command a data-submitsend form sends (App.submitSend: "{name}" → the field's value). */
+  const formSend = (form: HTMLFormElement): string | null => {
+    let toSend = form.getAttribute('data-submitsend');
+    if (toSend === null) return null;
+    for (const f of Array.from(form.querySelectorAll('input[name], select[name], textarea[name], button[value]'))) {
+      const fe = f as HTMLInputElement;
+      const ftype = (fe.getAttribute('type') ?? '').toLowerCase();
+      if (ftype === 'submit') continue;
+      let v: string;
+      if (fe.type === 'checkbox' && !fe.value) v = fe.checked ? 'on' : 'off';
+      else if (fe.type === 'checkbox' || fe.type === 'radio') {
+        if (!fe.checked) continue;
+        v = String(fe.value ?? '');
+      } else v = fe.type === 'password' ? '•••' : String(fe.value ?? '');
+      toSend = toSend.replace(`{${fe.name}}`, v);
+    }
+    return toSend.replace(/\{[a-z]+\}/g, '');
+  };
+
   const context = (el: Element, withImplicit: boolean): ElementContext => {
     const he = el as HTMLElement;
     const input = el as HTMLInputElement;
@@ -312,14 +547,20 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
     const type = typeof rawType === 'string' ? rawType.toLowerCase() : '';
     const popup = el.closest('.ps-popup') as HTMLElement | null;
     const pm = el.closest('.pm-window');
+    const roomEl = el.closest('.ps-room');
     const textEntry = tag === 'textarea' || (tag === 'input' && !NON_TEXT_INPUTS.includes(type || 'text')) || (!!he.isContentEditable && tag !== 'body' && tag !== 'html');
     const password = tag === 'input' && type === 'password';
     let value: string | null = null;
+    let valueTruncated = false;
     let selectionStart: number | null = null;
     let selectionEnd: number | null = null;
     if (textEntry && !password) {
       value = tag === 'input' || tag === 'textarea' ? String(input.value ?? '') : he.innerText ?? '';
-      if (value.length > 20000) value = value.slice(0, 20000);
+      // the full value is checked (the client sends up to 80,000 characters); beyond this, nothing is allowed
+      if (value.length > MAX_VALUE) {
+        value = value.slice(0, MAX_VALUE);
+        valueTruncated = true;
+      }
       try {
         selectionStart = typeof input.selectionStart === 'number' ? input.selectionStart : null;
         selectionEnd = typeof input.selectionEnd === 'number' ? input.selectionEnd : null;
@@ -330,11 +571,16 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
     const name = el.getAttribute('name') ?? '';
     const form = ((input as unknown as { form?: HTMLFormElement | null }).form ?? el.closest('form')) as HTMLFormElement | null;
     const submits = (tag === 'button' && type === 'submit') || (tag === 'input' && (type === 'submit' || type === 'image'));
-    let implicitSubmit: ElementContext | null = null;
+    const implicitSubmits: ElementContext[] = [];
     if (withImplicit && form && tag === 'input' && type !== 'submit' && type !== 'image' && type !== 'button') {
-      const def = form.querySelector('button:not([type]), button[type=submit], button[type=SUBMIT], input[type=submit], input[type=image]');
-      if (def) implicitSubmit = context(def, false);
+      for (const f of Array.from(form.elements)) {
+        const ft = String((f as HTMLInputElement).type ?? '').toLowerCase();
+        const ftag = f.tagName.toLowerCase();
+        if ((ftag === 'button' && ft === 'submit') || (ftag === 'input' && (ft === 'submit' || ft === 'image'))) implicitSubmits.push(context(f, false));
+        if (implicitSubmits.length >= 20) break;
+      }
     }
+    const tour = el.closest('.tournament-join, .tournament-challenge-challenge, .tournament-challenge-accept');
     return {
       tag,
       name,
@@ -344,18 +590,27 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
         .trim()
         .slice(0, 80),
       pmUser: pm?.getAttribute('data-userid') ?? null,
+      room: roomEl && roomEl.id.startsWith('room-') ? roomEl.id.slice(5) : null,
       popupText: popup ? collapse(popup.innerText).slice(0, 300) : null,
       chatBox: textEntry && !popup && !!el.closest('form.chatbox, .pm-log-add, .chat-log-add, .battle-log-add'),
       inMainMenu: !!el.closest('.mainmenu'),
+      inLog: !!el.closest('.chat-log .inner, .pm-log .inner, .battle-log .inner, .message-log'),
+      tournament: tour ? (tour.className.match(/tournament-(join|challenge-challenge|challenge-accept)/)?.[1] ?? 'join') : null,
       textEntry,
       password,
       value,
+      valueTruncated,
       selectionStart,
       selectionEnd,
       sendText: (tag === 'button' || tag === 'input') && (name === 'send' || name === 'parseCommand') ? (el.getAttribute('value') ?? '') : null,
-      formSendText: form?.getAttribute('data-submitsend') ?? null,
+      formSendText: form ? formSend(form) : null,
       submits,
-      implicitSubmit,
+      implicitSubmits,
+      // the client's ReconnectPopup: `<button name="close">Work offline</button>` (type button, or submit by default)
+      workOffline:
+        !!popup &&
+        (tag === 'button' || (tag === 'input' && ['button', 'submit'].includes(type))) &&
+        /^work offline$/i.test(collapse(he.innerText || el.textContent || (tag === 'input' ? input.value : ''))),
     };
   };
 
@@ -396,6 +651,27 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
 }
 /* eslint-enable */
 
+export const SECRET_ON_SCREEN =
+  'The configured password is shown on the page right now (as the value of a text field, or as text), so no screenshot is taken. ' +
+  'Clear or close that field first; never type or paste the password yourself.';
+
+/**
+ * Whether `secret` (the configured password) is visible on the page: the value of a field that is not
+ * a password field, or text. Screenshots would show it (text results are redacted, images cannot be).
+ */
+export async function secretOnScreen(page: Page, secret: string | undefined): Promise<boolean> {
+  if (!secret || secret.length < 4) return false;
+  return page
+    .evaluate((s) => {
+      for (const el of Array.from(document.querySelectorAll('input, textarea'))) {
+        const f = el as HTMLInputElement;
+        if (f.type !== 'password' && typeof f.value === 'string' && f.value.includes(s)) return true;
+      }
+      return (document.body?.innerText ?? '').includes(s);
+    }, secret)
+    .catch(() => false);
+}
+
 /** Run guardProbe on an element (or on the page's root element for point/focus requests). */
 export async function probeGuard(target: Locator, req: GuardProbeRequest): Promise<GuardProbeResult> {
   try {
@@ -417,32 +693,80 @@ export function probePage(page: Page, req: Extract<GuardProbeRequest, { kind: 'p
 // Element checks
 // ---------------------------------------------------------------------------
 
-function sendRefusal(policy: ToolPolicy, text: string, opts: GuardOptions): string | undefined {
+function sendRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, box: ChatBox): string | undefined {
   if (!text.trim()) return undefined;
-  const r = chatTextRefusal(policy, text, opts);
+  // a button in a PM window may send to the PM partner: check both readings
+  const r = chatTextRefusal(policy, text, opts, { room: box.room }) ?? (box.pmUser ? chatTextRefusal(policy, text, opts, box) : undefined);
   if (!r) return undefined;
   const shown = text.length > 80 ? `${text.slice(0, 79)}…` : text;
   return `That control sends ${JSON.stringify(shown)} to the server. ${r}`;
 }
 
+/**
+ * Named buttons inside chat/PM/battle logs (messages and HTML boxes written by users, bots and room
+ * staff) that are fine to click: the client runs the room's method of the button's name, so any
+ * other name could search, accept, forfeit … ("send"/"parseCommand" are checked by what they send).
+ */
+const LOG_SAFE_BUTTONS = new Set(['send', 'parseCommand', 'joinRoom', 'toggleMessages', 'showOtherFormats', 'openUser', 'clickUsername']);
+
 /** Whether activating (clicking) the element is allowed. Returns the refusal reason, or undefined. */
 export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | undefined, opts: GuardOptions = {}): string | undefined {
   if (!e) return undefined;
-  if (e.tag === 'button' && e.name === 'search' && e.inMainMenu && !policy.allowLadder) return LADDER_DISABLED;
-  if ((e.name === 'acceptChallenge' || e.name === 'makeChallenge') && e.pmUser) {
-    const r = opponentRefusal(policy, e.pmUser, e.name === 'acceptChallenge' ? 'accept challenges from' : 'challenge');
-    if (r) return r;
+  if (e.workOffline) return WORK_OFFLINE_REFUSED;
+  const button = e.tag === 'button';
+  // the client calls the room's method named like the button, wherever the button is (a bot's PM included)
+  if (button && e.name === 'search' && !policy.allowLadder) return LADDER_DISABLED;
+  if (button && (e.name === 'forfeit' || e.name === 'leaveBattle' || e.name === 'replacePlayer') && !policy.allowForfeit) return FORFEIT_DISABLED;
+  if (button && e.name === 'logout' && !policy.allowForfeit) return RENAME_FORFEITS;
+  if (button && e.name === 'joinBattle' && !(policy.allowLadder && !policy.allowedOpponents?.length)) return MATCHMAKING_DISABLED;
+  if (button && e.name === 'saveReplay' && opts.localServer) return LOCAL_REPLAY_REFUSED;
+  if (e.name === 'acceptChallenge' || e.name === 'makeChallenge') {
+    const verb = e.name === 'acceptChallenge' ? 'accept challenges from' : 'challenge';
+    if (e.pmUser) {
+      const r = opponentRefusal(policy, e.pmUser, verb);
+      if (r) return r;
+    } else if (policy.allowedOpponents?.length) {
+      return `That button is not in a PM window, so it is not clear whom it would ${verb === 'challenge' ? 'challenge' : 'accept'}; you may only battle ${policy.allowedOpponents.join(', ')}.`;
+    }
   }
+  // the tournament box's Join / Ready! buttons send /tournament join | challenge | acceptchallenge
+  if (e.tournament && !(policy.allowLadder && !policy.allowedOpponents?.length)) return MATCHMAKING_DISABLED;
   if (!policy.allowForfeit && e.popupText && /forfeit/i.test(e.popupText) && (e.type === 'submit' || /forfeit/i.test(e.label))) return FORFEIT_DISABLED;
   if (e.sendText !== null) {
-    const r = sendRefusal(policy, e.sendText, opts);
+    const r = sendRefusal(policy, e.sendText, opts, e);
     if (r) return r;
   }
   if (e.submits && e.formSendText) {
-    const r = sendRefusal(policy, e.formSendText, opts);
+    // App.submitSend sends it without a room
+    const r = sendRefusal(policy, e.formSendText, opts, { room: '' });
     if (r) return r;
   }
+  if (button && e.inLog && e.name && !LOG_SAFE_BUTTONS.has(e.name)) {
+    return (
+      `That button is part of a message or HTML box in a chat log (written by another user, a bot or room staff): clicking it would run ` +
+      `the client's "${e.name}" action, which this harness does not allow from page content. Use the dedicated tools instead.`
+    );
+  }
   return undefined;
+}
+
+/** Whether any of the elements is the "Work offline" button of the client's disconnected popup. */
+export function isWorkOffline(...els: Array<ElementContext | null | undefined>): boolean {
+  return els.some((e) => !!e?.workOffline);
+}
+
+/**
+ * Why activating "Work offline" is refused, with the reconnect instructions of the page's
+ * disconnected popup (assertNoReconnectPopup's message), or WORK_OFFLINE_REFUSED when the page
+ * cannot be read or does not show the client's reconnect popup.
+ */
+export async function workOfflineRefusal(page: Page, what = 'Not clicking "Work offline"'): Promise<string> {
+  try {
+    await assertNoReconnectPopup(page, what);
+  } catch (err) {
+    if (err instanceof SiteActionError) return err.message;
+  }
+  return WORK_OFFLINE_REFUSED;
 }
 
 export type ActivationKey = 'Enter' | 'Space';
@@ -466,7 +790,7 @@ export function keyRefusal(policy: ToolPolicy, key: ActivationKey, focus: GuardP
     return undefined;
   }
   if (key === 'Space') return e.textEntry ? undefined : clickRefusal(policy, e, opts);
-  if (e.chatBox) return chatTextRefusal(policy, e.value ?? '', opts);
+  if (e.chatBox) return e.valueTruncated ? VALUE_TOO_LONG : chatTextRefusal(policy, e.value ?? '', opts, e);
   if (
     !policy.allowForfeit &&
     e.popupText &&
@@ -479,13 +803,35 @@ export function keyRefusal(policy: ToolPolicy, key: ActivationKey, focus: GuardP
   const own = clickRefusal(policy, e, opts);
   if (own) return own;
   if (e.tag === 'input') {
+    // implicit submission: the form's data-submitsend, and whichever of its submit buttons Enter activates
     if (e.formSendText) {
-      const r = sendRefusal(policy, e.formSendText, opts);
+      const r = sendRefusal(policy, e.formSendText, opts, { room: '' });
       if (r) return r;
     }
-    return clickRefusal(policy, e.implicitSubmit, opts);
+    for (const b of e.implicitSubmits ?? []) {
+      const r = clickRefusal(policy, b, opts);
+      if (r) return r;
+    }
   }
   return undefined;
+}
+
+/**
+ * Whether a key press (a Playwright key name plus modifiers) inserts text into a focused field: a
+ * printable key, or a paste shortcut (Ctrl/Meta+V, Shift+Insert).
+ */
+export function keyInsertsText(key: string, modifiers: readonly string[] = []): boolean {
+  const mods = new Set(modifiers.map((m) => m.toLowerCase()));
+  const shortcut = mods.has('control') || mods.has('meta') || mods.has('controlormeta');
+  if (shortcut && /^(v|keyv)$/i.test(key)) return true;
+  if (mods.has('shift') && /^insert$/i.test(key)) return true;
+  if (shortcut || mods.has('alt')) return false;
+  return [...key].length === 1 || /^(space|key[a-z]|digit\d|numpad\d|numpad(add|subtract|multiply|divide|decimal))$/i.test(key);
+}
+
+/** Whether pressing a key with `focus` focused is refused because it would type into a password field. */
+export function keyTextRefusal(focus: ElementContext | null | undefined, key: string, modifiers: readonly string[] = []): string | undefined {
+  return focus?.password && keyInsertsText(key, modifiers) ? PASSWORD_REFUSED : undefined;
 }
 
 /** The value a text field will have after typing `text` at its caret (replacing the selection). */
@@ -500,7 +846,7 @@ export function valueAfterTyping(e: ElementContext, text: string): string {
 export function typeRefusal(policy: ToolPolicy, text: string, focus: ElementContext | null | undefined, opts: GuardOptions = {}): string | undefined {
   if (!focus) return undefined;
   if (focus.password) return PASSWORD_REFUSED;
-  if (focus.chatBox) return chatTextRefusal(policy, valueAfterTyping(focus, text), opts);
+  if (focus.chatBox) return focus.valueTruncated ? VALUE_TOO_LONG : chatTextRefusal(policy, valueAfterTyping(focus, text), opts, focus);
   return undefined;
 }
 
@@ -508,7 +854,7 @@ export function typeRefusal(policy: ToolPolicy, text: string, focus: ElementCont
 export function formInputRefusal(policy: ToolPolicy, e: ElementContext | null | undefined, value: string, opts: GuardOptions = {}): string | undefined {
   if (!e) return undefined;
   if (e.password) return PASSWORD_REFUSED;
-  if (e.chatBox) return chatTextRefusal(policy, value, opts);
+  if (e.chatBox) return chatTextRefusal(policy, value, opts, e);
   if (e.textEntry) return undefined;
   return clickRefusal(policy, e, opts);
 }

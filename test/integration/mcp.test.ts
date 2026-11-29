@@ -270,6 +270,12 @@ describe('MCP server (local Showdown server)', { timeout: 1_200_000 }, () => {
       const cm = tools.find((x) => x.name === 'choose_move')!;
       assert.ok(cm.inputSchema.properties?.move, 'choose_move has a move parameter');
       assert.ok((cm.inputSchema.required ?? []).includes('move'));
+      // the wait tools describe the MCP default (45 s), which a client's request timeout can wait for
+      for (const name of ['wait_for_turn', 'wait_for_battle']) {
+        const ts = tools.find((x) => x.name === name)!.inputSchema.properties?.timeout_seconds as { description?: string } | undefined;
+        assert.match(ts?.description ?? '', /\(default 45\)/, `${name} timeout_seconds`);
+      }
+      assert.match(instructions, /default here: 45s/);
       assert.equal(tools.find((x) => x.name === 'dex_lookup')!.annotations?.readOnlyHint, true);
       assert.equal(tools.find((x) => x.name === 'forfeit')!.annotations?.destructiveHint, true);
 
@@ -325,10 +331,13 @@ describe('MCP server (local Showdown server)', { timeout: 1_200_000 }, () => {
       const shot = await c('screenshot');
       assertOk(shot, 'screenshot');
       assert.equal(shot.images.length, 1);
-      assert.equal(shot.images[0]!.mimeType, 'image/png');
-      const png = Buffer.from(shot.images[0]!.data, 'base64');
-      assert.ok(png.length > 5000, `png size ${png.length}`);
-      assert.equal(png.subarray(1, 4).toString('latin1'), 'PNG');
+      // generic screenshots may be JPEG (smaller) or PNG: the data must decode as the declared type
+      const { mimeType } = shot.images[0]!;
+      assert.ok(mimeType === 'image/jpeg' || mimeType === 'image/png', `screenshot mimeType ${mimeType}`);
+      const img = Buffer.from(shot.images[0]!.data, 'base64');
+      assert.ok(img.length > 5000, `${mimeType} size ${img.length}`);
+      if (mimeType === 'image/jpeg') assert.deepEqual([...img.subarray(0, 2)], [0xff, 0xd8], 'JPEG data starts with FF D8');
+      else assert.deepEqual([...img.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], 'PNG data starts with 89 50 4E 47');
 
       // --- data tool
       const dex = await c('dex_lookup', { name: 'Garchomp' });

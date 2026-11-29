@@ -45,6 +45,21 @@ async function refOf(page: Page, selector: string): Promise<string> {
   return ref;
 }
 
+/** Width/height from a JPEG's start-of-frame marker. */
+function jpegSize(buf: Buffer): { width: number; height: number } {
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) throw new Error(`not a JPEG marker at ${i}`);
+    const marker = buf[i + 1]!;
+    const len = buf.readUInt16BE(i + 2);
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+    }
+    i += 2 + len;
+  }
+  throw new Error('no SOF marker');
+}
+
 describe('actions: pure helpers', () => {
   it('normalizes room ids', () => {
     assert.equal(normalizeRoomId('/Battle-Gen9RandomBattle-12'), 'battle-gen9randombattle-12');
@@ -269,6 +284,53 @@ describe('actions: in the browser', () => {
     await assert.rejects(selectOption(site, await refOf(page, '#fmt'), 'Nonexistent Format'), (e: unknown) => e instanceof SiteActionError && /No option matching/.test(e.message));
   });
 
+  it('selectOption opens only Showdown pickers: any other element is refused before it is clicked', async () => {
+    const popup = fixture('lobby/format-popup.html');
+    // markup as the classic client renders it (client-mainmenu.js / client-rooms.js / battle-log.ts)
+    await page.setContent(`
+      <button name="search" id="battle" class="button mainmenu1 mainmenubutton big">Battle!</button>
+      <button name="send" value="/forfeit" id="send" class="button">Forfeit</button>
+      <button class="select teamselect" name="joinRoom" value="teambuilder" id="teamerr"><em class="message-error">Error loading teams</em></button>
+      <button class="select formatselect" name="send" value="/forfeit" data-select="selectformat" id="htmlsend">(fake format)</button>
+      <a href="/lobby" id="link">Lobby</a>
+      <div class="selectFolder" data-value="all" id="folder"><em>(all)</em></div>
+      <span class="picon has-tooltip" data-tooltip="pokemon|0|0" aria-label="Falinks (active)" id="icon"></span>
+      <p><label class="label">Format:</label><button class="select formatselect" name="selectFormat" id="watchfmt">(All formats)</button></p>
+      <button class="select formatselect" name="format" value="gen9randombattle" id="fmt" disabled>Random Battle</button>
+      <script>{
+        // (a block: setContent keeps the window, and an earlier test declared consts at the top level)
+        window.__clicks = [];
+        document.addEventListener('click', (e) => { const t = e.target.closest('[id]'); if (t) window.__clicks.push(t.id); }, true);
+        const popupHtml = ${JSON.stringify(popup)};
+        const watch = document.getElementById('watchfmt');
+        watch.addEventListener('click', () => {
+          const overlay = document.createElement('div');
+          overlay.className = 'ps-overlay';
+          overlay.innerHTML = popupHtml;
+          document.body.appendChild(overlay);
+          overlay.querySelectorAll('button[name=selectFormat]').forEach((b) => b.addEventListener('click', () => {
+            watch.value = b.value; watch.textContent = b.textContent; overlay.remove();
+          }));
+        });
+      }</script>`);
+    const clicks = () => page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks.slice());
+    for (const id of ['battle', 'send', 'teamerr', 'htmlsend', 'link', 'folder', 'icon']) {
+      await assert.rejects(
+        selectOption(site, await refOf(page, `#${id}`), 'gen9ou'),
+        (e: unknown) => e instanceof SiteActionError && /is not a selector, so nothing was clicked.*Use click for other buttons and links/.test(e.message),
+        id,
+      );
+    }
+    assert.deepEqual(await clicks(), [], 'nothing was clicked');
+    assert.equal(await page.locator('.ps-popup').count(), 0);
+    // a disabled picker is refused as disabled (e.g. locked while searching)
+    await assert.rejects(selectOption(site, await refOf(page, '#fmt'), 'gen9ou'), /is disabled right now/);
+    // the "Watch a battle" format filter (button.select name=selectFormat) is a picker
+    assert.equal(await selectOption(site, await refOf(page, '#watchfmt'), 'gen9ou'), 'OU');
+    assert.equal(await page.getAttribute('#watchfmt', 'value'), 'gen9ou');
+    assert.deepEqual(await clicks(), ['watchfmt'], 'only the picker (and its option) were clicked');
+  });
+
   it('scroll: wheels over an element or the page', async () => {
     await page.setContent(`<div id="box" style="height:200px;overflow:auto"><div style="height:3000px">tall</div></div>`);
     const ref = await refOf(page, '#box');
@@ -280,15 +342,16 @@ describe('actions: in the browser', () => {
     await assert.rejects(scroll(site, { direction: 'sideways' as 'up' }), SiteActionError);
   });
 
-  it('screenshot: viewport and single element as base64 PNG', async () => {
+  it('screenshot: viewport and single element as base64 JPEG', async () => {
     await page.setContent('<div id="x" style="width:120px;height:40px;background:#c00">x</div>');
     const shot = await screenshot(site);
-    assert.equal(shot.mediaType, 'image/png');
-    assert.ok(Buffer.from(shot.data, 'base64').subarray(1, 4).toString() === 'PNG');
+    assert.equal(shot.mediaType, 'image/jpeg');
+    const full = Buffer.from(shot.data, 'base64');
+    assert.deepEqual([...full.subarray(0, 3)], [0xff, 0xd8, 0xff], 'JPEG magic');
+    assert.deepEqual(jpegSize(full), { width: 1000, height: 700 }, 'viewport at CSS-pixel scale');
     const el = await screenshot(site, { ref: await refOf(page, '#x') });
-    const png = Buffer.from(el.data, 'base64');
-    assert.equal(png.readUInt32BE(16), 120, 'element width');
-    assert.equal(png.readUInt32BE(20), 40, 'element height');
+    assert.equal(el.mediaType, 'image/jpeg');
+    assert.deepEqual(jpegSize(Buffer.from(el.data, 'base64')), { width: 120, height: 40 }, 'element size');
   });
 
   it('navigate: clicks an open room tab; refuses other sites', async () => {
@@ -314,6 +377,42 @@ describe('actions: in the browser', () => {
     await assert.rejects(navigate(site, 'https://smogon.com/forums'), (e: unknown) => e instanceof SiteActionError && /smogon\.com/.test(e.message));
   });
 
+  // ---- a fake client served at a URL, so that reloading the page (Reconnect) serves it again ----
+
+  const CLIENT = 'http://client.test/';
+  /** `window.app` as far as the connection checks read it (the classic client's app.user / socket / isDisconnected). */
+  const appStub = (o: { name?: string; named?: boolean; disconnected?: boolean; loaded?: boolean; script?: string }) =>
+    `<script>
+      window.app = {
+        isDisconnected: ${!!o.disconnected},
+        socket: { readyState: ${o.disconnected ? 3 : 1} },
+        user: { loaded: ${!!o.loaded}, attrs: { name: ${JSON.stringify(o.name ?? '')}, named: ${!!o.named} }, get(k) { return this.attrs[k]; } },
+      };
+      ${o.script ?? ''}
+    </script>`;
+  const battleRoom = (id: string) => `<div class="ps-room" id="room-${id}"><div class="battle"></div></div>`;
+  /** The client's ReconnectPopup: "Reconnect" (submit) calls location.reload(). */
+  const reconnectPopup = (opts: { reloads?: boolean; html?: string } = {}) =>
+    `${opts.html ?? fixture('lobby/reconnect-popup.html')}
+    <script>
+      document.querySelector('.ps-popup form').addEventListener('submit', (e) => { e.preventDefault(); ${opts.reloads === false ? '' : 'location.reload();'} });
+    </script>`;
+  const CANT_CONNECT =
+    '<div class="ps-overlay" style="position:fixed;inset:0;z-index:100"><div class="ps-popup" style="position:absolute;top:100px;left:300px;background:#fff"><form><p class="error">Couldn\'t connect to server!</p>' +
+    '<p class="buttonbar"><button type="submit" class="button"><strong>Retry</strong></button> <button name="close" class="button">Work offline</button></p></form></div></div>';
+
+  /** Serve `pages` at CLIENT: load N gets pages[N] (the last one repeats; null = the request fails). Returns the number of loads so far. */
+  async function serveClient(pages: Array<string | null>): Promise<() => number> {
+    let n = 0;
+    await page.unroute(`${CLIENT}**`).catch(() => {});
+    await page.route(`${CLIENT}**`, (route) => {
+      const body = pages[Math.min(n++, pages.length - 1)];
+      return body === null ? route.abort('internetdisconnected') : route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><body>${body}</body></html>` });
+    });
+    await page.goto(CLIENT);
+    return () => n;
+  }
+
   it('ui-2: the "You have been disconnected" popup is never Escaped away; Reconnect is the way back', async () => {
     const page2 = `
       <div class="tabbar maintabbar"><div class="inner"><ul>
@@ -322,9 +421,10 @@ describe('actions: in the browser', () => {
       </ul></div></div>
       <div class="ps-room" id="room-">home <button id="under">Battle!</button></div>
       <div class="ps-room" id="room-lobby" style="display:none">lobby</div>
-      ${fixture('lobby/reconnect-popup.html')}
+      ${appStub({ name: 'Tester', named: true, disconnected: true, loaded: true })}
+      ${reconnectPopup()}
       <script>
-        // like the client: Escape closes the topmost popup, "Reconnect" reloads the page
+        // like the client: Escape closes the topmost popup
         window.__escapes = 0;
         document.addEventListener('keydown', (e) => {
           if (e.key !== 'Escape') return;
@@ -332,9 +432,8 @@ describe('actions: in the browser', () => {
           const o = document.querySelectorAll('.ps-overlay');
           if (o.length) o[o.length - 1].remove();
         });
-        document.querySelector('.ps-popup form').addEventListener('submit', (e) => { e.preventDefault(); location.reload(); });
       </script>`;
-    await page.setContent(page2);
+    const loads = await serveClient([page2, `<div class="ps-room" id="room-">home</div>${appStub({ name: 'Tester', named: true, loaded: true })}`]);
     const conn = await connectionState(page);
     assert.equal(conn.disconnected, true);
     assert.match(conn.popup?.text ?? '', /You have been disconnected.*\[Reconnect\] \[Work offline\]/);
@@ -342,13 +441,103 @@ describe('actions: in the browser', () => {
     await assert.rejects(dismissBlockingPopups(page), isDisconnectedError);
     await assert.rejects(navigate(site, '/lobby'), isDisconnectedError);
     await assert.rejects(pressKey(site, 'Escape'), isDisconnectedError);
+    // the client closes the popup on keyCode 27 with any modifiers
+    await assert.rejects(pressKey(site, 'Shift+Escape'), isDisconnectedError);
+    await assert.rejects(pressKey(site, 'Control+Escape'), isDisconnectedError);
     await assert.rejects(click(site, await refOf(page, '#under')), isDisconnectedError);
     assert.equal(await page.evaluate(() => (window as unknown as { __escapes: number }).__escapes), 0, 'Escape was never pressed');
     assert.equal(await page.locator('.ps-popup').count(), 1, 'the popup is still there');
     // the human way back: click "Reconnect" (the client reloads the page)
-    assert.match(await reconnect(site, { timeoutMs: 10_000 }), /^Clicked "Reconnect" \(the page reloaded\); connected again/);
+    assert.equal(await reconnect(site, { timeoutMs: 10_000 }), 'Clicked "Reconnect" (the page reloaded); connected again as Tester. Take a fresh observation (element refs have changed).');
+    assert.equal(loads(), 2, 'the page was loaded again once');
     assert.equal(await page.locator('.ps-popup').count(), 0);
     assert.equal((await connectionState(page)).disconnected, false);
-    assert.match(await reconnect(site), /connected; nothing to do/);
+    assert.equal(await reconnect(site), 'The client is connected; nothing to do (you are Tester).');
+    assert.equal(loads(), 2, 'a connected client is not reloaded');
+  });
+
+  it('S5: reconnect waits for the connection, the restored name and the battles, not just for the page', async () => {
+    const id = 'battle-gen9randombattle-7';
+    // after the reload the client first gets a guest name, then the login server restores "Tester",
+    // then the server re-joins the battle
+    const loads = await serveClient([
+      appStub({ name: 'Tester', named: true, disconnected: true, loaded: true }) + battleRoom(id) + reconnectPopup(),
+      appStub({
+        name: '',
+        script: `
+          setTimeout(() => { app.user.attrs = { name: 'Guest 17', named: false }; }, 300);
+          setTimeout(() => { app.user.loaded = true; }, 500);
+          setTimeout(() => { app.user.attrs = { name: 'Tester', named: true }; }, 900);
+          setTimeout(() => document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(battleRoom(id))}), 1300);`,
+      }),
+    ]);
+    const msg = await reconnect(site, { timeoutMs: 15_000 });
+    assert.equal(msg, `Clicked "Reconnect" (the page reloaded); connected again as Tester. Open again: ${id}. Take a fresh observation (element refs have changed).`);
+    assert.equal(loads(), 2);
+  });
+
+  it('S5: reconnect says so when a chosen name is not restored (you only spectate your battles then)', async () => {
+    const id = 'battle-gen9randombattle-8';
+    await serveClient([
+      appStub({ name: 'Tester', named: true, disconnected: true, loaded: true }) + battleRoom(id) + battleRoom('battle-gen9ou-9') + reconnectPopup(),
+      appStub({ name: 'Guest 3', script: 'setTimeout(() => { app.user.loaded = true; }, 200);' }) + battleRoom(id),
+    ]);
+    const started = Date.now();
+    const msg = await reconnect(site, { timeoutMs: 15_000 });
+    assert.match(msg, /^Clicked "Reconnect" \(the page reloaded\); connected again as Guest 3 \(a guest name\)\. /);
+    assert.match(msg, /You were Tester before and the client did not restore that name, so you only spectate your battles now: log in again as Tester/);
+    assert.match(msg, new RegExp(`Open again: ${id} \\(as a spectator until you log in again\\)\\. Not open any more: battle-gen9ou-9 – navigate to its room id`));
+    assert.ok(Date.now() - started < 8000, 'does not wait long once the client has given up restoring the name');
+  });
+
+  it('S5: a "Reconnect" click that does not reload falls back to reloading; no popup (Work offline) → reload', async () => {
+    let loads = await serveClient([
+      appStub({ name: 'Guest 1', disconnected: true, loaded: true }) + reconnectPopup({ reloads: false }),
+      appStub({ name: 'Guest 2', loaded: true }),
+    ]);
+    const started = Date.now();
+    assert.equal(
+      await reconnect(site, { timeoutMs: 15_000 }),
+      'Clicked "Reconnect", but the page did not reload, so reloaded it; connected again as Guest 2 (a guest name). Take a fresh observation (element refs have changed).',
+    );
+    assert.equal(loads(), 2);
+    assert.ok(Date.now() - started < 8000, `the fallback came quickly (${Date.now() - started} ms)`);
+    // "Work offline" removed the popup: there is nothing to click, so reload
+    loads = await serveClient([appStub({ name: 'Guest 1', disconnected: true, loaded: true }), appStub({ name: 'Guest 5', loaded: true })]);
+    assert.match(await reconnect(site, { timeoutMs: 10_000 }), /^Reloaded the page \(there was no "Reconnect" button to click\); connected again as Guest 5 \(a guest name\)\./);
+    assert.equal(loads(), 2);
+    // force: reload even when connected
+    assert.match(await reconnect(site, { force: true, timeoutMs: 10_000 }), /^Reloaded the page; connected again as Guest 5/);
+    assert.equal(loads(), 3);
+  });
+
+  it('S5: reconnect reports clearly when the client is still not connected', async () => {
+    // the server stays down: after "Reconnect" the client shows "Couldn't connect to server! [Retry]"
+    let loads = await serveClient([appStub({ name: 'Tester', named: true, disconnected: true }) + reconnectPopup(), appStub({ disconnected: true }) + CANT_CONNECT]);
+    let started = Date.now();
+    await assert.rejects(reconnect(site, { timeoutMs: 20_000 }), (e: unknown) => {
+      assert.ok(e instanceof SiteActionError);
+      assert.match(e.message, /^Clicked "Reconnect" \(the page reloaded\), but the client is still NOT connected to the game server after 20s\. It shows: "Couldn't connect to server! \[Retry\] \[Work offline\]"\. The server may be down/);
+      return true;
+    });
+    assert.ok(Date.now() - started < 8000, 'gives up at once when the client shows that it could not connect');
+    assert.equal(loads(), 2);
+    // ... and "Retry" in that popup is the next way back
+    loads = await serveClient([appStub({ disconnected: true }) + reconnectPopup({ html: CANT_CONNECT }), appStub({ name: 'Guest 9', loaded: true })]);
+    assert.match(await reconnect(site, { timeoutMs: 10_000 }), /^Clicked "Retry" \(the page reloaded\); connected again as Guest 9/);
+    // no name ever comes (the socket never opens): bounded by timeoutMs
+    loads = await serveClient([appStub({ disconnected: true }) + reconnectPopup(), appStub({ name: '' })]);
+    started = Date.now();
+    await assert.rejects(reconnect(site, { timeoutMs: 3000 }), /the client is still NOT connected to the game server after 3s\. The server may be down/);
+    assert.ok(Date.now() - started < 9000, `bounded by the timeout (${Date.now() - started} ms)`);
+    // the page itself does not load (no network)
+    loads = await serveClient([appStub({ name: 'Tester', named: true, disconnected: true }), null]);
+    await assert.rejects(reconnect(site, { timeoutMs: 10_000 }), (e: unknown) => {
+      assert.ok(e instanceof SiteActionError);
+      assert.match(e.message, /^Reloading the page failed \(.*ERR_INTERNET_DISCONNECTED.*\)\. The client is NOT connected\. Check that the site is reachable/);
+      return true;
+    });
+    assert.equal(loads(), 2);
+    await page.unroute(`${CLIENT}**`);
   });
 });

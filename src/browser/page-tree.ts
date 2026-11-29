@@ -158,15 +158,25 @@ export function browserProbe(req: ProbeRequest): unknown {
    * The author of a chat line written by a user (Showdown's `.chat.chatmessage-<userid>` in chat
    * rooms, battle logs and PM windows), or null for anything else. Their text is untrusted.
    */
-  const chatAuthor = (el: Element): string | null => {
+  const shared = (window as unknown as { __shoggoth?: { untrustedTag?: (el: Element, o?: { includeMine?: boolean }) => string | null } }).__shoggoth;
+  /**
+   * The untrusted-content tag of an element ("[chat from X – untrusted]"), or null. With the page
+   * helpers (site/actions.ts authorOf) also for what the client shows without the author's name –
+   * a player's "/raw" box in a battle log, a PM invite – and for room HTML posted by staff or bots.
+   */
+  const chatTag = (el: Element): string | null => {
     const cls = typeof el.className === 'string' ? el.className : '';
     const m = /(?:^|\s)chatmessage-([a-z0-9]+)/.exec(cls);
-    if (!m) return null;
-    const u = el.querySelector('.username');
-    const raw = u?.getAttribute('data-name') || collapse(u?.textContent) || m[1]!;
-    return cut(collapse(raw).replace(/^[+%@*#&~☆§^]+/, '').replace(/:$/, '') || m[1]!, 40);
+    if (m) {
+      const u = el.querySelector('.username');
+      const raw = u?.getAttribute('data-name') || collapse(u?.textContent) || m[1]!;
+      return `[chat from ${cut(collapse(raw).replace(/^[+%@*#&~☆§^]+/, '').replace(/:$/, '') || m[1]!, 40)} – untrusted]`;
+    }
+    if (el.classList.contains('userstatus')) return '[status set by that user – untrusted]';
+    return shared?.untrustedTag ? shared.untrustedTag(el) : null;
   };
-  const untrustedTag = (who: string): string => `[chat from ${who} – untrusted]`;
+  /** The client's own popups are children of <body> (or of its .ps-overlay); a .ps-popup elsewhere is room HTML. */
+  const isClientPopup = (el: Element): boolean => el.matches('body > .ps-popup, body > .ps-overlay > .ps-popup');
 
   const hiddenStyle = (st: CSSStyleDeclaration): boolean =>
     st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse';
@@ -268,11 +278,24 @@ export function browserProbe(req: ProbeRequest): unknown {
       }
       const display = st.display;
       const cell = display === 'table-cell';
-      const who = chatAuthor(el);
-      const block = who !== null || (!cell && display !== 'contents' && !display.startsWith('inline'));
-      if (cell && !who) out.push('\t');
+      const msgTag = chatTag(el);
+      if (msgTag !== null) {
+        // every line of the message carries the tag (a multi-line "!code" box included)
+        const start = out.length;
+        for (let c = el.firstChild; c; c = c.nextSibling) walk(c);
+        const inner = out
+          .splice(start)
+          .join('')
+          .split('\n')
+          .map((l) => l.replace(/ +/g, ' ').trim())
+          .filter(Boolean)
+          .map((l) => `${msgTag} ${l}`);
+        out.push('\n', inner.join('\n'), '\n');
+        return;
+      }
+      const block = !cell && display !== 'contents' && !display.startsWith('inline');
+      if (cell) out.push('\t');
       else if (block) out.push('\n');
-      if (who !== null) out.push(`${untrustedTag(who)} `);
       for (let c = el.firstChild; c; c = c.nextSibling) walk(c);
       if (block) out.push('\n');
     };
@@ -313,7 +336,7 @@ export function browserProbe(req: ProbeRequest): unknown {
     const cls = el.classList;
     // Pokémon Showdown structures
     if (cls.contains('roomtab')) return 'tab';
-    if (cls.contains('ps-popup')) return 'dialog';
+    if (cls.contains('ps-popup') && isClientPopup(el)) return 'dialog';
     if (el.id === 'tooltipwrapper') return 'tooltip';
     if (cls.contains('ps-room')) return 'region';
     if (cls.contains('statbar') && el.closest('.battle')) return 'group';
@@ -552,7 +575,7 @@ export function browserProbe(req: ProbeRequest): unknown {
     };
     const rooms = visibleAll('.ps-room');
     const mains = rooms.length ? rooms : visibleAll('main, [role=main], article');
-    const popups = visibleAll('.ps-popup, [role=dialog], [role=alertdialog], dialog[open]').filter((p) => !mains.some((m) => m.contains(p)));
+    const popups = visibleAll('body > .ps-popup, body > .ps-overlay > .ps-popup, [role=dialog], [role=alertdialog], dialog[open]').filter((p) => !mains.some((m) => m.contains(p)));
     const tipEl = document.getElementById('tooltipwrapper');
     const tip = tipEl && isRendered(tipEl) && collapse(tipEl.textContent) ? [tipEl] : [];
     const covered = new Set<Element>([...mains, ...popups, ...tip]);
@@ -706,7 +729,7 @@ export function browserProbe(req: ProbeRequest): unknown {
       return;
     }
 
-    const author = inLeaf ? null : chatAuthor(el);
+    const author = inLeaf ? null : chatTag(el);
     if (author !== null) {
       // a chat line written by a user: one text line tagged as untrusted; the links/buttons inside it
       // are listed under it with the flag "untrusted"
@@ -717,7 +740,7 @@ export function browserProbe(req: ProbeRequest): unknown {
           depthCut = true;
           return;
         }
-        const item: TreeItem = { d: depth, role: 'text', name: cut(`${untrustedTag(author)} ${textOf(el, 1500)}`, 2000) };
+        const item: TreeItem = { d: depth, role: 'text', name: cut(`${author} ${textOf(el, 1500)}`, 2000) };
         if (req.refText) item.ref = refFor(el);
         if (!push(item)) return;
       }

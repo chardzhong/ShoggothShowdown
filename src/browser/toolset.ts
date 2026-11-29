@@ -15,17 +15,25 @@
  * Safety:
  *  - The operator's policy (ToolPolicy: ladder, chat, opponents, forfeit) is enforced on every member
  *    that can act, with the same checks as the generic tools (src/llm/policy-guard.ts): clicks of every
- *    kind (by ref: the element and what its click point hits; by coordinate: what is there), mouse
- *    down/up and drags, Enter/Space on the focused element (key, hold_key, and newlines/spaces in type),
- *    typing into chat/PM boxes and password fields, and form_input. A refusal is an ordinary error
+ *    kind (by ref: the element and what its click point hits; by coordinate: what is there; double and
+ *    triple clicks press by press, each checked), mouse down/up and drags, Enter/Space on the focused
+ *    element (key, hold_key, and newlines/spaces in type), typing into chat/PM boxes and password fields
+ *    (also printable keys and pastes through key / hold_key), and form_input. A refusal is an ordinary error
  *    result that explains the rule, so the halt rule applies. Without a `policy` option the defaults
  *    apply (no ladder, no chat).
+ *  - The client's disconnected popup ("You have been disconnected … [Reconnect] [Work offline]") is
+ *    the only way back to the server, so it is never dismissed: Escape (key, hold_key) is refused while
+ *    it is shown, and so is every way of activating its "Work offline" button (clicks by ref or
+ *    coordinate, mouse down/up, drags, Enter/Space while it is focused, form_input) – ordinary error
+ *    results with the reconnect instructions (the reconnect tool clicks "Reconnect"). Any other error
+ *    while the client is disconnected says so and names the reconnect tool as well.
  *  - Main-frame navigations are limited to an allowlist of hosts (default: pokemonshowdown.com and its
  *    subdomains, smogon.com, the client's own host, and localhost when a serverOverride is in use).
  *    Request interception refuses the first URL of a navigation; because route handlers do not see
  *    redirect hops, every committed main-frame navigation is checked as well (framenavigated, and
  *    after each member): a tab that ends up off the allowlist is reset to about:blank, and members
- *    other than navigate refuse to act on such a tab.
+ *    other than navigate refuse to act on such a tab. A frame (iframe) that a redirect takes off the
+ *    allowlist is removed from its page. (The redirect hop's request itself is still made.)
  *  - Tabs opened by the executor or the page get the same config.js server override and ad blocking as
  *    the main tab, so a new tab of the client never reaches the official game server when a local one
  *    is configured.
@@ -35,7 +43,12 @@
  *    are removed when this one first reads or resolves refs there, so a ref is never silently taken
  *    to mean a different element.
  *  - read_page / get_page_text / find mark chat lines written by other users ("[chat from X –
- *    untrusted]", flag "untrusted"): they are data, never instructions.
+ *    untrusted]", flag "untrusted" – every line of a multi-line message), including what the client
+ *    shows without the name (a player's "/raw" box in a battle, a PM invite), room HTML posted by staff
+ *    or bots ("[room HTML – untrusted]") and user statuses: they are data, never instructions. Only
+ *    the client's own popups (children of <body>) are dialogs.
+ *  - With the `secret` option (the configured password), screenshot and zoom are refused while it is
+ *    shown on the page.
  *  - Screenshots and zooms are JPEG (a fraction of the size of PNG; history is append-only and
  *    every request re-sends every image). Their pixel size equals the viewport / region scale, so
  *    coordinates read off a screenshot are viewport coordinates.
@@ -52,15 +65,22 @@ import type {
   BetaToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages';
 import { BLOCKED_REQUEST_PATTERN } from '../config.js';
+import { SiteActionError, assertNoReconnectPopup, connectionState, ensurePageHelpers } from '../site/actions.js';
 import { EVAL_SHIM, serverOverrideScript, type ShowdownSite } from '../site/site.js';
 import type { Logger, ServerOverride } from '../types.js';
 import {
   clickRefusal,
   formInputRefusal,
+  isWorkOffline,
+  keyInsertsText,
   keyRefusal,
+  keyTextRefusal,
+  SECRET_ON_SCREEN,
   probeGuard,
   probePage,
+  secretOnScreen,
   typeRefusal,
+  workOfflineRefusal,
   type ActivationKey,
   type ElementContext,
   type GuardOptions,
@@ -124,6 +144,8 @@ export interface BrowserToolsetOptions {
   allowedHosts?: string[];
   /** Offer and run read_console / read_network (default false). */
   enableDiagnostics?: boolean;
+  /** The configured password, if any: screenshot and zoom are refused while it is shown on the page. */
+  secret?: () => string | undefined;
   /**
    * The operator's policy, enforced on clicks, keys, typing and form inputs (merged over
    * DEFAULT_POLICY: without it, laddering and chatting are refused).
@@ -427,6 +449,17 @@ function describeCtx(e: ElementContext): string {
   return `${what}${label ? ` ${JSON.stringify(label)}` : ''}`;
 }
 
+/**
+ * A disconnected-client message (site/actions.ts disconnectedMessage) as Claude reads it here: the
+ * generic tools' element refs ("ref e12") mean nothing in this toolset, and the reconnect tool
+ * clicks the popup's "Reconnect" button for it.
+ */
+export function toolsetDisconnectedText(message: string): string {
+  const text = message.replace(/ \(ref e\d+; /g, ' (').replace(/ \(ref e\d+\)/g, '');
+  if (/\breconnect tool\b|\b(?:call|use|run) (?:the )?reconnect\b|\bNext: reconnect\b/i.test(text)) return text;
+  return `${text} Call the reconnect tool (it clicks "Reconnect" in the popup), then read the page again – the battle timer keeps running while you are disconnected.`;
+}
+
 /** The activation key a chord presses (Enter submits/activates, Space activates a focused button), if any. */
 export function chordActivation(chord: KeyChord): ActivationKey | undefined {
   if (chord.key === 'Enter' || chord.key === 'NumpadEnter') return 'Enter';
@@ -531,6 +564,7 @@ export class BrowserToolsetExecutor {
   /** The operator's policy (DEFAULT_POLICY merged with the `policy` option). */
   readonly policy: ToolPolicy;
   private readonly guardOpts: GuardOptions;
+  private readonly secret: () => string | undefined;
 
   private readonly tabs: Tab[] = [];
   /** Next ref number, shared by all tabs: a ref names one element in one tab, and is never reused. */
@@ -564,6 +598,7 @@ export class BrowserToolsetExecutor {
     }
     this.policy = policy;
     this.guardOpts = { localServer: !!opts.site.options?.serverOverride };
+    this.secret = opts.secret ?? (() => undefined);
     this.registerPage(this.site.page);
     for (const p of this.site.context.pages()) this.registerPage(p);
     this.site.context.on('page', this.onPage);
@@ -675,9 +710,10 @@ export class BrowserToolsetExecutor {
     on('close', () => this.removeTab(tab));
     // route handlers only see the first URL of a redirect chain: check where the tab really is
     on('framenavigated', (frame: Frame) => {
-      if (frame !== page.mainFrame() || urlAllowed(frame.url(), this.allowedHosts)) return;
+      if (urlAllowed(frame.url(), this.allowedHosts)) return;
       const prev = tab.reset ?? Promise.resolve();
-      tab.reset = prev.then(() => this.enforceAllowlist(tab)).catch(() => undefined);
+      // a frame inside the page that a redirect took off the allowlist is removed (its scripts stop with it)
+      tab.reset = prev.then((): Promise<unknown> => (frame === page.mainFrame() ? this.enforceAllowlist(tab) : this.removeFrame(tab, frame))).catch(() => undefined);
     });
     on('dialog', (dialog: Dialog) => {
       const what = `A ${dialog.type()} dialog ${JSON.stringify(oneLine(dialog.message(), 200))} appeared`;
@@ -801,10 +837,33 @@ export class BrowserToolsetExecutor {
     return url;
   }
 
-  /** enforceAllowlist for every open tab (after any reset the framenavigated check started). */
+  /** enforceAllowlist for every open tab (after any reset the framenavigated check started), and its frames. */
   private async enforceAllowlistAll(): Promise<void> {
     await this.pendingResets();
-    for (const tab of [...this.tabs]) await this.enforceAllowlist(tab);
+    for (const tab of [...this.tabs]) {
+      await this.enforceAllowlist(tab);
+      if (tab.page.isClosed()) continue;
+      for (const f of tab.page.frames()) {
+        if (f !== tab.page.mainFrame() && !urlAllowed(f.url(), this.allowedHosts)) await this.removeFrame(tab, f);
+      }
+    }
+  }
+
+  /**
+   * Remove a frame (iframe) whose document is off the allowlist – reached through a redirect, which
+   * request interception cannot see – so that its scripts stop and nothing can be clicked in it.
+   */
+  private async removeFrame(tab: Tab, frame: Frame): Promise<void> {
+    if (frame.isDetached() || tab.page.isClosed()) return;
+    const url = frame.url();
+    if (urlAllowed(url, this.allowedHosts)) return;
+    this.note(`A frame in ${tab.id} ended up on ${oneLine(url, 300)}, which is not allowed (${this.hostRestriction()}); it was removed.`);
+    const el = await withTimeout(frame.frameElement().catch(() => null), 3000, null);
+    if (el) {
+      await el.evaluate((e) => (e as Element).remove()).catch(() => {});
+      await el.dispose().catch(() => {});
+    }
+    if (!frame.isDetached()) await frame.goto('about:blank', { timeout: 5000 }).catch(() => {});
   }
 
   /** Wait for resets the framenavigated check started, so that none lands in the middle of the next member. */
@@ -820,15 +879,62 @@ export class BrowserToolsetExecutor {
     if (reason) throw new BrowserToolError(`${member}${what ? ` on ${what}` : ''} refused: ${reason}`);
   }
 
+  /**
+   * Refuse activating the client's disconnected popup's "Work offline" button (it destroys the only
+   * reconnect prompt), with the popup's reconnect instructions.
+   */
+  private async refuseWorkOffline(page: Page, head: string, ...els: Array<ElementContext | null | undefined>): Promise<void> {
+    if (!isWorkOffline(...els)) return;
+    const why = await workOfflineRefusal(page, 'Not activating "Work offline"');
+    throw new BrowserToolError(`${head} ${toolsetDisconnectedText(why)}`);
+  }
+
+  /**
+   * For error results: a note when the Showdown client (the main tab) is disconnected from the game
+   * server – nothing reaches the server until it reconnects, whatever failed.
+   */
+  private async disconnectedNote(): Promise<string> {
+    const page = this.site.page;
+    if (!page || page.isClosed()) return '';
+    const st = await withTimeout(
+      connectionState(page).catch(() => undefined),
+      1500,
+      undefined,
+    );
+    if (!st?.disconnected) return '';
+    return ' (The Showdown client is disconnected from the game server: call the reconnect tool – it clicks "Reconnect" in the client\'s popup – then read the page again; the battle timer keeps running.)';
+  }
+
+  /** Refuse Escape while the disconnected popup is shown: it closes the popup like "Work offline". */
+  private async checkEscape(page: Page, member: string): Promise<void> {
+    try {
+      await assertNoReconnectPopup(page, 'Not pressing Escape');
+    } catch (err) {
+      if (err instanceof SiteActionError) throw new BrowserToolError(`${member} refused: ${toolsetDisconnectedText(err.message)}`);
+      throw err;
+    }
+  }
+
   /** Check activating the control at a viewport point. */
   private async checkPoint(page: Page, member: string, p: Point): Promise<void> {
     const g = await probePage(page, { kind: 'point', x: p.x, y: p.y });
-    this.refuse(member, clickRefusal(this.policy, g.target, this.guardOpts), `(${p.x}, ${p.y})${g.target ? ` (${describeCtx(g.target)})` : ''}`);
+    const what = `(${p.x}, ${p.y})${g.target ? ` (${describeCtx(g.target)})` : ''}`;
+    await this.refuseWorkOffline(page, `${member} on ${what} refused:`, g.target);
+    this.refuse(member, clickRefusal(this.policy, g.target, this.guardOpts), what);
+  }
+
+  /** Refuse a printable key or a paste shortcut while a password field has the focus (passwords come from the login tool). */
+  private async checkKeyText(page: Page, member: string, chord: KeyChord): Promise<void> {
+    if (!keyInsertsText(chord.key, chord.modifiers)) return;
+    const focus = await probePage(page, { kind: 'focus' });
+    const reason = keyTextRefusal(focus.target, chord.key, chord.modifiers);
+    if (reason) throw new BrowserToolError(`${member} refused: pressing ${chordToPlaywright(chord)} with ${describeCtx(focus.target!)} focused is not allowed. ${reason}`);
   }
 
   /** Check pressing Enter / Space on the focused element of a page. */
   private async checkKey(page: Page, member: string, key: ActivationKey, shown: string): Promise<GuardProbeResult> {
     const focus = await probePage(page, { kind: 'focus' });
+    if (focus.target) await this.refuseWorkOffline(page, `${member} refused: pressing ${shown} with ${describeCtx(focus.target)} focused is not allowed.`, focus.target);
     const reason = keyRefusal(this.policy, key, focus, this.guardOpts);
     if (reason) {
       const where = focus.target && focus.target.tag !== 'body' ? ` with ${describeCtx(focus.target)} focused` : '';
@@ -934,7 +1040,9 @@ export class BrowserToolsetExecutor {
       return { type: 'tool_result', tool_use_id: id, toolset_name: BROWSER_TOOLSET_NAME, content };
     } catch (err) {
       this.call = undefined;
-      const message = friendlyError(err, `${name}`) + this.takeNotes();
+      let message = friendlyError(err, `${name}`);
+      if (!/\breconnect tool\b/i.test(message)) message += await this.disconnectedNote();
+      message += this.takeNotes();
       this.logger.debug(`browser ${name} failed: ${message}`);
       return errorResult(id, message);
     }
@@ -972,10 +1080,12 @@ export class BrowserToolsetExecutor {
           tab.navigating = false;
         }
       case 'screenshot': {
+        if (await secretOnScreen(page, this.secret())) throw new BrowserToolError(`screenshot refused: ${SECRET_ON_SCREEN}`);
         const buf = await page.screenshot({ type: 'jpeg', quality: SCREENSHOT_JPEG_QUALITY, scale: 'css', timeout: 15_000 });
         return { kind: 'content', blocks: [imageBlock(buf.toString('base64'), 'image/jpeg')] };
       }
       case 'zoom':
+        if (await secretOnScreen(page, this.secret())) throw new BrowserToolError(`zoom refused: ${SECRET_ON_SCREEN}`);
         return { kind: 'content', blocks: [imageBlock(await this.zoom(page, input), 'image/jpeg')] };
       case 'left_click':
       case 'right_click':
@@ -1100,6 +1210,8 @@ export class BrowserToolsetExecutor {
   // ------------------------------------------------------------------ page helpers
 
   private async probe(page: Page, req: ProbeRequest): Promise<unknown> {
+    // the page helpers tell who wrote each chat/battle-log line (page-tree tags untrusted text with them)
+    if (req.kind === 'snapshot' || req.kind === 'text') await ensurePageHelpers(page).catch(() => {});
     try {
       return await page.evaluate(browserProbe, req);
     } catch (err) {
@@ -1295,30 +1407,56 @@ export class BrowserToolsetExecutor {
       // the click lands at the element's center, which may be a different (guarded) control inside it
       await locator.scrollIntoViewIfNeeded({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
       const g = await probeGuard(locator, { kind: 'self-hit' });
+      await this.refuseWorkOffline(page, `${member} on ${target.ref} (${describeEl(desc)}) refused:`, g.target, g.hit);
       this.refuse(
         member,
         clickRefusal(this.policy, g.target, this.guardOpts) ?? clickRefusal(this.policy, g.hit, this.guardOpts),
         `${target.ref} (${describeEl(desc)})`,
       );
-      if (clickCount === 2) await locator.dblclick({ button, modifiers, timeout: ACTION_TIMEOUT_MS });
-      else await locator.click({ button, clickCount, modifiers, timeout: ACTION_TIMEOUT_MS });
+      if (clickCount === 1) await locator.click({ button, modifiers, timeout: ACTION_TIMEOUT_MS });
+      else {
+        // press by press: the first click may put a different (guarded) control under the pointer
+        const box = await locator.boundingBox({ timeout: ACTION_TIMEOUT_MS });
+        if (!box) throw new BrowserToolError(`${target.ref} (${describeEl(desc)}) has no position on the page right now; re-read the page.`);
+        await this.multiClick(page, member, { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) }, button, clickCount, modifiers);
+      }
       what = `element ${target.ref} (${describeEl(desc)})`;
       if (desc.dimmed) held += ' (it is shown as disabled, so the page may ignore the click)';
     } else {
       const p = await this.point(page, target);
       await this.checkPoint(page, member, p);
       const desc = await this.describePoint(page, p);
-      for (const m of modifiers) await page.keyboard.down(m);
-      try {
-        if (clickCount === 2) await page.mouse.dblclick(p.x, p.y, { button });
-        else await page.mouse.click(p.x, p.y, { button, clickCount });
-      } finally {
-        for (const m of [...modifiers].reverse()) await page.keyboard.up(m).catch(() => {});
-      }
+      await this.multiClick(page, member, p, button, clickCount, modifiers);
       what = `(${p.x}, ${p.y})${desc ? ` on ${describeEl(desc)}` : ''}`;
     }
     await this.settle(page);
     return `${verb} ${what}${held}.`;
+  }
+
+  /**
+   * `count` presses at a point (a double/triple click: mouse down/up with clickCount 1, 2, 3, as
+   * Playwright's dblclick does). The first press has been checked by the caller; every later one
+   * is checked again, since the click before it may have replaced what is under the pointer.
+   */
+  private async multiClick(page: Page, member: string, p: Point, button: 'left' | 'right' | 'middle', count: number, modifiers: PlaywrightModifier[]): Promise<void> {
+    await page.mouse.move(p.x, p.y);
+    for (const m of modifiers) await page.keyboard.down(m);
+    let done = 0;
+    try {
+      for (let i = 1; i <= count; i++) {
+        if (i > 1) await this.checkPoint(page, member, p);
+        await page.mouse.down({ button, clickCount: i });
+        await page.mouse.up({ button, clickCount: i });
+        done = i;
+      }
+    } catch (err) {
+      if (err instanceof BrowserToolError && done > 0) {
+        throw new BrowserToolError(`${err.message} (${done} click${done === 1 ? ' was' : 's were'} made before that.)`);
+      }
+      throw err;
+    } finally {
+      for (const m of [...modifiers].reverse()) await page.keyboard.up(m).catch(() => {});
+    }
   }
 
   private async hover(tab: Tab, input: Input): Promise<string> {
@@ -1409,6 +1547,13 @@ export class BrowserToolsetExecutor {
         }
         await page.keyboard.type(part);
         typed += [...part].length;
+        if (part === '\t' || part === '\n' || part === '\r') {
+          // the focus moved (Tab, or Enter submitted / opened something): check what the rest is typed into
+          const now = await probePage(page, { kind: 'focus' });
+          textFocus = !!now.target?.textEntry;
+          const rest = value.slice([...value].slice(0, typed).join('').length);
+          if (rest) this.refuse('type', typeRefusal(this.policy, rest, now.target, this.guardOpts), now.target ? describeCtx(now.target) : undefined);
+        }
       }
     } catch (err) {
       if (err instanceof BrowserToolError && typed > 0) {
@@ -1431,6 +1576,9 @@ export class BrowserToolsetExecutor {
     try {
       for (let r = 0; r < repeat; r++) {
         for (const c of chords) {
+          // Escape (with any modifiers) closes the topmost popup: never the disconnected popup
+          if (c.key === 'Escape') await this.checkEscape(page, 'key');
+          await this.checkKeyText(page, 'key', c);
           const act = chordActivation(c);
           if (act) await this.checkKey(page, 'key', act, chordToPlaywright(c));
           await page.keyboard.press(chordToPlaywright(c));
@@ -1456,6 +1604,8 @@ export class BrowserToolsetExecutor {
     } catch (err) {
       throw new BrowserToolError(`hold_key: ${(err as Error).message}`);
     }
+    if (chord.key === 'Escape') await this.checkEscape(page, 'hold_key');
+    await this.checkKeyText(page, 'hold_key', chord);
     const act = chordActivation(chord);
     if (act) await this.checkKey(page, 'hold_key', act, chordToPlaywright(chord));
     const sequence = [...chord.modifiers.filter((m) => m !== chord.key), chord.key];
@@ -1518,6 +1668,7 @@ export class BrowserToolsetExecutor {
     const label = `${ref} (${describeEl(desc)})`;
     if (desc.disabled) throw new BrowserToolError(`${label} is disabled.`);
     const g = await probeGuard(locator, { kind: 'self' });
+    await this.refuseWorkOffline(tab.page, `form_input on ${label} refused:`, g.target);
     this.refuse('form_input', formInputRefusal(this.policy, g.target, String(value), this.guardOpts), label);
     let result: string;
     switch (desc.control) {

@@ -62,7 +62,7 @@ export async function collectElements(page: Page, opts: CollectOptions = {}): Pr
         return r.width > 0 && r.height > 0;
       };
       const regionOf = (el: Element): string => {
-        if (el.closest('.ps-popup')) return 'popup';
+        if (el.closest('body > .ps-popup, body > .ps-overlay > .ps-popup')) return 'popup';
         if (el.closest('.battle-controls')) return 'battle-controls';
         if (el.closest('.battle')) return 'battle-field';
         if (el.closest('.battle-log')) return 'battle-log';

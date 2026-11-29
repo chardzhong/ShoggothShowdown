@@ -289,7 +289,10 @@ describe('ClaudeAgent on a local server', () => {
       assert.ok(Date.now() - t0 < 45_000, 'the fallback came before the 30 s turn timer ran out');
       // Claude is told in the next user message, after the tool results
       const second = fake.requests[1]!.params;
-      assert.deepEqual(lastUserTexts(second), [timerFallbackNote(pair.roomId, fb[0]!.choice)]);
+      // the note names only what the harness chose (no reasons, which quote the foe's nicknames)
+      assert.ok(fb[0]!.summary && /^Heuristic: /.test(fb[0]!.summary), fb[0]!.summary);
+      assert.doesNotMatch(fb[0]!.summary!, / – /);
+      assert.deepEqual(lastUserTexts(second), [timerFallbackNote(pair.roomId, fb[0]!.summary!)]);
       const waited = lastToolResults(second)[0]!;
       assert.ok(!waited.is_error, resultText(waited));
       // the fallback choice was played out: a later decision (next turn, or a forced switch after a faint) or the end

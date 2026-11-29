@@ -981,7 +981,11 @@ async function decideMove(obs: BattleObservation, data: HeuristicData, gen: numb
 
   // Badly outmatched? Switch to a teammate that walls the foe.
   const canSwitch = c.switches.some((s) => !s.disabled && !s.active && !s.fainted);
-  if (canSwitch && !gimmick && foes.length && me.hp > 25 && !ec.doubles) {
+  // "You might be trapped, so you won't be able to cancel a switch!": a foe may have a trapping
+  // ability that is not revealed yet (Shadow Tag, Arena Trap, Magnet Pull) – the server would
+  // refuse the switch ("[Unavailable choice] Can't switch: The active Pokémon is trapped").
+  const mightBeTrapped = /\bmight\b.*\btrapped\b/i.test(c.statusText ?? '');
+  if (canSwitch && !mightBeTrapped && !gimmick && foes.length && me.hp > 25 && !ec.doubles) {
     const threat = threatTo(me.types, foes, chart);
     const myBest = scored.find((s) => s.damaging)?.score ?? 0;
     const lowBoost = (me.boosts.atk ?? 1) <= 0.5 && (me.boosts.spa ?? 1) <= 0.5;
@@ -1005,9 +1009,9 @@ async function decideMove(obs: BattleObservation, data: HeuristicData, gen: numb
 
   // Nothing on the menu does anything here (immune, blocked, fails): rather switch out – to the
   // best switch-in, whatever its matchup – than click a move that has no effect; when trapped,
-  // at least use a move that does something.
+  // at least use a move that does something (also when the switch may be refused as trapped).
   if (best.score <= 0 && !gimmick) {
-    if (canSwitch && foes.length) {
+    if (canSwitch && foes.length && (!mightBeTrapped || scored.every((s) => s.futile))) {
       const pick = (await evaluateSwitches(obs, data, gen, chart, foes))[0];
       if (pick) {
         return {
@@ -1226,35 +1230,63 @@ function timeToHover(obs: BattleObservation): boolean {
   return !(obs.timer.on && obs.timer.secondsLeft !== undefined && obs.timer.secondsLeft <= 30);
 }
 
-async function playTurn(site: ShowdownSite, data: SiteData, observed: BattleObservation): Promise<string> {
+/** A choice the heuristic made: for whom (turn and actor) and what. */
+interface MadeChoice {
+  turn: number;
+  actor: string;
+  decision: HeuristicDecision;
+}
+
+/** Another decision than `rejected` for the same position: without gimmicks, never the same option. */
+async function decideAgain(obs: BattleObservation, data: HeuristicData, rejected: HeuristicDecision): Promise<HeuristicDecision | undefined> {
+  const retry = await decide(obs, data, { noTera: true });
+  return retry && !sameChoice(retry, rejected) ? retry : fallbackDecision(obs, rejected);
+}
+
+/**
+ * Decide and click for the observed decision. `avoid`: a choice the server rejected after it
+ * was shown as made (a late "[Invalid choice]") – not made again for the same turn and Pokémon.
+ */
+async function playTurn(site: ShowdownSite, data: SiteData, observed: BattleObservation, avoid?: MadeChoice): Promise<{ text: string; made?: MadeChoice }> {
   const obs = await withFieldInfo(site, observed);
   const state = obs.controls.state;
-  if (obs.ended) return `The battle is over${obs.ended.winner ? ` (${obs.ended.winner} won)` : ''}; nothing to decide.`;
+  if (obs.ended) return { text: `The battle is over${obs.ended.winner ? ` (${obs.ended.winner} won)` : ''}; nothing to decide.` };
   if (state !== 'move' && state !== 'switch' && state !== 'team-preview') {
-    return `Nothing to decide right now (state: ${state}${obs.controls.statusText ? ` – ${obs.controls.statusText}` : ''}).`;
+    return { text: `Nothing to decide right now (state: ${state}${obs.controls.statusText ? ` – ${obs.controls.statusText}` : ''}).` };
   }
   let teraRooms = teraRegistered.get(site);
   if (!teraRooms) teraRegistered.set(site, (teraRooms = new Set()));
   const species = ownSpeciesFor(site, obs.roomId);
   if (timeToHover(obs)) await learnOwnSpecies(species, obs, (ref) => inspect(site, obs.roomId, ref));
-  const decision = (await decide(withOwnSpecies(obs, species), data, { noTera: teraRooms.has(obs.roomId) })) ?? fallbackDecision(obs);
+  const known = withOwnSpecies(obs, species);
+  const actor = actorOf(obs);
+  const rejected = avoid && avoid.turn === obs.turn && avoid.actor === actor ? avoid.decision : undefined;
+  let decision = (await decide(known, data, { noTera: teraRooms.has(obs.roomId) })) ?? fallbackDecision(obs);
+  let note = '';
+  if (decision && rejected && sameChoice(decision, rejected)) {
+    decision = await decideAgain(known, data, rejected);
+    note = ` (instead of ${describeDecision(rejected)}, which the server rejected)`;
+  }
   if (!decision) throw new BattleActionError(`No usable option in ${obs.roomId} (state: ${state}).`);
   try {
     const res = await execute(site, obs.roomId, decision);
     if (decision.gimmick === 'terastallize') teraRooms.add(obs.roomId);
-    return `Heuristic: ${describeDecision(decision)} – ${decision.reason}. ${res}`;
+    return { text: `Heuristic: ${describeDecision(decision)}${note} – ${decision.reason}. ${res}`, made: { turn: obs.turn, actor, decision } };
   } catch (err) {
     if (!(err instanceof BattleActionError)) throw err;
     // Decide again for whoever is choosing now (a rejection resets this turn's choices),
     // without gimmicks, and never the same option for the same Pokémon.
     const again = await observeBattle(site, obs.roomId, { maxLogLines: 1 });
-    if (again.ended) return `Heuristic: ${describeDecision(decision)} – the battle ended meanwhile.`;
-    const sameActor = actorOf(again) === actorOf(obs);
+    if (again.ended) return { text: `Heuristic: ${describeDecision(decision)} – the battle ended meanwhile.` };
+    const sameActor = actorOf(again) === actor;
     let retry = await decide(withOwnSpecies(again, species), data, { noTera: true });
     if (!retry || (sameActor && sameChoice(retry, decision))) retry = fallbackDecision(again, sameActor ? decision : undefined);
     if (!retry) throw err;
     const res = await execute(site, obs.roomId, retry);
-    return `Heuristic: ${describeDecision(decision)} failed (${err.message}); retried with ${describeDecision(retry)}. ${res}`;
+    return {
+      text: `Heuristic: ${describeDecision(decision)} failed (${err.message}); retried with ${describeDecision(retry)}. ${res}`,
+      made: { turn: again.turn, actor: actorOf(again), decision: retry },
+    };
   }
 }
 
@@ -1264,14 +1296,43 @@ async function playTurn(site: ShowdownSite, data: SiteData, observed: BattleObse
  * only when no option could be chosen at all (or the room is not open).
  */
 export async function playHeuristicTurn(site: ShowdownSite, data: SiteData, roomId?: string): Promise<string> {
-  const obs = await observeBattle(site, roomId, { maxLogLines: 1 });
-  return playTurn(site, data, obs);
+  return (await playHeuristicTurnResult(site, data, roomId)).text;
 }
+
+/**
+ * playHeuristicTurn with a `summary` built only from what the harness itself chose – the move (with
+ * its gimmick and foe slot) or the own Pokémon switched in / led with – for text that must carry
+ * no page content (the timer-fallback "[harness]" note: the reasons name the foe's Pokémon by
+ * nickname, which the opponent chooses).
+ */
+export async function playHeuristicTurnResult(site: ShowdownSite, data: SiteData, roomId?: string): Promise<{ text: string; summary: string }> {
+  const obs = await observeBattle(site, roomId, { maxLogLines: 1 });
+  const r = await playTurn(site, data, obs);
+  return { text: r.text, summary: r.made ? `Heuristic: ${harnessDescription(r.made.decision)}` : 'Heuristic: nothing needed choosing' };
+}
+
+/** describeDecision without names from the page: a doubles target is given by its slot only. */
+export function harnessDescription(d: HeuristicDecision): string {
+  if (d.action === 'team-preview') return `lead ${d.choice}`;
+  if (d.action === 'switch') return `switch to ${d.choice}`;
+  return `${d.choice}${d.gimmick ? ` + ${d.gimmick}` : ''}${d.target ? ` → foe slot ${d.target}` : ''}`;
+}
+
+/**
+ * How many late "[Invalid choice]"s per turn playHeuristicBattle answers by choosing again
+ * (a rejected choice is not repeated for the same turn and Pokémon) before it gives up.
+ */
+export const MAX_LATE_REJECTIONS_PER_TURN = 3;
 
 /**
  * Play a whole battle with the heuristic: wait_for_turn → decide → click, until it ends.
  * Returns the final observation (`ended` set), or the latest one when `maxDecisions` is
  * reached. `onDecision` receives a line per decision (errors are reported as "ERROR …").
+ *
+ * waitForTurn throws "The server rejected your last choice …" when an "[Invalid choice]" arrives
+ * after the choice was shown as made (server lag); by then it has clicked Cancel and the decision
+ * controls are back, so the battle goes on: the next decision avoids the rejected option (at most
+ * MAX_LATE_REJECTIONS_PER_TURN times per turn).
  */
 export async function playHeuristicBattle(
   site: ShowdownSite,
@@ -1285,6 +1346,9 @@ export async function playHeuristicBattle(
   let decisions = 0;
   let errors = 0;
   let timeouts = 0;
+  let last: MadeChoice | undefined;
+  let avoid: MadeChoice | undefined;
+  let late = { turn: Number.NaN, count: 0 };
   for (;;) {
     if (opts.signal?.aborted) {
       const e = new Error('playHeuristicBattle was aborted');
@@ -1296,6 +1360,15 @@ export async function playHeuristicBattle(
       obs = await waitForTurn(site, room, { signal: opts.signal, logCursor: cursor, timeoutMs: 180_000 });
     } catch (err) {
       if (err instanceof BattleActionError && /^Timed out after/.test(err.message) && ++timeouts < 5) continue;
+      if (err instanceof BattleActionError && /^The server rejected your last choice/.test(err.message)) {
+        const turn = last?.turn ?? -1;
+        if (late.turn !== turn) late = { turn, count: 0 };
+        if (++late.count <= MAX_LATE_REJECTIONS_PER_TURN) {
+          opts.onDecision?.(`Turn ${turn < 0 ? '?' : turn}: ERROR ${err.message}`);
+          avoid = last;
+          continue;
+        }
+      }
       throw err;
     }
     timeouts = 0;
@@ -1304,9 +1377,11 @@ export async function playHeuristicBattle(
     if (obs.ended || decisions >= maxDecisions) return obs;
     decisions++;
     try {
-      const text = await playTurn(site, data, obs);
+      // (avoid only applies to its own turn and Pokémon: playTurn checks)
+      const played = await playTurn(site, data, obs, avoid);
+      last = played.made;
       errors = 0;
-      opts.onDecision?.(`Turn ${obs.turn}: ${text}`);
+      opts.onDecision?.(`Turn ${obs.turn}: ${played.text}`);
     } catch (err) {
       if (!(err instanceof BattleActionError)) throw err;
       opts.onDecision?.(`Turn ${obs.turn}: ERROR ${err.message}`);

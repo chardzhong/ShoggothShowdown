@@ -110,7 +110,7 @@ export type AgentEvent =
   | { type: 'tool_result'; name: string; isError: boolean; text: string; hasImage: boolean; ms: number }
   | { type: 'usage'; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number; totalCostUsd: number }
   | { type: 'battle'; roomId: string; url: string; event: 'started' | 'ended'; summary?: string }
-  | { type: 'timer_fallback'; roomId: string; choice: string }
+  | { type: 'timer_fallback'; roomId: string; choice: string; summary?: string }
   | { type: 'warning'; message: string }
   | { type: 'error'; message: string };
 

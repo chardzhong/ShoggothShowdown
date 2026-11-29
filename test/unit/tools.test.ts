@@ -313,6 +313,19 @@ describe('element-level guards and battle rendering (real page)', () => {
     const pw = await run(ctx, 'type_text', { ref: 'e9007', text: 'secret' });
     assert.equal(pw.isError, true);
     assert.match(pw.text, /Do not type passwords/);
+    // RT-EXEC-8 (generic tools): press_key cannot type into a password field either
+    await page.focus(`[${REF_ATTR}="e9007"]`);
+    for (const key of ['h', 'Shift+A', 'Control+v', 'Shift+Insert']) {
+      const k = await run(ctx, 'press_key', { key });
+      assert.equal(k.isError, true, key);
+      assert.match(k.text, /Do not type passwords/, key);
+    }
+    assert.equal(await page.locator(`[${REF_ATTR}="e9007"]`).inputValue(), '');
+    assert.equal((await run(ctx, 'press_key', { key: 'Tab' })).isError, undefined, 'Tab moves on');
+    // RT-CHAT-1 (generic tools): " /dt …" with a leading space is a plain message
+    const lead = await run(ctx, 'type_text', { ref: 'e9005', text: ' /dt hello lobby', submit: true });
+    assert.equal(lead.isError, true);
+    assert.match(lead.text, /Chatting is disabled/);
     // stale ref
     const stale = await run(ctx, 'click', { ref: 'e123456' });
     assert.equal(stale.isError, true);
@@ -408,6 +421,194 @@ describe('element-level guards and battle rendering (real page)', () => {
     // list_battles knows it
     const list = await run(ctx, 'list_battles');
     assert.match(list.text, new RegExp(`${roomId} \\[current\\].*your decision \\(move\\)`));
+  });
+
+  it('chat tagging (done by the battle layer): the opponent and spectators are tagged; your own and the server\'s lines are not', async () => {
+    const html = fixture('battle/singles-move.html');
+    const roomId = /id="room-(battle-[^"]+)"/.exec(html)![1]!;
+    await page.setContent(`<html><body>${html}</body></html>`, { waitUntil: 'domcontentloaded' });
+    const ctx = createToolContext({ site, data: {} as SiteData });
+    await run(ctx, 'battle_state');
+    await page.evaluate((id) => {
+      const inner = document.querySelector(`#room-${id} .battle-log .inner`)!;
+      const add = (cls: string, html: string) => {
+        const div = document.createElement('div');
+        div.className = cls;
+        div.innerHTML = html;
+        inner.appendChild(div);
+      };
+      add('chat chatmessage-shoga7458 mine', '<strong>ShogA7458:</strong> <em>my own line</em>');
+      add('battle-history', 'ShogB7458: a server line that looks like chat');
+      add('chat chatmessage-shogb7458', '<strong>ShogB7458:</strong> <em>first line<br>second line</em>');
+    }, roomId);
+    const res = await run(ctx, 'battle_state');
+    assert.match(res.text, /^ {2}ShogA7458: my own line$/m);
+    assert.match(res.text, /^ {2}ShogB7458: a server line that looks like chat$/m);
+    assert.match(res.text, /^ {2}\[chat from the opponent – untrusted\] ShogB7458: first line$/m);
+    assert.match(res.text, /^ {2}\[chat from the opponent – untrusted\] second line$/m, 'every line of a chat message is tagged');
+    assert.equal(res.text.match(/\[chat from/g)?.length, 2);
+  });
+
+  it('choices with a turn that is not the current one are refused before anything is clicked; the state shows the turn (T5)', async () => {
+    const clicks = () => page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks);
+    const load = async (name: string) => {
+      await page.setContent(`<html><body>${fixture(`battle/${name}.html`)}</body></html>`, { waitUntil: 'domcontentloaded' });
+      await page.evaluate(() => {
+        const w = window as unknown as { __clicks: string[] };
+        w.__clicks = [];
+        document.addEventListener('click', (e) => w.__clicks.push((e.target as Element).closest('button')?.getAttribute('name') ?? '?'), true);
+      });
+      return createToolContext({ site, data: {} as SiteData });
+    };
+    let ctx = await load('singles-move');
+    const st = await run(ctx, 'battle_state');
+    assert.match(st.text, /^Current turn: 1 – pass turn: 1 with your choice/m);
+    const stale = await run(ctx, 'choose_move', { move: 'Knock Off', turn: 3 });
+    assert.equal(stale.isError, true);
+    assert.equal(stale.text, 'It is now turn 1, not 3: the position changed. Call battle_state.');
+    assert.equal((await run(ctx, 'switch_pokemon', { pokemon: 'Ceruledge', turn: 0 })).text, 'It is now turn 1, not 0: the position changed. Call battle_state.');
+    assert.deepEqual(await clicks(), [], 'nothing was clicked');
+    // the current turn goes ahead (this static page does not answer the click)
+    const now = await run(ctx, 'choose_move', { move: 'Knock Off', turn: 1 });
+    assert.doesNotMatch(now.text, /It is now turn/);
+    assert.deepEqual(await clicks(), ['chooseMove']);
+    // without turn: unchanged
+    assert.doesNotMatch((await run(ctx, 'choose_move', { move: 'Knock Off' })).text, /It is now turn/);
+    // team preview is turn 0; a forced switch keeps the number of its turn
+    ctx = await load('preview-team-preview');
+    assert.match((await run(ctx, 'battle_state')).text, /^Current turn: 0 \(team preview\) – pass turn: 0/m);
+    assert.equal((await run(ctx, 'team_preview', { lead: 1, turn: 1 })).text, 'It is now turn 0, not 1: the position changed. Call battle_state.');
+    ctx = await load('singles-forced-switch');
+    assert.match((await run(ctx, 'wait_for_turn', { timeout_seconds: 5 })).text, /^Your decision \(turn 2, switch\)[\s\S]*^Current turn: 2 \(forced switch\)/m);
+    assert.equal((await run(ctx, 'switch_pokemon', { pokemon: 'Ceruledge', turn: 3 })).text, 'It is now turn 2, not 3: the position changed. Call battle_state.');
+    assert.deepEqual(await clicks(), []);
+    // the schemas: optional integer ≥ 0, documented
+    for (const name of ['choose_move', 'switch_pokemon', 'team_preview']) {
+      const schema = toolInputJsonSchema(toolByName(tools, name)!) as { properties: Record<string, { type?: string; minimum?: number; description?: string }>; required?: string[] };
+      assert.equal(schema.properties.turn?.type, 'integer', name);
+      assert.equal(schema.properties.turn?.minimum, 0, name);
+      assert.match(schema.properties.turn?.description ?? '', /battle_state/, name);
+      assert.ok(!(schema.required ?? []).includes('turn'), `${name}: turn is optional`);
+      assert.match(toolByName(tools, name)!.description, /turn/, name);
+    }
+    assert.equal((await run(ctx, 'choose_move', { move: 1, turn: 1.5 })).isError, true, 'whole numbers only');
+  });
+
+  it('a disconnected client: battle hint, errors name reconnect, Escape and "Work offline" are refused (T1, T2)', async () => {
+    const html = fixture('battle/singles-move.html');
+    await page.setContent(
+      `<html><body>${html}${fixture('lobby/reconnect-popup.html')}<script>
+        window.__escapes = 0; window.__clicks = [];
+        document.addEventListener('keydown', (e) => {
+          if (e.keyCode !== 27) return;
+          window.__escapes++;
+          document.querySelector('.ps-overlay')?.remove();
+        });
+        document.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) window.__clicks.push(b.textContent.trim()); }, true);
+        document.querySelector('.ps-popup form').addEventListener('submit', (e) => e.preventDefault());
+      </script></body></html>`,
+      { waitUntil: 'domcontentloaded' },
+    );
+    await page.evaluate((attr) => {
+      document.querySelector('.ps-popup button[name=close]')!.setAttribute(attr, 'e9301');
+      document.querySelector('.ps-popup button[type=submit]')!.setAttribute(attr, 'e9302');
+    }, REF_ATTR);
+    const ctx = createToolContext({ site, data: {} as SiteData });
+    const st = await run(ctx, 'battle_state');
+    assert.equal(st.isError, undefined, st.text);
+    assert.match(st.text, /CONNECTION LOST/);
+    assert.match(st.text, /\nNext: reconnect \(click Reconnect in the popup\), then battle_state – the battle timer keeps running\.?$/);
+    assert.doesNotMatch(st.text, /Next: choose_move/);
+    // errors caused by the lost connection say what to do
+    const mv = await run(ctx, 'choose_move', { move: 'Knock Off' });
+    assert.equal(mv.isError, true);
+    assert.match(mv.text, /disconnected/);
+    assert.match(mv.text, /\nNext: reconnect \(click Reconnect in the popup\), then battle_state – the battle timer keeps running\.$/);
+    assert.match((await run(ctx, 'look')).text, /\nNext: reconnect \(click Reconnect in the popup\), then look/);
+    // Escape (any modifiers) would close the popup for good
+    for (const key of ['Escape', 'esc', 'Shift+Escape', 'Control+Escape']) {
+      const r = await run(ctx, 'press_key', { key });
+      assert.equal(r.isError, true, key);
+      assert.match(r.text, /^Not pressing Escape: .*disconnected/, key);
+      assert.match(r.text, /reconnect/, key);
+    }
+    // so would "Work offline": click, select_option, Enter/Space while it is focused
+    for (const [tool, input] of [['click', { ref: 'e9301' }], ['click', { ref: 'e9301', double: true }], ['select_option', { ref: 'e9301', value: 'x' }]] as const) {
+      const r = await run(ctx, tool, input);
+      assert.equal(r.isError, true, tool);
+      assert.match(r.text, /^Not clicking "Work offline": .*disconnected/, tool);
+      assert.match(r.text, /Next: reconnect/, tool);
+    }
+    await page.focus('.ps-popup button[name=close]');
+    for (const key of ['Enter', 'Space', ' ', 'NumpadEnter']) {
+      const r = await run(ctx, 'press_key', { key });
+      assert.equal(r.isError, true, key);
+      assert.match(r.text, /^Not pressing (Enter|Space) on "Work offline": .*disconnected/, key);
+    }
+    assert.equal(await page.evaluate(() => (window as unknown as { __escapes: number }).__escapes), 0);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), []);
+    assert.equal(await page.locator('.ps-popup').count(), 1, 'the popup is still there');
+    // the way back is allowed
+    const rc = await run(ctx, 'click', { ref: 'e9302' });
+    assert.equal(rc.isError, undefined, rc.text);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), ['Reconnect']);
+    // the reconnect tool is a Showdown tool that says the timer keeps running
+    const tool = toolByName(tools, 'reconnect')!;
+    assert.equal(tool.kind, 'showdown');
+    assert.match(tool.description, /Reconnect/);
+    assert.match(tool.description, /timer keeps running/);
+    // connected: nothing to do, and the state afterwards
+    await page.setContent('<html><body><p>connected</p></body></html>');
+    const ok = await run(ctx, 'reconnect');
+    assert.equal(ok.isError, undefined, ok.text);
+    assert.match(ok.text, /nothing to do/);
+    assert.match(ok.text, /\nConnection state afterwards: connected\./);
+  });
+
+  it('wait_for_turn: a late "[Invalid choice]" returns the reason with the battle state to choose again from', async () => {
+    await page.setContent(
+      `<html><body>${fixture('battle/singles-waiting.html')}<script>
+        // like the client: Cancel brings the move menu back
+        document.querySelector('button[name=undoChoice]').addEventListener('click', () => {
+          document.querySelector('.battle-controls .controls').innerHTML =
+            '<div class="whatdo">What will <strong>Quagsire</strong> do?</div>' +
+            '<div class="movemenu"><button name="chooseMove" value="1" class="movebutton" data-move="Earthquake">Earthquake<br><small class="type">Ground</small> <small class="pp">16/16</small></button></div>';
+        });
+      </script></body></html>`,
+      { waitUntil: 'domcontentloaded' },
+    );
+    const roomId = 'battle-gen9randombattle-507';
+    const ctx = createToolContext({ site, data: {} as SiteData });
+    const wait = run(ctx, 'wait_for_turn', { timeout_seconds: 20 });
+    await new Promise((r) => setTimeout(r, 400));
+    await page.evaluate((id) => {
+      const div = document.createElement('div');
+      div.className = 'chat message-error';
+      div.textContent = "[Invalid choice] Can't move: Quagsire's Earthquake is disabled";
+      document.querySelector(`#room-${id} .battle-log .inner`)!.appendChild(div);
+    }, roomId);
+    const r = await wait;
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /^The server rejected your last choice in battle-gen9randombattle-507: \[Invalid choice\] Can't move/);
+    assert.match(r.text, /Now: MOVE/);
+    assert.match(r.text, /Moves \(choose_move by name or number\):\n {4}1\. \[e\d+\] Earthquake/);
+    assert.match(r.text, /Next: choose_move/);
+    assert.equal(ctx.state.currentBattle, roomId);
+  });
+
+  it('screenshot passes on the site layer\'s image and names its format (T6)', async () => {
+    await page.setContent('<html><body style="background:#3a6"><h1>Shot</h1><button>B</button></body></html>');
+    await page.evaluate((attr) => document.querySelector('button')!.setAttribute(attr, 'e9401'), REF_ATTR);
+    const ctx = createToolContext({ site, data: {} as SiteData });
+    for (const input of [{}, { ref: 'e9401' }, { full_page: true }]) {
+      const r = await run(ctx, 'screenshot', input);
+      assert.equal(r.isError, undefined, r.text);
+      const img = r.image!;
+      const bytes = Buffer.from(img.data, 'base64');
+      const magic = bytes[0] === 0xff && bytes[1] === 0xd8 ? 'image/jpeg' : bytes.subarray(1, 4).toString('latin1') === 'PNG' ? 'image/png' : '?';
+      assert.equal(img.mediaType, magic, 'the media type matches the data');
+      assert.match(r.text, new RegExp(`^Screenshot of .+ \\(${img.mediaType.slice('image/'.length).toUpperCase()}\\)\\.$`));
+    }
   });
 
   it('battle_state records ended battles', async () => {

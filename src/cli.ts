@@ -20,7 +20,7 @@ import { parseArgs } from 'node:util';
 import { DEFAULT_FORMAT, DEFAULT_MODEL, toID } from './config.js';
 import { SiteData } from './data/site-data.js';
 import { portInUse, startLocalServer, type LocalServer } from './dev/local-server.js';
-import { ClaudeAgent, type AnthropicLike } from './llm/agent.js';
+import { ClaudeAgent, GOAL_IMPOSSIBLE, browserGoneReason, type AnthropicLike, type ClaudeAgentOptions, type RunExtra } from './llm/agent.js';
 import { playHeuristicBattle } from './llm/heuristic.js';
 import type { AgentEvent, AgentRunResult, CredentialsProvider, Effort, ToolPolicy } from './llm/tool-types.js';
 import { runMcpStdio } from './mcp/server.js';
@@ -143,6 +143,35 @@ export interface CliDeps {
   signal?: AbortSignal;
   /** Install SIGINT/SIGTERM/SIGHUP handlers that stop the command gracefully (default true). */
   handleSignals?: boolean;
+  /** `play`: open the web client (tests inject a stand-in; default: a browser launched for the CLI). */
+  openSite?: (so: SiteOptions) => Promise<ShowdownSite>;
+  /** `play`: create the agent (tests inject a fake; default `new ClaudeAgent(opts)`). */
+  createAgent?: (opts: ClaudeAgentOptions) => PlayAgent;
+  /** `play`: the open battle rooms (default activeBattles). */
+  activeBattles?: (site: ShowdownSite) => Promise<string[]>;
+  /** `play`: a cheap look at a battle room (default observeBattle with one log line). */
+  observeBattle?: (site: ShowdownSite, roomId: string) => Promise<Pick<BattleObservation, 'ended' | 'controls'>>;
+  /** `play`: play a battle to its end without Claude (default playHeuristicBattle). */
+  playHeuristicBattle?: (
+    site: ShowdownSite,
+    data: SiteData,
+    roomId: string,
+    opts: { signal?: AbortSignal; onDecision?: (text: string) => void },
+  ) => Promise<Pick<BattleObservation, 'ended'>>;
+}
+
+/** What `play` needs from the agent. */
+export interface PlayAgent {
+  run(goal: string, extra?: RunExtra): Promise<AgentRunResult>;
+}
+
+/** A battle Claude left in progress, which the harness then played out with the heuristic player (`play --json`: harnessFinished). */
+export interface HarnessFinish {
+  roomId: string;
+  /** The result once the heuristic player finished it ("X won (you won)", "tie"). */
+  result?: string;
+  /** Why it could not be finished. */
+  error?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +242,13 @@ Policy:
 
 Output:
   --json                 print the result as JSON on stdout
-  -v, --verbose          more detail (tool results, token usage)`,
+  -v, --verbose          more detail (tool results, token usage)
+
+If Claude stops while one of its battles is still in progress, the harness plays that battle to the end
+with its built-in heuristic player (and says so), so it is not lost on the timer.
+Exit status: 0 goal completed; 1 failure (an error, a refusal, "Goal impossible", fewer battles than
+--games, or a battle the harness had to finish); 2 usage error; 3 --max-cost / --max-steps reached;
+130 interrupted.`,
 
   mcp: `Usage: shoggoth mcp [options]
 
@@ -715,6 +750,30 @@ export function agentEventPrinter(
   };
 }
 
+/** The result line of a finished battle (as the agent reports it). */
+export function battleEndSummary(ended: NonNullable<BattleObservation['ended']>): string {
+  if (ended.tie) return 'tie';
+  return `${ended.winner ?? 'someone'} won${ended.youWon ? ' (you won)' : ' (you lost)'}`;
+}
+
+/**
+ * The exit code of `play`: 130 after an interruption; 1 when Claude left a battle unfinished (even if
+ * the harness then finished it) – also after a limit was reached; otherwise by the stop reason
+ * (exitCodeFor), except that an end_turn only counts as success when Claude did not say "Goal
+ * impossible" and, for a goal with a number of games, that many battles have a result.
+ */
+export function playExitCode(
+  result: Pick<AgentRunResult, 'stopReason' | 'finalText' | 'battles'>,
+  opts: { aborted?: boolean; leftUnfinished?: number; games?: number } = {},
+): number {
+  if (opts.aborted || result.stopReason === 'aborted') return 130;
+  if ((opts.leftUnfinished ?? 0) > 0) return 1;
+  if (result.stopReason !== 'end_turn') return exitCodeFor(result.stopReason);
+  if (GOAL_IMPOSSIBLE.test(result.finalText)) return 1;
+  if (opts.games !== undefined && result.battles.filter((b) => b.result !== undefined).length < opts.games) return 1;
+  return 0;
+}
+
 export function exitCodeFor(stop: AgentRunResult['stopReason']): number {
   switch (stop) {
     case 'end_turn':
@@ -729,14 +788,21 @@ export function exitCodeFor(stop: AgentRunResult['stopReason']): number {
   }
 }
 
-export function renderRunSummary(result: AgentRunResult, opts: { localPort?: number } = {}): string {
+export function renderRunSummary(result: AgentRunResult, opts: { localPort?: number; harnessFinished?: readonly HarnessFinish[] } = {}): string {
   const lines = [`Result: ${result.stopReason} – ${result.steps} API call${result.steps === 1 ? '' : 's'}, ~$${result.totalCostUsd.toFixed(4)}`];
   if (result.error) lines.push(`Error: ${result.error}`);
+  const byHarness = new Map((opts.harnessFinished ?? []).map((h) => [h.roomId, h]));
   if (result.battles.length) {
     lines.push('Battles:');
     for (const b of result.battles) {
       const where = opts.localPort !== undefined ? `(local server, port ${opts.localPort})` : b.url;
-      lines.push(`  ${b.roomId}: ${b.result ?? 'unfinished'}  ${where}`);
+      const h = byHarness.get(b.roomId);
+      const what = h
+        ? h.result !== undefined
+          ? `${h.result} – Claude left it unfinished; the harness's heuristic player finished it`
+          : `unfinished – Claude left it, and the harness's heuristic player could not finish it${h.error ? ` (${oneLine(h.error, 200)})` : ''}`
+        : (b.result ?? 'unfinished');
+      lines.push(`  ${b.roomId}: ${what}  ${where}`);
     }
   } else lines.push('Battles: none');
   if (result.finalText.trim()) lines.push(`Claude's summary:\n${indent(result.finalText.trim())}`);
@@ -852,13 +918,13 @@ interface Ctx {
 }
 
 async function cmdPlay(o: PlayOptions, c: Ctx): Promise<number> {
-  if (!c.deps.client && !hasApiKey(c.env)) throw new CliError(NO_API_KEY, 2);
+  if (!c.deps.client && !c.deps.createAgent && !hasApiKey(c.env)) throw new CliError(NO_API_KEY, 2);
   const goal = buildGoal(o);
   const target = await resolveServer(o.server, c.io, o.verbose);
   let site: ShowdownSite | undefined;
   try {
     c.io.err(`Opening the web client – game server: ${target.describe}${o.headed ? ' (headed)' : ''}…`);
-    site = await openSite(siteOptionsFor(o, target, c.logger('site', 'warn')));
+    site = await (c.deps.openSite ?? openSite)(siteOptionsFor(o, target, c.logger('site', 'warn')));
     let username: string | undefined;
     if (o.username) {
       try {
@@ -871,7 +937,7 @@ async function cmdPlay(o: PlayOptions, c: Ctx): Promise<number> {
     const opponents = o.mode?.kind === 'challenge' ? [o.mode.user] : o.mode?.kind === 'accept' && o.mode.from ? [o.mode.from] : undefined;
     const policy: Partial<ToolPolicy> = { allowChat: o.allowChat, allowLadder: o.allowLadder, ...(opponents ? { allowedOpponents: opponents } : {}) };
     const credentials: CredentialsProvider = o.username ? { username: o.username, password: o.password } : {};
-    const agent = new ClaudeAgent({
+    const agentOptions: ClaudeAgentOptions = {
       site,
       client: c.deps.client,
       model: o.model,
@@ -885,19 +951,94 @@ async function cmdPlay(o: PlayOptions, c: Ctx): Promise<number> {
       logger: c.logger('agent', 'info'),
       onEvent: agentEventPrinter(c.io, { verbose: o.verbose, showThinking: o.showThinking, localPort: target.localPort, password: o.password }),
       signal: c.signal,
-    });
+    };
+    const agent = c.deps.createAgent ? c.deps.createAgent(agentOptions) : new ClaudeAgent(agentOptions);
     c.io.err(`Goal: ${goal}`);
-    const result = await agent.run(goal, { format: o.format, username });
-    const summary = renderRunSummary(result, { localPort: target.localPort });
+    // the number of games only counts for a goal built from --challenge / --accept / --ladder (a --goal text says it itself)
+    const games = o.goal?.trim() ? undefined : o.games;
+    const run = await agent.run(goal, { format: o.format, username, games });
+    // battles Claude left unfinished are played out by the heuristic player – never after Ctrl-C
+    const aborted = () => c.signal.aborted || run.stopReason === 'aborted';
+    const leftover = aborted() ? { battles: run.battles, left: [] as string[], finished: [] as HarnessFinish[] } : await finishLeftBattles(site, run, c, o.verbose);
+    const result: AgentRunResult = { ...run, battles: leftover.battles };
+    const summary = renderRunSummary(result, { localPort: target.localPort, harnessFinished: leftover.finished });
     if (o.json) {
       c.io.err(summary);
-      c.io.out(JSON.stringify({ goal, username: username ?? null, ...result }, null, 2));
+      c.io.out(JSON.stringify({ goal, username: username ?? null, ...result, harnessFinished: leftover.finished }, null, 2));
     } else c.io.out(summary);
-    return exitCodeFor(result.stopReason);
+    return playExitCode(result, { aborted: aborted(), leftUnfinished: leftover.left.length, games });
   } finally {
     await site?.close().catch(() => {});
     await target.stop().catch(() => {});
   }
+}
+
+/**
+ * After the agent stopped: every battle it started that has no result and whose room is still open
+ * is looked at; one that has ended meanwhile gets its result, one we are spectating is left alone,
+ * and one still in progress is played to the end by the heuristic player (one after another; a
+ * notice on stderr says so). Stops at once on Ctrl-C. Returns the battles with the results known
+ * now, the rooms Claude left unfinished, and what the heuristic player made of them.
+ */
+async function finishLeftBattles(
+  site: ShowdownSite,
+  run: AgentRunResult,
+  c: Ctx,
+  verbose: boolean,
+): Promise<{ battles: AgentRunResult['battles']; left: string[]; finished: HarnessFinish[] }> {
+  const battles = run.battles.map((b) => ({ ...b }));
+  const left: string[] = [];
+  const finished: HarnessFinish[] = [];
+  const pending = battles.filter((b) => b.result === undefined);
+  if (!pending.length) return { battles, left, finished };
+  const gone = browserGoneReason(site);
+  if (gone) {
+    c.io.err(`[harness] Claude's battles ${pending.map((b) => b.roomId).join(', ')} have no result, but ${gone}, so they cannot be finished.`);
+    return { battles, left, finished };
+  }
+  let open: string[];
+  try {
+    open = await (c.deps.activeBattles ?? activeBattles)(site);
+  } catch (err) {
+    c.io.err(`[harness] Could not check whether Claude's unfinished battles (${pending.map((b) => b.roomId).join(', ')}) are still open: ${errorText(err)}`);
+    return { battles, left, finished };
+  }
+  const observe = c.deps.observeBattle ?? ((s: ShowdownSite, roomId: string) => observeBattle(s, roomId, { maxLogLines: 1 }));
+  const play = c.deps.playHeuristicBattle ?? playHeuristicBattle;
+  let data: SiteData | undefined;
+  for (const b of pending) {
+    if (c.signal.aborted) break;
+    if (!open.includes(b.roomId)) continue;
+    const now = await observe(site, b.roomId).catch(() => undefined);
+    if (now?.ended) {
+      b.result = battleEndSummary(now.ended);
+      continue;
+    }
+    if (now?.controls.state === 'spectating') continue;
+    left.push(b.roomId);
+    c.io.err(
+      `[harness] Claude stopped (${run.stopReason}) while ${b.roomId} was still in progress. The harness is playing it to the end with its ` +
+        'built-in heuristic player (not Claude), so that it is not lost on the timer…',
+    );
+    data ??= new SiteData(site, { logger: c.logger('site', 'warn') });
+    try {
+      const end = await play(site, data, b.roomId, { signal: c.signal, onDecision: verbose ? (t) => c.io.err(`[harness] ${b.roomId} ${t}`) : undefined });
+      if (!end.ended) throw new Error('it stopped before the battle was over (decision limit reached)');
+      const result = battleEndSummary(end.ended);
+      b.result = result;
+      finished.push({ roomId: b.roomId, result });
+      c.io.err(`[harness] ${b.roomId} was finished by the harness's heuristic player (not Claude): ${result}.`);
+    } catch (err) {
+      if (c.signal.aborted) break;
+      finished.push({ roomId: b.roomId, error: errorText(err) });
+      c.io.err(`[harness] The heuristic player could not finish ${b.roomId}: ${errorText(err)}`);
+    }
+  }
+  return { battles, left, finished };
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message || err.name : String(err);
 }
 
 async function cmdMcp(o: McpCliOptions, c: Ctx): Promise<number> {

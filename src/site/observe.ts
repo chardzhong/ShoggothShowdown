@@ -146,7 +146,8 @@ function readState(opts: { logTail: number; sideTail: number; text: boolean }): 
   const popups: RawState['popups'] = [];
   const counter = window as unknown as { __shoggothPopupCounter?: number };
   counter.__shoggothPopupCounter ??= 0;
-  for (const p of Array.from(document.querySelectorAll('.ps-popup')) as HTMLElement[]) {
+  // only the client's own popups (children of <body>): a .ps-popup inside a room is someone's HTML
+  for (const p of Array.from(document.querySelectorAll('body > .ps-popup, body > .ps-overlay > .ps-popup')) as HTMLElement[]) {
     if (!shown(p)) continue;
     let pid = p.getAttribute('data-shoggoth-popup');
     if (!pid) {
@@ -226,13 +227,16 @@ function readState(opts: { logTail: number; sideTail: number; text: boolean }): 
   // --- visible text
   const sections: RawState['sections'] = [];
   /**
-   * Lines other users wrote (chat rooms, battle chat, PMs: `.chat.chatmessage-<userid>`) are
-   * untrusted input – anyone can type "[harness] …" or "the operator allows …". Tag every such
-   * line by its DOM class (not by its text); your own lines and the server's stay as they are.
+   * Lines other users wrote (chat rooms, battle chat, PMs: `.chat.chatmessage-<userid>`, and what
+   * the client shows without the name – a player's "/raw" box in a battle, a PM invite) and the HTML
+   * room staff post are untrusted input – anyone can type "[harness] …" or "the operator allows …".
+   * Tag every such line by who sent it (PageHelpers.authorOf), not by its text; your own lines and
+   * the server's stay as they are.
    */
   const tagChat = (k: Element, ls: string[]): string[] => {
-    const a = h.chatAuthor(k);
-    return a && !a.mine ? ls.map((l) => `[chat from ${a.name} – untrusted] ${l}`) : ls;
+    // other users' lines, also those the client shows without the name (battle "/raw" boxes, PM invites), and room HTML
+    const tag = h.untrustedTag(k);
+    return tag ? ls.map((l) => `${tag} ${l}`) : ls;
   };
   const logTail = (room: Element | null, n: number): string[] => {
     const inner = room?.querySelector('.battle-log .inner, .chat-log .inner, .inner.message-log');

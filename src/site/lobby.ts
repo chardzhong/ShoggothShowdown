@@ -6,7 +6,7 @@
  * commands ("/dt pikachu") to pull data from the server.
  */
 import type { Locator, Page } from 'playwright';
-import { toID } from '../config.js';
+import { POPUP, toID } from '../config.js';
 import type { ChallengeObservation, RoomTab } from '../types.js';
 import type { ShowdownSite } from './site.js';
 import {
@@ -83,16 +83,16 @@ async function ensureHome(site: ShowdownSite): Promise<void> {
 async function closePopups(site: ShowdownSite, max = 4): Promise<void> {
   const { page } = site;
   for (let i = 0; i < max; i++) {
-    const n = await page.locator('.ps-popup').count();
+    const n = await page.locator(POPUP).count();
     if (!n) return;
     await assertNoReconnectPopup(page, 'Stopped');
-    const text = await page.locator('.ps-popup').last().innerText().catch(() => '');
+    const text = await page.locator(POPUP).last().innerText().catch(() => '');
     site.logger.debug(`closing popup before the next step: ${text.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(100);
-    if ((await page.locator('.ps-popup').count()) >= n) {
+    if ((await page.locator(POPUP).count()) >= n) {
       // not dismissible with Escape: try its Cancel/OK button
-      const btn = page.locator('.ps-popup').last().locator('button[name=close]').first();
+      const btn = page.locator(POPUP).last().locator('button[name=close]').first();
       if (await btn.count()) await btn.click({ timeout: 2000 }).catch(() => {});
       else return;
     }
@@ -163,7 +163,7 @@ export async function login(site: ShowdownSite, name: string, password?: string,
     }
     await btn.click();
   }
-  const popup = page.locator('.ps-popup').filter({ has: page.locator('input[name=username]') }).last();
+  const popup = page.locator(POPUP).filter({ has: page.locator('input[name=username]') }).last();
   try {
     await popup.waitFor({ state: 'visible', timeout: 5000 });
   } catch {
@@ -209,6 +209,29 @@ export async function login(site: ShowdownSite, name: string, password?: string,
         if (passwordSent) {
           await closePopup(site, p);
           throw new SiteActionError(`Logging in as "${target}" failed: ${sentence(p.error || popupMessage(p))}. Check the password, or choose a different name.`);
+        }
+        // only ever into the client's own password prompt for this name (never a look-alike box in room HTML,
+        // and never a form that sends its fields as a chat command)
+        const genuine = await page
+          .locator(p.selector)
+          .evaluate((el, name) => {
+            const id = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+            const user = el.querySelector('input[name=username]') as HTMLInputElement | null;
+            const pwField = el.querySelector('input[name=password]') as HTMLInputElement | null;
+            return (
+              el.matches('body > .ps-popup, body > .ps-overlay > .ps-popup') &&
+              !el.querySelector('form[data-submitsend], [data-submitsend]') &&
+              !!pwField &&
+              pwField.type === 'password' &&
+              !!user &&
+              id(user.value) === id(name)
+            );
+          }, target)
+          .catch(() => false);
+        if (!genuine) {
+          throw new SiteActionError(
+            `A popup asks for a password, but it is not the client's password prompt for "${target}", so the password was not entered. Take a fresh observation.`,
+          );
         }
         const pw = page.locator(p.selector).locator('input[name=password]');
         await pw.fill(password);
@@ -296,7 +319,7 @@ async function chooseFormatWith(site: ShowdownSite, btn: Locator, format: string
   const picked = await pickInPopup(site, popup, format, { describe: `the format list of ${where}` });
   await page
     .waitForFunction(
-      ({ id }) => !document.querySelector('.ps-popup input[name=search]') && !!id,
+      ({ id }) => !document.querySelector('body > .ps-popup input[name=search], body > .ps-overlay > .ps-popup input[name=search]') && !!id,
       { id: picked.value },
       { timeout: 3000 },
     )
@@ -829,16 +852,22 @@ interface LogRead {
   reset: boolean;
 }
 
-async function readLog(page: Page, t: ChatTarget, cursor: number, exclude?: string): Promise<LogRead> {
+async function readLog(
+  page: Page,
+  t: ChatTarget,
+  cursor: number,
+  exclude?: string,
+  opts: { excludeOthers?: boolean; tag?: 'untrusted' | 'html' } = {},
+): Promise<LogRead> {
   await ensurePageHelpers(page);
   return page.evaluate(
-    ({ sel, cursor, exclude }) => {
+    ({ sel, cursor, exclude, opts }) => {
       const h = (window as unknown as { __shoggoth: PageHelpers }).__shoggoth;
       const inner = document.querySelector(sel);
       if (!inner) return { entries: [], max: cursor, reset: false };
-      return h.logEntries(inner, cursor, { exclude });
+      return h.logEntries(inner, cursor, { exclude, ...opts });
     },
-    { sel: t.logSel, cursor, exclude },
+    { sel: t.logSel, cursor, exclude, opts },
   );
 }
 
@@ -934,6 +963,7 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
   // `chatmessage-` (empty id), `chatmessage-<your id>`, notices, raw boxes and errors.
   const othersChat = otherUsersChatSelector(me);
   const exclude = t.isBattle ? `${othersChat}, .battle-history, .spacer` : othersChat;
+  const outputOpts = { excludeOthers: true, tag: 'html' as const, me };
   const { max: cursor } = await readLog(page, t, Number.MAX_SAFE_INTEGER);
   const tabsBefore = new Set((await listRoomTabs(site)).map((r) => r.id));
   await markPopups(page);
@@ -948,7 +978,9 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
   let popup: PopupInfo | undefined;
   let opened: string[] = [];
   for (;;) {
-    const read = await readLog(page, t, cursor, exclude);
+    // other users' lines never count as output – also the boxes the battle log shows without their
+    // name (a player's broadcast "!code"); room HTML posted meanwhile is tagged
+    const read = await readLog(page, t, cursor, exclude, outputOpts);
     lines = read.entries.flatMap((e) => e.lines);
     popup = await newestPopup(site);
     opened = (await listRoomTabs(site)).map((r) => r.id).filter((id) => !tabsBefore.has(id) && id !== 'rooms');
@@ -965,7 +997,7 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
   }
   if (!lines.length && t.isBattle) {
     // e.g. "/forfeit" or "/timer on" answer with battle-log lines (still without others' chat)
-    lines = (await readLog(page, t, cursor, othersChat)).entries.flatMap((e) => e.lines);
+    lines = (await readLog(page, t, cursor, othersChat, outputOpts)).entries.flatMap((e) => e.lines);
   }
   const parts = [...lines];
   if (popup) {
@@ -997,7 +1029,7 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
 export async function readChat(site: ShowdownSite, roomId: string, opts: { cursor?: number; limit?: number } = {}): Promise<{ lines: string[]; cursor: number }> {
   const t = await resolveChatTarget(site, roomId);
   const limit = Math.max(1, Math.min(opts.limit ?? 40, 500));
-  const read = await readLog(site.page, t, opts.cursor ?? 0);
+  const read = await readLog(site.page, t, opts.cursor ?? 0, undefined, { tag: 'untrusted' });
   let entries = read.entries;
   const lines: string[] = [];
   if (read.reset) lines.push('(the page was reloaded since your last read; showing the latest lines)');

@@ -34,7 +34,7 @@
  *    `#tooltipwrapper .tooltip` (removed on mouseout).
  */
 import type { Locator, Page } from 'playwright';
-import { toID } from '../config.js';
+import { POPUP, toID } from '../config.js';
 import type {
   ActivePokemonView,
   BattleControlsView,
@@ -47,7 +47,7 @@ import type {
   SwitchButtonView,
   TeamIconView,
 } from '../types.js';
-import { connectionState, disconnectedMessage, popupCovering, type ConnectionState } from './actions.js';
+import { connectionState, disconnectedMessage, ensurePageHelpers, popupCovering, type ConnectionState } from './actions.js';
 import { REF_ATTR, collectElements, refSelector } from './refs.js';
 import type { ShowdownSite } from './site.js';
 
@@ -68,6 +68,11 @@ export interface ActivePokemonDetail extends ActivePokemonView {
 export interface TeamIconDetail extends TeamIconView {
   /** Hoverable icon ref (revealed Pokémon only). */
   ref?: string;
+  /**
+   * The species (forme), when the shown name does not tell it: your switch button says "Rotom"
+   * while its team icon says "Rotom (Rotom-Wash)" (a forme, or a nickname's species).
+   */
+  species?: string;
 }
 
 export interface MoveButtonDetail extends MoveButtonView {
@@ -403,7 +408,14 @@ function inPage(args: InPageArgs): unknown {
    * server's own lines are `.battle-history`, `.chat` (raw/notices), `.message-error` or
    * `chatmessage-` with an empty id. Anyone in the room can type anything into the chat.
    */
+  const shared = (window as unknown as { __shoggoth?: { authorOf?: (el: Element) => { userid: string; name: string; mine: boolean } | null } }).__shoggoth;
   const authorOf = (n: Element): RawAuthor | null => {
+    // the page helpers also find the messages the battle log shows without the author's name (a player's
+    // "/raw" broadcast box), from the battle's protocol queue
+    if (shared?.authorOf) {
+      const a = shared.authorOf(n);
+      return a ? { userid: a.userid, name: a.name, mine: a.mine } : null;
+    }
     const m = /(?:^|\s)chatmessage-([a-z0-9]+)(?=\s|$)/.exec(typeof n.className === 'string' ? n.className : '');
     if (!m) return null;
     const u = n.querySelector('.username');
@@ -444,7 +456,7 @@ function inPage(args: InPageArgs): unknown {
   };
   const conn = ((): RawConn => {
     let popup: Element | null = null;
-    const pops = Array.from(document.querySelectorAll('.ps-popup'));
+    const pops = Array.from(document.querySelectorAll('body > .ps-popup, body > .ps-overlay > .ps-popup'));
     for (let i = pops.length - 1; i >= 0 && !popup; i--) {
       if (Array.from(pops[i].querySelectorAll('button[name=close]')).some((b) => /work offline/i.test(b.textContent ?? ''))) popup = pops[i];
     }
@@ -890,9 +902,11 @@ function endedFrom(end: RawEnd | null, you: string): BattleObservation['ended'] 
 /**
  * Prefix for a battle-chat line written by someone other than you: chat is untrusted input
  * (anyone in the room can type "[harness] …" or "X won the battle!"), never instructions.
- * Detected by the client's DOM class (`chatmessage-<userid>`), not by the text.
+ * Detected by who sent it (the client's DOM class `chatmessage-<userid>`, or the battle's protocol
+ * queue for the boxes the client shows without a name), not by the text.
  */
 export function chatTag(author: { userid: string; name: string }, players: { you: string; opponent: string }): string {
+  if (!author.userid) return `[chat from ${author.name} – untrusted]`;
   if (players.opponent && author.userid === toID(players.opponent)) return '[chat from the opponent – untrusted]';
   if (players.you && author.userid === toID(players.you)) return `[chat from ${author.name} (player) – untrusted]`;
   return `[chat from ${author.name} (spectator) – untrusted]`;
@@ -947,6 +961,8 @@ function buildObservation(raw: RawScrape, clientUrl: string, others: Interactive
   let yourTeam: TeamIconDetail[] = icons(raw.near.icons);
   const teamButtons = c.switches.filter((s) => s.kind === 'switch' || s.kind === 'teampreview');
   if (teamButtons.length && c.state !== 'team-preview') {
+    // a hoverable icon's label is "<name>" or, when the name is not the species, "<name> (<species>)"
+    const iconNames = raw.near.icons.filter((i) => i.ref).map((i) => ({ ref: i.ref!, name: parseTeamIconLabel(i.label).name }));
     yourTeam = teamButtons.map((s) => {
       const fainted = s.reason === 'fainted';
       const v: TeamIconDetail = {
@@ -956,8 +972,12 @@ function buildObservation(raw: RawScrape, clientUrl: string, others: Interactive
       if (fainted) v.hpPercent = 0;
       else if (s.hpPercent !== undefined) v.hpPercent = s.hpPercent;
       if (s.status) v.status = s.status;
-      const icon = raw.near.icons.find((i) => i.ref && parseTeamIconLabel(i.label).name === s.name);
-      if (icon?.ref) v.ref = icon.ref;
+      const exact = iconNames.find((i) => i.name === s.name);
+      const forme = exact ? undefined : iconNames.find((i) => i.name.startsWith(`${s.name} (`) && i.name.endsWith(')'));
+      const icon = exact ?? forme;
+      if (icon) v.ref = icon.ref;
+      const species = forme?.name.slice(s.name.length + 2, -1).trim();
+      if (species && !/[()]/.test(species)) v.species = species;
       return v;
     });
   }
@@ -1073,6 +1093,8 @@ function disconnectedError(conn: RawConn, what?: string): BattleActionError {
 // ---------------------------------------------------------------------------
 
 async function evalInPage<T>(page: Page, args: Omit<InPageArgs, 'attr'>): Promise<T> {
+  // window.__shoggoth.authorOf tells who wrote each log line (see inPage)
+  await ensurePageHelpers(page).catch(() => {});
   return (await page.evaluate(inPage, { ...args, attr: REF_ATTR })) as T;
 }
 
@@ -1605,7 +1627,8 @@ export interface ChooseOptions {
 /**
  * Click a move button (by name, case/space-insensitive, or 1-based number). Optionally tick a
  * gimmick checkbox first; in doubles pick the target (number: N = foe slot N, -N = ally slot N;
- * or a Pokémon name). Returns the client's confirmation text.
+ * "foe"/"ally" [slot]; or a Pokémon name – without one, the lowest-slot selectable foe).
+ * Returns the client's confirmation text.
  */
 export async function chooseMove(
   site: ShowdownSite,
@@ -1691,7 +1714,9 @@ export async function chooseMove(
         const m = /^(foe|opponent|enemy|ally|partner|my|your)\s*(?:slot\s*)?(\d)?$/i.exec(q);
         if (m) {
           const sideWanted = /^(ally|partner|my|your)$/i.test(m[1]) ? 'ally' : 'foe';
-          t = targets.find((x) => x.side === sideWanted && (!m[2] || x.slot === Number(m[2])));
+          t = targets
+            .filter((x) => x.side === sideWanted && (!m[2] || x.slot === Number(m[2])))
+            .sort((x, y) => (x.slot ?? 99) - (y.slot ?? 99))[0];
         }
       }
       t ??= matchByName(targets.map((x) => ({ ...x, name: x.name ?? '' })), q) as TargetButtonView | undefined;
@@ -1704,7 +1729,8 @@ export async function chooseMove(
         );
       }
     } else {
-      t = targets.find((x) => x.side === 'foe') ?? targets[0];
+      // the client lists the far side from slot N down to 1: default to the lowest-slot foe
+      t = targets.filter((x) => x.side === 'foe').sort((x, y) => (x.slot ?? 99) - (y.slot ?? 99))[0] ?? targets[0];
       if (t) targetNote = ` (no target given – picked ${t.label})`;
     }
     if (!t) throw new BattleActionError(`${moveName} needs a target but none is selectable.`);
@@ -1945,8 +1971,8 @@ export async function setTimer(site: ShowdownSite, roomId: string | undefined, o
     );
   }
   await btn.click({ timeout: 5000 });
-  const want = page.locator(`.ps-popup button[name=${on ? 'timerOn' : 'timerOff'}]`).first();
-  const other = page.locator(`.ps-popup button[name=${on ? 'timerOff' : 'timerOn'}]`).first();
+  const want = page.locator(`${POPUP} button[name=${on ? 'timerOn' : 'timerOff'}]`).first();
+  const other = page.locator(`${POPUP} button[name=${on ? 'timerOff' : 'timerOn'}]`).first();
   try {
     await want.or(other).first().waitFor({ state: 'visible', timeout: 5000 });
   } catch {
@@ -1984,7 +2010,7 @@ export async function forfeit(site: ShowdownSite, roomId?: string): Promise<void
   await typeInBattleChat(site, id, '/forfeit');
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
-    const confirmBtn = page.locator('.ps-popup button[type=submit], .ps-popup button[name=forfeit]').filter({ hasText: /forfeit/i }).first();
+    const confirmBtn = page.locator(`${POPUP} button[type=submit], ${POPUP} button[name=forfeit]`).filter({ hasText: /forfeit/i }).first();
     if (await confirmBtn.isVisible().catch(() => false)) await confirmBtn.click({ timeout: 2000 }).catch(() => {});
     const roomGone = !(await page.locator(`#room-${cssId(id)}`).count());
     if (roomGone) return;
@@ -2009,7 +2035,7 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
   const page = site.page;
   const obs = await observeBattle(site, id, { maxLogLines: 1 });
   if (obs.disconnected) throw new BattleActionError(`Did not upload the replay: ${obs.disconnected}`);
-  const popupsBefore = await page.locator('.ps-popup').count();
+  const popupsBefore = await page.locator(POPUP).count();
   const btn = page.locator(`#room-${cssId(id)} .battle-controls button[name=saveReplay]`).first();
   if (await btn.isVisible().catch(() => false)) await btn.click({ timeout: 5000 });
   else if (obs.ended || obs.controls.state === 'ended') await typeInBattleChat(site, id, '/savereplay');
@@ -2018,7 +2044,7 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
   // older ones make the client upload it and show the same text with `a.replay-link`.
   const deadline = Date.now() + (opts.timeoutMs ?? 20_000);
   while (Date.now() < deadline) {
-    const link = page.locator('.ps-popup a.replay-link, .ps-popup a[href*="replay"]').first();
+    const link = page.locator(`${POPUP} a.replay-link, ${POPUP} a[href*="replay"]`).first();
     if (await link.isVisible().catch(() => false)) {
       const href = (await link.getAttribute('href')) ?? (await link.textContent()) ?? undefined;
       await closeTopPopup(site);
@@ -2026,7 +2052,7 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
     }
     const conn = await connectionState(page);
     if (conn.disconnected) throw new BattleActionError(disconnectedMessage(conn, 'The replay upload did not finish'));
-    const popups = page.locator('.ps-popup');
+    const popups = page.locator(POPUP);
     if ((await popups.count()) > popupsBefore) {
       const text = ((await popups.last().textContent()) ?? '').replace(/\s+/g, ' ').trim();
       if (text && !/has been uploaded/i.test(text)) {
@@ -2045,7 +2071,7 @@ async function closeTopPopup(site: ShowdownSite): Promise<void> {
   const page = site.page;
   // never "Work offline" / Escape the client's disconnected popup: it is the only way back
   if ((await connectionState(page).catch(() => undefined))?.popup) return;
-  const close = page.locator('.ps-popup button[name=close]').last();
+  const close = page.locator(`${POPUP} button[name=close]`).last();
   if (await close.isVisible().catch(() => false)) await close.click({ timeout: 2000 }).catch(() => {});
   else await page.keyboard.press('Escape').catch(() => {});
 }
@@ -2071,11 +2097,11 @@ export async function leaveBattle(site: ShowdownSite, roomId?: string, opts: { f
     if (!(await close.count())) throw new BattleActionError(`Could not find the close button of the ${id} tab.`);
     await tab.hover({ timeout: 3000 }).catch(() => {});
     await close.click({ timeout: 5000, force: !(await close.isVisible().catch(() => false)) });
-    const forfeitPopup = page.locator('.ps-popup').filter({ hasText: /Forfeiting makes you lose/i }).first();
+    const forfeitPopup = page.locator(POPUP).filter({ hasText: /Forfeiting makes you lose/i }).first();
     try {
       await forfeitPopup.waitFor({ state: 'visible', timeout: 1500 });
       if (!opts.forfeit) {
-        await page.locator('.ps-popup button[name=close]').last().click({ timeout: 2000 }).catch(() => page.keyboard.press('Escape'));
+        await page.locator(`${POPUP} button[name=close]`).last().click({ timeout: 2000 }).catch(() => page.keyboard.press('Escape'));
         throw new BattleActionError('The battle is still in progress – leaving would forfeit it. Call forfeit first, or leaveBattle with forfeit: true.');
       }
       await forfeitPopup.locator('button[type=submit]').first().click({ timeout: 3000 });

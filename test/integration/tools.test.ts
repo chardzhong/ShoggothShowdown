@@ -38,8 +38,14 @@ function sectionLines(text: string, header: RegExp): string[] {
   return out;
 }
 
-/** Pick an option from the tool output text alone (like an LLM reading it). */
+/** Pick an option from the tool output text alone (like an LLM reading it), for the turn shown. */
 function pickFromText(text: string): { tool: string; input: Record<string, unknown> } | undefined {
+  const pick = pickOption(text);
+  const turn = /^Current turn: (\d+)/m.exec(text)?.[1];
+  return pick && turn !== undefined ? { ...pick, input: { ...pick.input, turn: Number(turn) } } : pick;
+}
+
+function pickOption(text: string): { tool: string; input: Record<string, unknown> } | undefined {
   const m = /Your decision \(turn \d+, (move|switch|team-preview)\)/.exec(text);
   if (!m) return undefined;
   if (m[1] === 'team-preview') return { tool: 'team_preview', input: { lead: 1 } };
@@ -194,6 +200,13 @@ describe('tools: a full battle driven through the tool registry (local server)',
         assert.match(sent.text, sent.isError ? /You must be registered to chat/ : new RegExp(`Sent "gl hf" to ${roomId}`));
         // choose, see ourselves waiting (B has not started), undo, then choose again below
         const first = pickFromText(w.text)!;
+        // a choice for another turn is refused before anything is clicked (T5)
+        const turnNow = Number(/^Your decision \(turn (\d+)/.exec(w.text)![1]);
+        assert.equal(first.input.turn, turnNow, 'the state shows the current turn');
+        const stale = await call(ctxA, first.tool, { ...first.input, turn: turnNow + 3 });
+        assert.equal(stale.isError, true);
+        assert.equal(stale.text, `It is now turn ${turnNow}, not ${turnNow + 3}: the position changed. Call battle_state.`);
+        assert.match((await call(ctxA, 'battle_state')).text, /Now: MOVE/, 'nothing was chosen');
         assertOk(await call(ctxA, first.tool, first.input), 'first choice');
         const waiting = await call(ctxA, 'wait_for_turn', { timeout_seconds: 2 });
         assertOk(waiting, 'wait_for_turn timeout');
@@ -248,6 +261,40 @@ describe('tools: a full battle driven through the tool registry (local server)',
     assert.ok(room2 && room2 !== roomId, wfb2.text);
     assert.match((await call(ctxA, 'wait_for_battle', { timeout_seconds: 5 })).text, /still in progress/);
     assertOk(await call(ctxA, 'wait_for_turn', { timeout_seconds: 60 }), 'wait_for_turn 2');
+
+    // --- the connection drops (as on a network blip): the tools say how to get back, and reconnect does it (T1, T2)
+    await a.page.evaluate(() => (window as unknown as { app: { socket: { close(): void } } }).app.socket.close());
+    const popup = a.page.locator('.ps-popup').filter({ hasText: 'You have been disconnected' });
+    await popup.waitFor({ timeout: 10_000 });
+    const dc = await call(ctxA, 'battle_state');
+    assertOk(dc, 'battle_state while disconnected');
+    assert.match(dc.text, /CONNECTION LOST/);
+    assert.match(dc.text, /\nNext: reconnect \(click Reconnect in the popup\), then battle_state – the battle timer keeps running/);
+    const dcMove = await call(ctxA, 'choose_move', { move: 1 });
+    assert.equal(dcMove.isError, true);
+    assert.match(dcMove.text, /disconnected[\s\S]*Next: reconnect/);
+    for (const key of ['Escape', 'Shift+Escape']) {
+      const esc = await call(ctxA, 'press_key', { key });
+      assert.equal(esc.isError, true, key);
+      assert.match(esc.text, /^Not pressing Escape: [\s\S]*reconnect/, key);
+    }
+    const dcLook = await call(ctxA, 'look');
+    const offlineRef = /\[(e\d+)\] button "Work offline"/.exec(dcLook.text)?.[1];
+    assert.ok(offlineRef, `Work offline button in:\n${dcLook.text}`);
+    const offline = await call(ctxA, 'click', { ref: offlineRef });
+    assert.equal(offline.isError, true);
+    assert.match(offline.text, /^Not clicking "Work offline": [\s\S]*Next: reconnect/);
+    assert.equal(await popup.count(), 1, 'the reconnect popup is still there');
+    const rc = await call(ctxA, 'reconnect');
+    assertOk(rc, 'reconnect');
+    assert.match(rc.text, /\nConnection state afterwards: connected\./);
+    assert.equal(await popup.count(), 0);
+    t.diagnostic(`reconnect: ${rc.text}`);
+    if (/log in again/.test(rc.text)) assertOk(await call(ctxA, 'login', { username: nameA }), 'login after reconnect');
+    const backState = await call(ctxA, 'battle_state', { room: room2 });
+    assertOk(backState, 'battle_state after reconnect');
+    assert.doesNotMatch(backState.text, /CONNECTION LOST/);
+
     const noFf = await call(createToolContext({ site: a, data: ctxA.data, state: ctxA.state, policy: { allowForfeit: false } }), 'forfeit');
     assert.match(noFf.text, /Forfeiting is disabled/);
     const ff2 = await call(ctxA, 'forfeit');

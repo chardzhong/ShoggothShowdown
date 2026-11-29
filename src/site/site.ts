@@ -5,7 +5,7 @@
  * screenshots and clicks, types, hovers and presses keys like a human.
  */
 import { chromium, type Browser, type BrowserContext, type LaunchOptions, type Page } from 'playwright';
-import { BLOCKED_REQUEST_PATTERN, SITE, proxyFromEnv, roomUrl } from '../config.js';
+import { BLOCKED_REQUEST_PATTERN, POPUP, SITE, proxyFromEnv, roomUrl } from '../config.js';
 import type { Logger, ServerOverride, SiteOptions } from '../types.js';
 import { createLogger } from '../util/logger.js';
 
@@ -105,6 +105,9 @@ export function isReplayUpload(msg: string): boolean {
 }
 
 const LOCAL_REPLAY_REFUSAL = '|popup|Replays cannot be uploaded from a local test server.';
+
+/** How long waitConnected also waits for the client to finish loading the account ("Loading..." in the top bar). */
+const USER_LOADED_TIMEOUT_MS = 10_000;
 
 /** Hosts the local-server compatibility shim may ever apply to (never the official server). */
 export function isLocalHost(h: string): boolean {
@@ -246,6 +249,15 @@ export class ShowdownSite {
       null,
       { timeout: timeoutMs, polling: 250 },
     );
+    // Until the client's session check (its "upkeep" request to the login server) answers, the
+    // top bar shows a disabled "Loading..." button instead of "Choose name" / your name. Give it
+    // a moment so the first look at the page is usable; a slow or failed check is not fatal.
+    await this.page
+      .waitForFunction(() => (window as unknown as { app?: { user?: { loaded?: boolean } } }).app?.user?.loaded === true, null, {
+        timeout: Math.min(timeoutMs, USER_LOADED_TIMEOUT_MS),
+        polling: 100,
+      })
+      .catch(() => this.logger.debug('the client still shows "Loading..." in the top bar (its session check has not answered)'));
   }
 
   /**
@@ -283,7 +295,7 @@ export class ShowdownSite {
       return;
     }
     await gear.click();
-    const box = page.locator('.ps-popup input[name=noanim]').first();
+    const box = page.locator(`${POPUP} input[name=noanim]`).first();
     try {
       await box.waitFor({ state: 'visible', timeout: 5000 });
       const checked = await box.isChecked();
@@ -292,8 +304,8 @@ export class ShowdownSite {
       this.logger.warn('Could not toggle "Disable animations":', String(err));
     } finally {
       await page.keyboard.press('Escape').catch(() => {});
-      await page.locator('.ps-popup').first().waitFor({ state: 'detached', timeout: 2000 }).catch(async () => {
-        await page.locator('.ps-popup button[name=close]').first().click({ timeout: 1000 }).catch(() => {});
+      await page.locator(POPUP).first().waitFor({ state: 'detached', timeout: 2000 }).catch(async () => {
+        await page.locator(`${POPUP} button[name=close]`).first().click({ timeout: 1000 }).catch(() => {});
       });
     }
   }

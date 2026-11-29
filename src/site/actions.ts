@@ -7,8 +7,8 @@
  * Also hosts small in-page helpers (DOM → plain text, log-line cursors) used by
  * observe.ts / lobby.ts (and available to battle code).
  */
-import type { Locator, Page } from 'playwright';
-import { toID } from '../config.js';
+import type { Locator, Page, Request } from 'playwright';
+import { POPUP, toID } from '../config.js';
 import type { ToolImage } from '../types.js';
 import { EVAL_SHIM, type ShowdownSite } from './site.js';
 import { REF_ATTR, refLocator, refSelector } from './refs.js';
@@ -35,15 +35,36 @@ export interface PageHelpers {
   /** Ref of an element (assigning a new one if needed), same scheme as refs.ts. */
   ref(el: Element): string;
   /** Number the children of a log container and return the entries after `cursor`. */
-  logEntries(inner: Element, cursor: number, opts?: { exclude?: string }): { entries: Array<{ seq: number; lines: string[] }>; max: number; reset: boolean };
+  logEntries(
+    inner: Element,
+    cursor: number,
+    opts?: { exclude?: string; excludeOthers?: boolean; tag?: 'untrusted' | 'html'; me?: string },
+  ): { entries: Array<{ seq: number; lines: string[] }>; max: number; reset: boolean };
   /**
    * Author of a chat line written by a user – the client renders those as
    * `.chat.chatmessage-<userid>` in chat rooms, battle logs and PM windows – or null for
    * server lines (including `chatmessage-` with an empty id, the server's own `~`).
    */
   chatAuthor(el: Element): ChatAuthor | null;
+  /**
+   * Who wrote a line (a child of a chat, PM or battle log) – everything chatAuthor finds, plus what the
+   * client renders without the author's class: in battle logs a user's "/raw", "/text", "/uhtml" or
+   * "/invite" message (e.g. an opponent's broadcast "!code" box), matched against the battle's
+   * protocol queue (`|c|USER|/raw …`); in chat rooms the HTML boxes room staff and bots post
+   * (room intro, /addhtmlbox, /adduhtml, /declare: kind "html", author unknown); in PM windows a
+   * partner's "/invite". Null for the server's and the client's own lines.
+   */
+  authorOf(el: Element): LineAuthor | null;
+  /** Untrusted-content tag for a line ("[chat from X – untrusted]", "[room HTML – untrusted]"), or null. */
+  untrustedTag(el: Element, opts?: { includeMine?: boolean }): string | null;
   /** Whether the client lost its connection, and its "You have been disconnected" popup if shown. */
   connection(): ConnectionState;
+}
+
+/** Who wrote a log line (see {@link PageHelpers.authorOf}). */
+export interface LineAuthor extends ChatAuthor {
+  /** user: a user's message; html: an HTML box room staff, a bot or the server posted (the author is not known). */
+  kind: 'user' | 'html';
 }
 
 /** Who wrote a chat line (see {@link PageHelpers.chatAuthor}). */
@@ -76,9 +97,8 @@ export interface ConnectionState {
 /**
  * Runs in the browser. Must be self-contained (it is serialized with toString()).
  */
-function installShoggothHelpers(refAttr: string): void {
+function installShoggothHelpers(refAttr: string, VERSION: number): void {
   const w = window as unknown as Record<string, unknown>;
-  const VERSION = 6;
   const existing = w.__shoggoth as { version?: number } | undefined;
   if (existing && existing.version === VERSION) return;
 
@@ -146,6 +166,14 @@ function installShoggothHelpers(refAttr: string): void {
         if (label) line += ` ${label} `;
         return;
       }
+      if (el.classList.contains('userstatus')) {
+        // a user popup's status line: any text the user chose (/status)
+        flush();
+        line += '[status set by that user – untrusted] ';
+        for (const child of Array.from(el.childNodes)) walk(child, true);
+        flush();
+        return;
+      }
       const floated = !!cs && cs.float !== 'none' && cs.float !== '';
       const blockish = !floated && (cs ? BLOCK_DISPLAYS.has(cs.display) : BLOCK_TAGS.has(tag));
       // inside buttons and floated columns everything stays on one line
@@ -183,7 +211,7 @@ function installShoggothHelpers(refAttr: string): void {
     return r;
   };
 
-  const logEntries = (inner: Element, cursor: number, opts: { exclude?: string } = {}) => {
+  const logEntries = (inner: Element, cursor: number, opts: { exclude?: string; excludeOthers?: boolean; tag?: 'untrusted' | 'html'; me?: string } = {}) => {
     let seq = Number(w.__shoggothLineSeq || 0);
     // A cursor from before a page reload is larger than anything we have numbered: start over.
     const reset = cursor > seq;
@@ -200,7 +228,15 @@ function installShoggothHelpers(refAttr: string): void {
       if (n > max) max = n;
       if (n <= cursor) continue;
       if (opts.exclude && k.matches(opts.exclude)) continue;
-      const ls = lines(k, { buttons: true });
+      // other users' messages, also those the client renders without their name (battle-log "/raw" boxes)
+      const found = opts.excludeOthers || opts.tag ? authorOf(k) : null;
+      // `me`: the caller's user id, when the page's app does not say who is logged in
+      const a = found && opts.me && found.userid === opts.me ? { ...found, mine: true } : found;
+      if (opts.excludeOthers && a && a.kind === 'user' && !a.mine) continue;
+      let ls = lines(k, { buttons: true });
+      // tag: every untrusted line ('untrusted') or only room HTML ('html')
+      const tag = a && !a.mine && (opts.tag === 'untrusted' || (opts.tag === 'html' && a.kind === 'html')) ? untrustedTag(k, { includeMine: true }) : null;
+      if (tag) ls = ls.map((l) => `${tag} ${l}`);
       if (ls.length) entries.push({ seq: n, lines: ls });
     }
     return { entries, max: Math.max(max, cursor), reset };
@@ -227,9 +263,107 @@ function installShoggothHelpers(refAttr: string): void {
     return { userid, name: name || userid, mine: (!!me && me === userid) || el.classList.contains('mine') };
   };
 
+  const normText = (t: string | null | undefined): string => (t ?? '').replace(/[\s*_~^`|]+/g, '').toLowerCase();
+  const toId = (t: string | null | undefined): string => (t ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  type Box = { key: string; uhtml: string; invite: string; userid: string; name: string };
+  const boxCache = new Map<string, { n: number; boxes: Box[] }>();
+  /** Users' author-less messages in a battle's protocol queue: |c|USER|/raw HTML, /text, /uhtml ID,HTML, /invite ROOM. */
+  const battleBoxes = (roomId: string): Box[] | null => {
+    const app = (w as { app?: { rooms?: Record<string, { battle?: { stepQueue?: unknown } }> } }).app;
+    const q = app?.rooms?.[roomId]?.battle?.stepQueue;
+    if (!Array.isArray(q)) return null;
+    let c = boxCache.get(roomId);
+    if (!c || c.n > q.length) c = { n: 0, boxes: [] };
+    const me = myUserid();
+    for (let i = c.n; i < q.length; i++) {
+      const line = String(q[i] ?? '');
+      const m = /^\|(?:c|chat)\|([^|]*)\|(\/(?:raw|html|text|nonotify|subtlenotify|uhtml|uhtmlchange|invite) [\s\S]*)$/.exec(line) ??
+        /^\|c:\|\d+\|([^|]*)\|(\/(?:raw|html|text|nonotify|subtlenotify|uhtml|uhtmlchange|invite) [\s\S]*)$/.exec(line);
+      if (!m) continue;
+      const userid = toId(m[1]);
+      // the server ("~", empty id) and you are trusted
+      if (!userid || userid === me) continue;
+      const msg = m[2]!;
+      const sp = msg.indexOf(' ');
+      const cmd = msg.slice(1, sp);
+      const target = msg.slice(sp + 1);
+      const name = (m[1] ?? '').replace(/^[+%@*#&~☆★§^‽\s]+/, '').trim() || userid;
+      const box: Box = { key: '', uhtml: '', invite: '', userid, name };
+      if (cmd === 'uhtml' || cmd === 'uhtmlchange') box.uhtml = toId(target.split(',')[0]);
+      else if (cmd === 'invite') box.invite = toId(target);
+      else {
+        let text = target;
+        try {
+          text = new DOMParser().parseFromString(target, 'text/html').body.textContent ?? target;
+        } catch {
+          /* keep the source */
+        }
+        box.key = normText(text);
+      }
+      if (box.key || box.uhtml || box.invite) c.boxes.push(box);
+    }
+    c.n = q.length;
+    boxCache.set(roomId, c);
+    return c.boxes;
+  };
+  const LOG_PARENT = '.inner, .message-log, .inner-preempt';
+  const authorOf = (el: Element) => {
+    const a = chatAuthor(el);
+    if (a) return { kind: 'user' as const, ...a };
+    const parent = el.parentElement;
+    if (!parent || !parent.matches(LOG_PARENT)) return null;
+    const cl = el.classList;
+    if (cl.contains('battle-history') || cl.contains('spacer') || cl.contains('message-error') || el.tagName === 'H2') return null;
+    const pm = el.closest('.pm-window');
+    if (pm) {
+      // a PM partner's "/invite" (with a Join button) or HTML box without the author's class
+      if (!el.querySelector('.username, button[name=joinRoom], .infobox')) return null;
+      const uid = pm.getAttribute('data-userid') || '';
+      const name = (pm.getAttribute('data-name') || uid).replace(/^[+%@*#&~☆★§^‽\s]+/, '').trim() || uid;
+      return uid ? { kind: 'user' as const, userid: uid, name, mine: false } : null;
+    }
+    const room = el.closest('.ps-room');
+    const roomId = room && room.id.startsWith('room-') ? room.id.slice(5) : '';
+    if (el.closest('.battle-log')) {
+      const boxes = battleBoxes(roomId);
+      if (boxes) {
+        const key = normText(el.textContent);
+        const uhtml = /(?:^|\s)uhtml-([a-z0-9]+)/.exec(typeof el.className === 'string' ? el.className : '')?.[1] ?? '';
+        const invite = toId(el.querySelector('button[name=joinRoom]')?.getAttribute('value'));
+        for (let i = boxes.length - 1; i >= 0; i--) {
+          const b = boxes[i]!;
+          const hit =
+            (b.uhtml && uhtml === b.uhtml) ||
+            (b.invite && invite === b.invite) ||
+            (b.key && key && (key === b.key || (Math.min(key.length, b.key.length) >= 12 && (key.includes(b.key) || b.key.includes(key)))));
+          if (hit) return { kind: 'user' as const, userid: b.userid, name: b.name, mine: false };
+        }
+        return null;
+      }
+      // no protocol queue to check against: a box in the battle log may be a player's or spectator's broadcast
+      if (el.querySelector('.infobox') || /(?:^|\s)uhtml-/.test(typeof el.className === 'string' ? el.className : '')) {
+        return { kind: 'user' as const, userid: '', name: 'someone in the battle (unverified)', mine: false };
+      }
+      return null;
+    }
+    // chat rooms: HTML that room staff, bots and the server post (intro, /addhtmlbox, /adduhtml, /declare);
+    // "chatmessage-" with an empty id is the server's own reply to you (/weakness …)
+    if (!el.closest('.chat-log, .message-log') || /(?:^|\s)chatmessage-(?=\s|$)/.test(typeof el.className === 'string' ? el.className : '')) return null;
+    if (el.matches('.notice, .infobox, [class*="broadcast-"], [class*="uhtml-"]') || el.querySelector('.infobox, [class*="broadcast-"]')) {
+      return { kind: 'html' as const, userid: '', name: 'room HTML', mine: false };
+    }
+    return null;
+  };
+  const untrustedTag = (el: Element, o: { includeMine?: boolean } = {}): string | null => {
+    const a = authorOf(el);
+    if (!a || (a.mine && !o.includeMine)) return null;
+    if (a.kind === 'html') return '[room HTML – untrusted]';
+    return `[chat from ${a.name} – untrusted]`;
+  };
+
   /** The client's ReconnectPopup: the only popup with a "Work offline" button. */
   const reconnectPopup = (): Element | null => {
-    const pops = Array.from(document.querySelectorAll('.ps-popup'));
+    const pops = Array.from(document.querySelectorAll('body > .ps-popup, body > .ps-overlay > .ps-popup'));
     for (let i = pops.length - 1; i >= 0; i--) {
       const p = pops[i]!;
       if (Array.from(p.querySelectorAll('button[name=close]')).some((b) => /work offline/i.test(b.textContent ?? ''))) return p;
@@ -269,11 +403,16 @@ function installShoggothHelpers(refAttr: string): void {
     ref,
     logEntries,
     chatAuthor,
+    authorOf,
+    untrustedTag,
     connection,
   };
 }
 
-export const PAGE_HELPERS_SCRIPT = `${EVAL_SHIM}\n(${installShoggothHelpers.toString()})(${JSON.stringify(REF_ATTR)});`;
+/** Bumped whenever the helpers change (a page keeps the old ones until they are installed again). */
+const HELPERS_VERSION = 7;
+
+export const PAGE_HELPERS_SCRIPT = `${EVAL_SHIM}\n(${installShoggothHelpers.toString()})(${JSON.stringify(REF_ATTR)}, ${HELPERS_VERSION});`;
 
 const helperPages = new WeakSet<Page>();
 
@@ -285,6 +424,9 @@ export async function ensurePageHelpers(page: Page): Promise<void> {
   if (!helperPages.has(page)) {
     helperPages.add(page);
     await page.addInitScript(PAGE_HELPERS_SCRIPT);
+  } else if (await page.evaluate((v) => (window as unknown as { __shoggoth?: { version?: number } }).__shoggoth?.version === v, HELPERS_VERSION).catch(() => false)) {
+    // already installed (cheap check: polling loops call this on every read)
+    return;
   }
   await page.evaluate(PAGE_HELPERS_SCRIPT);
 }
@@ -313,41 +455,183 @@ export function disconnectedMessage(state: Pick<ConnectionState, 'popup'>, what 
   );
 }
 
+/** What {@link reconnect} looks at: the connection, the shown user name and the open battle rooms. */
+interface ClientSnapshot {
+  conn: ConnectionState;
+  /** Name shown by the client ("" until the server assigned one after a (re)load). */
+  name: string;
+  /** A chosen (non-guest) name. */
+  named: boolean;
+  /** The client has asked the login server whether to restore a name (`app.user.loaded`). */
+  loaded: boolean;
+  /** Battle rooms open in the client. */
+  battles: string[];
+  /** This is still the document {@link reconnect} marked before reloading. */
+  marked: boolean;
+}
+
+const RELOAD_MARK = '__shoggothBeforeReconnect';
+
+async function clientSnapshot(page: Page): Promise<ClientSnapshot> {
+  await ensurePageHelpers(page);
+  return page.evaluate((mark) => {
+    const w = window as unknown as { __shoggoth: PageHelpers; app?: { user?: { get(k: string): unknown; loaded?: boolean } } } & Record<string, unknown>;
+    let name = '';
+    let named = false;
+    try {
+      name = String(w.app?.user?.get('name') ?? '');
+      named = !!w.app?.user?.get('named');
+    } catch {
+      /* the client is still starting */
+    }
+    const battles = Array.from(document.querySelectorAll('.ps-room[id^="room-battle-"]')).map((el) => el.id.slice('room-'.length));
+    return { conn: w.__shoggoth.connection(), name, named, loaded: !!w.app?.user?.loaded, battles, marked: !!w[mark] };
+  }, RELOAD_MARK);
+}
+
+/** {@link clientSnapshot}, or undefined while the page is between documents (reloading). */
+async function trySnapshot(page: Page): Promise<ClientSnapshot | undefined> {
+  return clientSnapshot(page).catch(() => undefined);
+}
+
 /**
  * Reconnect the way a human does: click "Reconnect" (or "Retry") in the client's disconnected
- * popup – which reloads the page – or, if that popup is gone, reload the page. Waits until the
- * client is connected again. Returns a short description of what was done.
+ * popup – the client then reloads the page – or, when there is no such button or the click does
+ * not reload the page, reload the page. Then waits until the client is connected to the game
+ * server again (and, if you had a chosen name, for the client to restore it) and for the battles
+ * that were open to come back.
+ *
+ * Returns a short summary that starts with what was done and the connection state
+ * (`Clicked "Reconnect" (the page reloaded); connected again as NAME.` / `Reloaded the page; …`),
+ * says when a chosen name was not restored (you then only spectate your battles until you log in
+ * again) and which battles are open again; or `The client is connected; nothing to do …` when it
+ * was connected (unless `force`). Throws a SiteActionError that says the client is NOT connected
+ * when it is still disconnected after `timeoutMs` (default 45 s), or the page could not be loaded.
  */
 export async function reconnect(site: ShowdownSite, opts: { timeoutMs?: number; force?: boolean } = {}): Promise<string> {
   const { page } = site;
-  const before = await connectionState(page);
-  if (!before.disconnected && !opts.force) return 'The client is connected; nothing to do.';
-  const timeout = opts.timeoutMs ?? 45_000;
-  const btn = before.popup?.reconnectRef ? page.locator(refSelector(before.popup.reconnectRef)).first() : undefined;
-  let how: string;
-  if (btn && (await btn.isVisible().catch(() => false))) {
-    const loaded = page.waitForEvent('load', { timeout }).catch(() => undefined);
-    await btn.click({ timeout: 5000 });
-    await loaded;
-    how = `Clicked "${/\bRetry\b/.test(before.popup!.text) ? 'Retry' : 'Reconnect'}" (the page reloaded)`;
-  } else {
-    await page.reload({ waitUntil: 'load', timeout });
-    how = 'Reloaded the page';
+  const timeout = Math.max(1000, opts.timeoutMs ?? 45_000);
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(0, deadline - Date.now());
+  const before = await clientSnapshot(page);
+  if (!before.conn.disconnected && !opts.force) {
+    return `The client is connected; nothing to do${before.name ? ` (you are ${before.name}${before.named ? '' : ', a guest'})` : ''}.`;
   }
-  if (typeof site.waitConnected === 'function') {
+
+  /** Poll until `ok` holds on the reloaded document (or a reconnect popup shows); the last snapshot seen. */
+  const waitFor = async (ok: (s: ClientSnapshot) => boolean, ms: number): Promise<ClientSnapshot | undefined> => {
+    const until = Date.now() + ms;
+    let last: ClientSnapshot | undefined;
+    for (;;) {
+      const s = await trySnapshot(page);
+      if (s && !s.marked) {
+        last = s;
+        // "Couldn't connect to server! [Retry]": the client does not try again by itself
+        if (ok(s) || s.conn.popup) return s;
+      }
+      if (Date.now() >= until) return last;
+      await page.waitForTimeout(200).catch(() => {});
+    }
+  };
+
+  // Mark this document: once the mark is gone, the page really has reloaded.
+  await page.evaluate((mark) => ((window as unknown as Record<string, unknown>)[mark] = true), RELOAD_MARK);
+  const label = before.conn.popup && /\bRetry\b/.test(before.conn.popup.text) ? 'Retry' : 'Reconnect';
+  const btn = before.conn.popup?.reconnectRef ? page.locator(refSelector(before.conn.popup.reconnectRef)).first() : undefined;
+  let how: string;
+  let reloaded = false;
+  if (btn && (await btn.isVisible().catch(() => false))) {
+    // the client's popup answers the click with location.reload(): watch for that navigation
+    let navigating = false;
+    const onRequest = (req: Request) => {
+      try {
+        if (req.isNavigationRequest() && req.frame() === page.mainFrame()) navigating = true;
+      } catch {
+        /* not a frame request */
+      }
+    };
+    page.on('request', onRequest);
+    let clickError = '';
     try {
-      await site.waitConnected(timeout);
-    } catch {
-      throw new SiteActionError(`${how}, but the client did not connect to the server within ${Math.round(timeout / 1000)}s. Wait a little and try again.`);
+      await btn.click({ timeout: 5000 });
+      const startBy = Date.now() + Math.min(3000, left());
+      const until = Date.now() + Math.min(20_000, left());
+      for (;;) {
+        const s = await trySnapshot(page);
+        if (s && !s.marked) {
+          reloaded = true;
+          break;
+        }
+        if ((!navigating && Date.now() > startBy) || Date.now() > until) break;
+        await page.waitForTimeout(150).catch(() => {});
+      }
+    } catch (err) {
+      clickError = err instanceof Error ? err.message.split('\n')[0]! : String(err);
+    } finally {
+      page.off('request', onRequest);
+    }
+    how = reloaded
+      ? `Clicked "${label}" (the page reloaded)`
+      : clickError
+        ? `Could not click "${label}" (${clickError}), so reloaded the page`
+        : `Clicked "${label}", but the page did not reload, so reloaded it`;
+  } else {
+    how = before.conn.disconnected ? 'Reloaded the page (there was no "Reconnect" button to click)' : 'Reloaded the page';
+  }
+  if (!reloaded) {
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: Math.max(5000, left()) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.split('\n')[0] : String(err);
+      const tried = how.startsWith('Reloaded') ? '' : how.replace(/, so reloaded (it|the page)$/, '');
+      throw new SiteActionError(
+        `${tried ? `${tried}, and reloading the page failed` : 'Reloading the page failed'} (${msg}). The client is NOT connected. ` +
+          'Check that the site is reachable, wait a little and try again.',
+      );
     }
   }
-  const after = await connectionState(page).catch(() => ({ disconnected: true }) as ConnectionState);
-  if (after.disconnected) throw new SiteActionError(`${how}, but the client is still disconnected${after.popup ? ` ("${after.popup.text.slice(0, 120)}")` : ''}. Try again in a moment.`);
-  const user = typeof site.currentUser === 'function' ? await site.currentUser().catch(() => undefined) : undefined;
-  return (
-    `${how}; connected again${user?.name ? ` as ${user.name}${user.named ? '' : ' (a guest – log in again if you had chosen a name)'}` : ''}. ` +
-    'Take a fresh observation; if your battle is not open any more, go back to it (navigate to its room id).'
-  );
+
+  // connected = the server gave the client a name, and no disconnect is shown
+  const isConnected = (s: ClientSnapshot) => !!s.name && !s.conn.disconnected;
+  const first = await waitFor(isConnected, left());
+  if (!first || !isConnected(first)) {
+    const shown = first?.conn.popup ? ` It shows: "${first.conn.popup.text.slice(0, 160)}".` : '';
+    throw new SiteActionError(
+      `${how}, but the client is still NOT connected to the game server after ${Math.round(timeout / 1000)}s.${shown} ` +
+        'The server may be down or restarting: wait a little, then reconnect again. Nothing you do in the client reaches the server until then.',
+    );
+  }
+  let now: ClientSnapshot = first;
+  // A chosen name comes back a moment after the guest name: the client asks the login server
+  // (app.user.loaded once it answered) and renames itself. Wait for that, briefly.
+  const nameBack = (s: ClientSnapshot) => !before.named || (s.named && toID(s.name) === toID(before.name));
+  if (!nameBack(now)) {
+    let loadedAt = 0;
+    now =
+      (await waitFor((s) => {
+        if (s.loaded && !loadedAt) loadedAt = Date.now();
+        return isConnected(s) && (nameBack(s) || (!!loadedAt && Date.now() - loadedAt > 1500));
+      }, Math.min(10_000, left()))) ?? now;
+  }
+  // The battles you were in come back for the same user (the server re-joins them; the focused one is the page URL).
+  const missing = (s: ClientSnapshot) => before.battles.filter((b) => !s.battles.includes(b));
+  if (missing(now).length && nameBack(now)) now = (await waitFor((s) => !missing(s).length, Math.min(5000, left()))) ?? now;
+  const after = now;
+
+  const lostName = before.named && !nameBack(after);
+  const parts = [`${how}; connected again as ${after.name}${after.named ? '' : ' (a guest name)'}.`];
+  if (lostName) {
+    parts.push(
+      `You were ${before.name} before and the client did not restore that name, so you only spectate your battles now: ` +
+        `log in again as ${before.name} to get your battle controls back.`,
+    );
+  }
+  const back = before.battles.filter((b) => after.battles.includes(b));
+  const gone = missing(after);
+  if (back.length) parts.push(`Open again: ${back.join(', ')}${lostName ? ' (as a spectator until you log in again)' : ''}.`);
+  if (gone.length) parts.push(`Not open any more: ${gone.join(', ')} – navigate to its room id to go back.`);
+  parts.push('Take a fresh observation (element refs have changed).');
+  return parts.join(' ');
 }
 
 /** Throws a SiteActionError if the reconnect popup is shown (so callers never dismiss it). */
@@ -387,10 +671,32 @@ interface RefInfo {
   editable: boolean;
   isSelect: boolean;
   inPopup: boolean;
+  /** One of the client's popup-backed pickers (see {@link isShowdownPicker}). */
+  picker: boolean;
+}
+
+/**
+ * The client's popup-backed pickers, checked against the classic client's markup
+ * (client-mainmenu.js, client-rooms.js, client-teambuilder.js, battle-log.ts):
+ *  - `button[name=format]` – the format picker (`button.select.formatselect`: main menu, challenge
+ *    forms, teambuilder),
+ *  - `button[name=team]` – the team picker (`button.select.teamselect`),
+ *  - `button[name=selectFolder]` – a folder in the team picker popup (re-opens it with the folder
+ *    expanded),
+ *  - other `button.select` (the "Watch a battle" format filter `name=selectFormat`, and server HTML's
+ *    `<formatselect>`, which the client turns into `button.select.formatselect[data-select=selectformat]`)
+ *    – but only without a `name` the client would dispatch as an action: a `button.select` can also be
+ *    e.g. `name=joinRoom` ("Error loading teams" → opens the teambuilder), and the client calls the
+ *    room method named by `name` on every click (`name=send` would send its value as a chat message).
+ */
+export function isShowdownPicker(el: { tag: string; name: string; classes: readonly string[] }): boolean {
+  if (el.tag.toLowerCase() !== 'button') return false;
+  if (el.name === 'format' || el.name === 'team' || el.name === 'selectFolder') return true;
+  return el.classes.includes('select') && (el.name === '' || el.name === 'selectFormat');
 }
 
 async function refInfo(loc: Locator): Promise<RefInfo> {
-  return loc.evaluate((el) => {
+  const info = await loc.evaluate((el) => {
     const he = el as HTMLElement;
     const input = el as HTMLInputElement;
     const tag = el.tagName.toLowerCase();
@@ -412,9 +718,12 @@ async function refInfo(loc: Locator): Promise<RefInfo> {
         tag === 'textarea' ||
         (tag === 'input' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden', 'range', 'color'].includes((input.type || 'text').toLowerCase())),
       isSelect: tag === 'select',
-      inPopup: !!el.closest('.ps-popup'),
+      inPopup: !!el.closest('.ps-popup') && !!el.closest('.ps-popup')!.matches('body > .ps-popup, body > .ps-overlay > .ps-popup'),
+      classes: Array.from(el.classList),
     };
   });
+  const { classes, ...rest } = info;
+  return { ...rest, picker: isShowdownPicker({ tag: info.tag, name: info.name, classes }) };
 }
 
 function describe(ref: string, info: RefInfo): string {
@@ -426,7 +735,7 @@ function describe(ref: string, info: RefInfo): string {
 async function topPopupText(page: Page): Promise<string | undefined> {
   return page
     .evaluate(() => {
-      const pops = Array.from(document.querySelectorAll('.ps-popup')).filter((p) => (p as HTMLElement).getClientRects().length);
+      const pops = Array.from(document.querySelectorAll('body > .ps-popup, body > .ps-overlay > .ps-popup')).filter((p) => (p as HTMLElement).getClientRects().length);
       const top = pops[pops.length - 1] as HTMLElement | undefined;
       return top ? top.innerText.replace(/\s+/g, ' ').trim().slice(0, 200) : undefined;
     })
@@ -453,7 +762,7 @@ async function coveredByPopup(site: ShowdownSite, ref: string, loc: Locator, ver
 export async function popupCovering(page: Page, loc: Locator): Promise<{ text: string; reconnect: boolean } | undefined> {
   const covered = await loc
     .evaluate((el) => {
-      if (el.closest('.ps-popup') || !document.querySelector('.ps-overlay')) return false;
+      if (el.closest('body > .ps-popup, body > .ps-overlay > .ps-popup') || !document.querySelector('.ps-overlay')) return false;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) return false;
       const x = Math.min(Math.max(r.left + r.width / 2, 0), window.innerWidth - 1);
@@ -577,8 +886,9 @@ export async function pressKey(site: ShowdownSite, key: string): Promise<void> {
   const k = normalizeKey(key);
   if (!k) throw new SiteActionError('pressKey needs a key name such as "Enter", "Escape", "Tab", "ArrowDown" or "Control+a".');
   // Escape closes the topmost popup – for the "You have been disconnected" popup that is the same
-  // as "Work offline": the client would never offer to reconnect again.
-  if (k === 'Escape') await assertNoReconnectPopup(site.page, 'Not pressing Escape');
+  // as "Work offline": the client would never offer to reconnect again. The client reacts to
+  // keyCode 27 whatever modifiers are held ("Shift+Escape" too).
+  if (k.split('+').pop() === 'Escape') await assertNoReconnectPopup(site.page, 'Not pressing Escape');
   try {
     await site.page.keyboard.press(k);
   } catch (err) {
@@ -660,8 +970,9 @@ export function matchOption<T extends OptionChoice>(options: T[], wanted: string
 
 /**
  * Choose an option: works for native <select> elements, checkboxes/radios
- * (value "on"/"off"/"true"/"false"), and Showdown's popup-backed selects
- * (buttons like the format/team pickers that open a list popup).
+ * (value "on"/"off"/"true"/"false"), and Showdown's popup-backed pickers
+ * (the format/team buttons that open a list popup, see {@link isShowdownPicker}).
+ * Any other element is refused before anything is clicked (use click for buttons and links).
  * Returns the label of the chosen option.
  */
 export async function selectOption(site: ShowdownSite, ref: string, value: string): Promise<string> {
@@ -691,7 +1002,14 @@ export async function selectOption(site: ShowdownSite, ref: string, value: strin
     return want ? 'on' : 'off';
   }
 
-  // Showdown popup select: click the button, then pick inside the popup.
+  if (!info.picker) {
+    throw new SiteActionError(
+      `${describe(ref, info)} is not a selector, so nothing was clicked. Options can only be chosen in <select> menus, checkboxes/radios ` +
+        'and Showdown\'s format/team pickers (buttons named "format"/"team"). Use click for other buttons and links.',
+    );
+  }
+
+  // Showdown popup picker: click the button, then pick inside the popup.
   await markPopups(page);
   try {
     await loc.click({ timeout: 5000 });
@@ -810,21 +1128,25 @@ export async function wait(site: ShowdownSite, ms: number): Promise<void> {
   await site.page.waitForTimeout(t);
 }
 
-/** PNG of the viewport (or the full page, or one element by ref) at CSS-pixel scale, base64-encoded. */
+/** JPEG quality of {@link screenshot} (a 1280x800 battle page is ~0.1 MB instead of ~0.6 MB as PNG). */
+export const SCREENSHOT_JPEG_QUALITY = 75;
+
+/** JPEG of the viewport (or the full page, or one element by ref) at CSS-pixel scale, base64-encoded. */
 export async function screenshot(site: ShowdownSite, opts: { ref?: string; fullPage?: boolean } = {}): Promise<ToolImage> {
   const { page } = site;
+  const format = { type: 'jpeg', quality: SCREENSHOT_JPEG_QUALITY } as const;
   let buf: Buffer;
   if (opts.ref) {
     const loc = await locateRef(site, opts.ref);
     try {
-      buf = await loc.screenshot({ timeout: 5000, scale: 'css', caret: 'hide' });
+      buf = await loc.screenshot({ ...format, timeout: 5000, scale: 'css', caret: 'hide' });
     } catch (err) {
       throw await explainActionFailure(site, opts.ref, loc, 'take a screenshot of', err);
     }
   } else {
-    buf = await page.screenshot({ fullPage: !!opts.fullPage, scale: 'css', caret: 'hide', timeout: 10_000 });
+    buf = await page.screenshot({ ...format, fullPage: !!opts.fullPage, scale: 'css', caret: 'hide', timeout: 10_000 });
   }
-  return { mediaType: 'image/png', data: buf.toString('base64') };
+  return { mediaType: 'image/jpeg', data: buf.toString('base64') };
 }
 
 // ---------------------------------------------------------------------------
@@ -885,20 +1207,23 @@ export async function roomState(page: Page, roomId: string): Promise<{ exists: b
 
 /** Tag the popups that are open now, so new ones can be told apart (see {@link newPopups}). */
 export async function markPopups(page: Page): Promise<void> {
-  await page.evaluate(() => document.querySelectorAll('.ps-popup').forEach((p) => p.setAttribute('data-shoggoth-old', '1')));
+  await page.evaluate(() => document.querySelectorAll('body > .ps-popup, body > .ps-overlay > .ps-popup').forEach((p) => p.setAttribute('data-shoggoth-old', '1')));
 }
 
 /** Popups opened since the last {@link markPopups}. */
 export function newPopups(page: Page): Locator {
-  return page.locator('.ps-popup:not([data-shoggoth-old])');
+  return page.locator(`${POPUP}:not([data-shoggoth-old])`);
 }
 
 /** Text of the newest popup opened since {@link markPopups}, if any. */
 export async function newPopupText(page: Page): Promise<string | undefined> {
+  await ensurePageHelpers(page);
   return page.evaluate(() => {
-    const pops = (Array.from(document.querySelectorAll('.ps-popup:not([data-shoggoth-old])')) as HTMLElement[]).filter((p) => p.getClientRects().length);
+    const h = (window as unknown as { __shoggoth: PageHelpers }).__shoggoth;
+    const pops = (Array.from(document.querySelectorAll('body > .ps-popup, body > .ps-overlay > .ps-popup')) as HTMLElement[]).filter((p) => !p.hasAttribute('data-shoggoth-old') && p.getClientRects().length);
     const top = pops[pops.length - 1];
-    return top ? top.innerText.replace(/\s+/g, ' ').trim().slice(0, 300) || undefined : undefined;
+    // as lines (user popups tag the status line the user wrote)
+    return top ? h.lines(top).join(' ').replace(/\s+/g, ' ').trim().slice(0, 300) || undefined : undefined;
   });
 }
 
@@ -993,7 +1318,7 @@ export async function clickRoomTab(site: ShowdownSite, roomId: string, opts: { t
     const more = page.locator('.maintabbar button[name=tablist]').first();
     if (!(await more.count())) throw new SiteActionError(`The tab for room "${id || 'home'}" is not visible.`);
     await more.click({ timeout: 5000 });
-    await page.locator(`.ps-popup.tablist a.roomtab[href="/${id}"]`).first().click({ timeout: 5000 });
+    await page.locator(`${POPUP}.tablist a.roomtab[href="/${id}"]`).first().click({ timeout: 5000 });
   }
   const problem = await waitRoomShown(page, id, opts.timeoutMs ?? 5000);
   if (problem) throw new SiteActionError(`Clicked the tab of "${id || 'home'}" but ${problem}.`);
@@ -1051,7 +1376,7 @@ export async function navigate(site: ShowdownSite, pathOrUrl: string): Promise<v
         await listed.click({ timeout: 5000 });
       } else {
         await page.locator('[id="room-rooms"] button[name=joinRoomPopup]').first().click({ timeout: 5000 });
-        const input = page.locator('.ps-popup input[name=data]').last();
+        const input = page.locator(`${POPUP} input[name=data]`).last();
         await input.waitFor({ state: 'visible', timeout: 5000 });
         await input.fill(roomId);
         await markPopups(page);

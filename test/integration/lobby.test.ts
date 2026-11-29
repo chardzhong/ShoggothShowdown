@@ -199,11 +199,12 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     const before = await readChat(b, 'lobby');
     await sendChat(a, 'lobby', `hello from A ${sfx}`);
     const got = await eventually(() => readChat(b, 'lobby', { cursor: before.cursor }), (r) => r.lines.some((l) => l.includes(`hello from A ${sfx}`)));
-    assert.ok(got.lines.includes(`${nameA}: hello from A ${sfx}`), JSON.stringify(got.lines));
+    // other users' lines come tagged (they are untrusted input), like in every other reader
+    assert.ok(got.lines.includes(`[chat from ${nameA} – untrusted] ${nameA}: hello from A ${sfx}`), JSON.stringify(got.lines));
     assert.ok(!got.lines.some((l) => l.includes('You joined')), 'only lines after the cursor');
     await sendChat(a, 'lobby', `second ${sfx}`);
     const next = await eventually(() => readChat(b, 'lobby', { cursor: got.cursor }), (r) => r.lines.length > 0);
-    assert.deepEqual(next.lines, [`${nameA}: second ${sfx}`]);
+    assert.deepEqual(next.lines, [`[chat from ${nameA} – untrusted] ${nameA}: second ${sfx}`]);
     // battles (temporary rooms) need registered names on this server: the error is surfaced
     await assert.rejects(sendChat(a, battle, 'gl hf'), isActionError(/must be registered/));
     const log = await readChat(b, battle, { limit: 200 });
@@ -225,7 +226,8 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     const box = obs.elements.find((e) => e.role === 'textbox' && e.roomId === battle);
     assert.equal(box?.label, `Chat message box (${battle})`);
     const shot = await screenshot(a);
-    assert.equal(Buffer.from(shot.data, 'base64').subarray(1, 4).toString(), 'PNG');
+    assert.equal(shot.mediaType, 'image/jpeg');
+    assert.deepEqual([...Buffer.from(shot.data, 'base64').subarray(0, 3)], [0xff, 0xd8, 0xff], 'JPEG');
     const part = await screenshot(a, { ref: move.ref });
     assert.ok(part.data.length < shot.data.length);
   });
@@ -309,7 +311,10 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     await assert.rejects(challenge(a, nameB), isActionError(/disconnected from the game server/));
     await assert.rejects(waitForBattleStart(a, { timeoutMs: 5000 }), isActionError(/Stopped waiting for a battle: the client is disconnected/));
     assert.equal(await popup.count(), 1, 'the reconnect popup is still there');
-    assert.match(await reconnect(a), /^Clicked "Reconnect" \(the page reloaded\); connected again/);
+    const msg = await reconnect(a);
+    assert.match(msg, /^Clicked "Reconnect" \(the page reloaded\); connected again as /);
+    // this local server does not restore an unregistered name after a reload: reconnect says what to do
+    assert.match(msg, new RegExp(`You were ${nameA} before .*log in again as ${nameA}`));
     const back = await observeSite(a);
     assert.equal(back.connected, true);
     assert.equal(back.popups.length, 0);

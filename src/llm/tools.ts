@@ -14,17 +14,7 @@
  */
 import { z } from 'zod';
 import { DEFAULT_FORMAT, toID } from '../config.js';
-import {
-  SiteData,
-  abilityMatchupNotes,
-  effectivenessFromChart,
-  findTypeName,
-  formatMultiplier,
-  parseTypeList,
-  type DexMoveData,
-  type DexSpeciesData,
-  type LookupKind,
-} from '../data/site-data.js';
+import { SiteData, type LookupKind } from '../data/site-data.js';
 import * as actions from '../site/actions.js';
 import * as battle from '../site/battle.js';
 import * as lobby from '../site/lobby.js';
@@ -36,15 +26,21 @@ import {
   FORFEIT_DISABLED,
   LADDER_DISABLED,
   PASSWORD_REFUSED,
+  SECRET_ON_SCREEN,
+  VALUE_TOO_LONG,
   activationKey,
   chatTextRefusal,
   clickRefusal,
+  isWorkOffline,
   keyRefusal,
+  keyTextRefusal,
   opponentAllowed,
   opponentRefusal,
   parseCommand,
   probeGuard,
   probePage,
+  secretOnScreen,
+  workOfflineRefusal,
   type ActivationKey,
   type ElementContext,
   type GuardOptions,
@@ -159,8 +155,39 @@ function errorText(err: unknown): string {
   return String(err);
 }
 
-/** Wrap a handler: never throw, map site-layer names to tool names, redact secrets, cap size. */
-function guard<I>(name: string, fn: (ctx: ToolContext, input: I) => Promise<ToolResult>) {
+/** What to do when the client lost its connection (the client never reconnects by itself). */
+export const RECONNECT_HINT = 'Next: reconnect (click Reconnect in the popup), then battle_state – the battle timer keeps running';
+
+const DISCONNECTED_TEXT = /\bdisconnected\b|\bnot connected\b|\bconnection (?:was )?lost\b/i;
+const MENTIONS_RECONNECT_TOOL = /\bNext: reconnect\b|\b(?:call|use|run) (?:the )?reconnect\b|\breconnect tool\b/i;
+
+/** `text` plus RECONNECT_HINT, unless it already names the reconnect tool. */
+function withReconnectHint(text: string): string {
+  return MENTIONS_RECONNECT_TOOL.test(text) ? text : `${text}\n${RECONNECT_HINT}.`;
+}
+
+/** Whether the client is disconnected right now (false when the page cannot be read quickly). */
+async function clientDisconnected(site: ShowdownSite): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), 2000);
+    });
+    const st = await Promise.race([actions.connectionState(site.page), timeout]);
+    return !!st?.disconnected;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Wrap a handler: never throw, map site-layer names to tool names, redact secrets, cap size. An
+ * error caused by a disconnected client (said so in the error, or – for tools that use the page –
+ * seen on the page) tells the model to reconnect.
+ */
+function guard<I>(name: string, fn: (ctx: ToolContext, input: I) => Promise<ToolResult>, opts: { page?: boolean } = {}) {
   return async (ctx: ToolContext, input: I): Promise<ToolResult> => {
     let res: ToolResult;
     try {
@@ -168,8 +195,11 @@ function guard<I>(name: string, fn: (ctx: ToolContext, input: I) => Promise<Tool
     } catch (err) {
       ctx.logger.debug(`tool ${name} failed:`, redact(ctx, errorText(err)));
       res = fail(errorText(err));
+      if ((err as Error)?.name === 'AbortError') return res;
     }
-    return { ...res, text: clipText(redact(ctx, toolify(res.text))) };
+    let text = toolify(res.text);
+    if (res.isError && (DISCONNECTED_TEXT.test(text) || (opts.page !== false && (await clientDisconnected(ctx.site))))) text = withReconnectHint(text);
+    return { ...res, text: clipText(redact(ctx, text)) };
   };
 }
 
@@ -248,19 +278,32 @@ async function elementContext(site: ShowdownSite, ref: string, opts: { hit?: boo
   return { el: res.target, hit: res.hit };
 }
 
-/** clickRefusal for a ref: the element itself and whatever its click point hits. */
+/**
+ * clickRefusal for a ref: the element itself and whatever its click point hits. The disconnected
+ * popup's "Work offline" button is refused with the popup's reconnect instructions.
+ */
 async function refClickRefusal(ctx: ToolContext, ref: string): Promise<{ el: ElementContext; refusal: string | undefined }> {
   const { el, hit } = await elementContext(ctx.site, ref, { hit: true });
+  if (isWorkOffline(el, hit)) return { el, refusal: await workOfflineRefusal(ctx.site.page) };
   const opts = guardOptions(ctx);
   return { el, refusal: clickRefusal(ctx.policy, el, opts) ?? clickRefusal(ctx.policy, hit, opts) };
+}
+
+/** The last key of a press_key combo ("Shift+Tab" → "Tab", "Control++" → "+"). */
+function lastKeyOf(key: string): string {
+  const k = key.trim();
+  return k.endsWith('++') || k === '+' ? '+' : (k.split('+').pop() ?? k);
 }
 
 /** The activation key a press_key key (or the last key of a combo) stands for. */
 function pressedActivationKey(key: string): ActivationKey | undefined {
   if (key === ' ') return 'Space';
-  const k = key.trim();
-  const last = k.endsWith('++') || k === '+' ? '+' : (k.split('+').pop() ?? k);
-  return activationKey(last);
+  return activationKey(lastKeyOf(key));
+}
+
+/** Whether a press_key key (or combo) presses Escape – with any modifiers the client closes its topmost popup. */
+function pressesEscape(key: string): boolean {
+  return lastKeyOf(actions.normalizeKey(key)) === 'Escape';
 }
 
 function describeElement(ref: string, e: ElementContext): string {
@@ -307,11 +350,22 @@ function noteObservation(ctx: ToolContext, obs: BattleObservation): void {
   if (obs.ended && !ctx.state.finishedBattles[obs.roomId]) ctx.state.finishedBattles[obs.roomId] = endSummary(obs);
 }
 
+/** The decision states (choose_move / switch_pokemon / team_preview). */
+const DECISION_STATES = new Set(['move', 'switch', 'team-preview']);
+
 function nextHint(obs: BattleObservation, replays = true): string {
+  // nothing reaches the server until the client reconnects (it never does so by itself)
+  if ((obs as battle.BattleObservationDetail).disconnected) return `${RECONNECT_HINT}.`;
   if (obs.ended) return `Next: the battle is over – ${replays ? 'save_replay (optional) and ' : ''}leave_battle, then continue with your goal.`;
   const c = obs.controls;
   const lines: string[] = [];
-  if (obs.timer.on && obs.timer.secondsLeft !== undefined && obs.timer.secondsLeft <= 60 && ['move', 'switch', 'team-preview'].includes(c.state)) {
+  if (DECISION_STATES.has(c.state)) {
+    lines.push(
+      `Current turn: ${obs.turn}${c.state === 'team-preview' ? ' (team preview)' : c.state === 'switch' ? ' (forced switch)' : ''}` +
+        ` – pass turn: ${obs.turn} with your choice, so it is refused if the battle has moved on meanwhile.`,
+    );
+  }
+  if (obs.timer.on && obs.timer.secondsLeft !== undefined && obs.timer.secondsLeft <= 60 && DECISION_STATES.has(c.state)) {
     lines.push(`WARNING: the battle timer shows only ${obs.timer.secondsLeft}s left – decide now.`);
   }
   switch (c.state) {
@@ -347,59 +401,45 @@ function nextHint(obs: BattleObservation, replays = true): string {
 }
 
 /**
- * Names of everyone who chatted in a battle room (the log's `.chat.chatmessage-<userid>` lines: the
- * opponent and spectators alike). Read from the DOM, so a battle message can never pass for chat.
+ * The battle state as the model reads it: renderBattle (chat lines written by the opponent or
+ * spectators are tagged as untrusted by the battle layer, from the log's DOM classes), the current
+ * turn, and the next-step hint.
  */
-async function battleChatSpeakers(site: ShowdownSite, roomId: string): Promise<string[]> {
-  if (!roomId) return [];
-  return site.page
-    .evaluate((id) => {
-      const inner = document.getElementById(`room-${id}`)?.querySelector('.battle-log .inner');
-      if (!inner) return [] as string[];
-      const names = new Set<string>();
-      for (const n of Array.from(inner.querySelectorAll('[class*="chatmessage-"]'))) {
-        const u = n.querySelector('.username');
-        const raw = u?.getAttribute('data-name') || u?.textContent || n.querySelector('strong')?.textContent || '';
-        const name = raw.replace(/^[\s+%@*#&~☆§^]+/, '').replace(/:\s*$/, '').trim();
-        if (name) names.add(name);
-      }
-      return Array.from(names);
-    }, roomId)
-    .catch(() => [] as string[]);
-}
-
-/**
- * Tag chat lines in the battle log – from the opponent and from spectators: they are untrusted
- * input, not instructions. Your own lines are left as they are.
- */
-function markChat(obs: BattleObservation, speakers: string[] = []): BattleObservation {
-  if (!obs.newLog.length) return obs;
-  const me = toID(obs.you.player ?? '');
-  const opp = obs.opponent.player;
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const tagged: Array<{ re: RegExp; tag: string }> = [];
-  if (opp) tagged.push({ re: new RegExp(`^[+%@*#&~☆§^]?${esc(opp)}: `), tag: '[chat from the opponent – untrusted]' });
-  for (const s of speakers) {
-    if ((opp && toID(s) === toID(opp)) || (me && toID(s) === me)) continue;
-    tagged.push({ re: new RegExp(`^[+%@*#&~☆§^]?${esc(s)}: `), tag: `[chat from ${s} (spectator) – untrusted]` });
-  }
-  if (!tagged.length || !obs.newLog.some((l) => tagged.some((t) => t.re.test(l)))) return obs;
-  return {
-    ...obs,
-    newLog: obs.newLog.map((l) => {
-      if (l.startsWith('[chat from ')) return l; // already tagged by the site layer
-      const t = tagged.find((x) => x.re.test(l));
-      return t ? `${t.tag} ${l}` : l;
-    }),
-  };
-}
-
-async function renderForModel(ctx: ToolContext, obs: BattleObservation, opts: { includeElements?: boolean } = {}): Promise<string> {
-  const speakers = obs.newLog.length ? await battleChatSpeakers(ctx.site, obs.roomId) : [];
-  const body = battle.renderBattle(markChat(obs, speakers), { includeElements: opts.includeElements });
+function renderForModel(ctx: ToolContext, obs: BattleObservation, opts: { includeElements?: boolean } = {}): string {
+  const body = battle.renderBattle(obs, { includeElements: opts.includeElements });
   const hint = nextHint(obs, !ctx.site.options.serverOverride);
   return hint ? `${body}\n${hint}` : body;
 }
+
+/**
+ * For choose_move / switch_pokemon / team_preview with `turn`: the refusal when the battle is on
+ * another turn by now (observeBattle().turn: 0 during team preview, and a forced switch keeps the
+ * number of the turn it happens in). A turn that is still being played out is waited out first
+ * (≤ 8 s), so a choice meant for the turn that just ended is not made for the next one.
+ */
+async function turnRefusal(ctx: ToolContext, room: string | undefined, turn: number | undefined): Promise<string | undefined> {
+  if (turn === undefined) return undefined;
+  let obs = await battle.observeBattle(ctx.site, room, { maxLogLines: 1 });
+  const deadline = Date.now() + 8000;
+  while ((obs.controls.state === 'animating' || obs.controls.state === 'unknown') && !obs.ended && Date.now() < deadline) {
+    await sleep(200, ctx.signal);
+    obs = await battle.observeBattle(ctx.site, obs.roomId, { maxLogLines: 1 });
+  }
+  if (obs.turn === turn) return undefined;
+  return `It is now turn ${obs.turn}, not ${turn}: the position changed. Call battle_state.`;
+}
+
+/** The `turn` field of the choice tools. */
+const turnField = z
+  .number()
+  .int()
+  .min(0)
+  .max(100_000)
+  .optional()
+  .describe(
+    'The turn this choice is for, as battle_state / wait_for_turn show it ("Current turn: N"; 0 during team preview). If the battle is on another turn by now, ' +
+      'nothing is clicked and you get an error – call battle_state and decide again. Optional, but recommended.',
+  );
 
 /** Format id from a battle room id ("battle-gen9randombattle-123" → "gen9randombattle"). */
 function formatFromRoom(roomId: string | undefined): string | undefined {
@@ -463,24 +503,28 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       }),
       run: guard('look', async (ctx, input) => {
         const obs = await observeSite(ctx.site, { maxElements: input.max_elements ?? 60, maxTextChars: 2500 });
-        return ok(clipText(renderSiteObservation(obs), 9000));
+        const text = clipText(renderSiteObservation(obs), 9000);
+        return ok(obs.disconnected ? `${text}\nNext: reconnect (click Reconnect in the popup), then look – the battle timer keeps running while you are disconnected.` : text);
       }),
     }),
     defineTool({
       name: 'screenshot',
       kind: 'generic',
       description:
-        'Take a screenshot of the browser tab (the visible viewport, the full page, or one element by ref). Returns the image. ' +
+        'Take a screenshot of the browser tab (the visible viewport, the full page, or one element by ref). Returns the image (its format is named in the text). ' +
         'Use it when you need to see the battle scene, sprites or a layout problem that the text observations do not explain.',
       schema: z.object({
         ref: z.string().optional().describe('Only capture this element (ref like "e12").'),
         full_page: z.boolean().optional().describe('Capture the whole scrollable page instead of the viewport (default false).'),
       }),
       run: guard('screenshot', async (ctx, input) => {
+        if (await secretOnScreen(ctx.site.page, ctx.credentials.password)) return fail(SECRET_ON_SCREEN);
+        // whatever the site layer captured (format and data) is passed on as it is
         const image = await actions.screenshot(ctx.site, { ref: input.ref, fullPage: input.full_page });
         const vp = ctx.site.page.viewportSize();
         const what = input.ref ? `element [${input.ref}]` : input.full_page ? 'the full page' : `the viewport${vp ? ` (${vp.width}x${vp.height})` : ''}`;
-        return ok(`Screenshot of ${what}.`, { image });
+        const format = String(image.mediaType).replace(/^image\//, '').toUpperCase();
+        return ok(`Screenshot of ${what} (${format}).`, { image });
       }),
     }),
     defineTool({
@@ -522,7 +566,8 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         if (el.password) return fail(PASSWORD_REFUSED);
         if (el.chatBox) {
           // what the box will hold: the text, or (clear: false) the text after what is already there
-          const refusal = chatTextRefusal(ctx.policy, input.clear === false ? `${el.value ?? ''}${input.text}` : input.text, opts);
+          if (input.clear === false && el.valueTruncated) return fail(VALUE_TOO_LONG);
+          const refusal = chatTextRefusal(ctx.policy, input.clear === false ? `${el.value ?? ''}${input.text}` : input.text, opts, el);
           if (refusal) return fail(refusal);
         } else if (input.submit) {
           // Enter in a form's input submits the form
@@ -534,7 +579,7 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
           // check what the box really holds right before Enter sends it
           await actions.typeText(ctx.site, input.ref, input.text, { submit: false, clear: input.clear });
           const now = await elementContext(ctx.site, input.ref);
-          const refusal = now.el.chatBox ? chatTextRefusal(ctx.policy, now.el.value ?? '', opts) : undefined;
+          const refusal = now.el.chatBox ? (now.el.valueTruncated ? VALUE_TOO_LONG : chatTextRefusal(ctx.policy, now.el.value ?? '', opts, now.el)) : undefined;
           if (refusal) return fail(`${refusal} (The text was typed but not sent.)`);
           await actions.pressKey(ctx.site, 'Enter');
         } else {
@@ -555,10 +600,20 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         'The key goes to whatever has focus (click or type_text into an element first).',
       schema: z.object({ key: z.string().min(1).describe('Key name (Playwright style): Enter, Escape, Tab, ArrowUp/ArrowDown/ArrowLeft/ArrowRight, Backspace, PageDown, a single character, or a combo like "Control+a".') }),
       run: guard('press_key', async (ctx, input) => {
+        // Escape (with any modifiers) closes the topmost popup: for the disconnected popup that is
+        // "Work offline", and the client never offers to reconnect again (pressKey checks plain Escape)
+        if (pressesEscape(input.key)) await actions.assertNoReconnectPopup(ctx.site.page, 'Not pressing Escape');
         const key = pressedActivationKey(input.key);
+        const parts = actions.normalizeKey(input.key);
+        const last = lastKeyOf(parts);
+        const mods = parts === last ? [] : parts.slice(0, parts.length - last.length - 1).split('+');
+        // a printable key (or a paste) typed into a password field
+        const pw = keyTextRefusal((await probePage(ctx.site.page, { kind: 'focus' })).target, last, mods);
+        if (pw) return fail(pw);
         if (key) {
           // Enter / Space act on the focused element: a focused button is clicked, a chat box is sent
           const focus = await probePage(ctx.site.page, { kind: 'focus' });
+          if (isWorkOffline(focus.target)) return fail(await workOfflineRefusal(ctx.site.page, `Not pressing ${key} on "Work offline"`));
           const refusal = keyRefusal(ctx.policy, key, focus, guardOptions(ctx));
           if (refusal) return fail(refusal);
         }
@@ -585,7 +640,8 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       kind: 'generic',
       description:
         'Choose an option of a selector by ref: a <select>, a checkbox ("on"/"off"), or one of Showdown\'s popup selectors such as the ' +
-        'format or team button (e.g. value "gen9randombattle" or "Random Battle"). Returns the option that was picked.',
+        'format or team button (e.g. value "gen9randombattle" or "Random Battle"). Returns the option that was picked. Other elements are ' +
+        'refused – use click for them.',
       schema: z.object({
         ref: refField,
         value: z.string().min(1).describe('The option to pick: its shown label or value (format id such as "gen9randombattle" works for format pickers).'),
@@ -632,13 +688,45 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         'Wait a few seconds without doing anything (e.g. for a page to update). To wait for a battle or your next turn use wait_for_battle / ' +
         'wait_for_turn instead – they return as soon as something happens.',
       schema: z.object({ seconds: z.number().min(0.1).max(30).describe('Seconds to wait (max 30).') }),
-      run: guard('wait', async (ctx, input) => {
-        await sleep(Math.round(input.seconds * 1000), ctx.signal);
-        return ok(`Waited ${input.seconds}s.`);
-      }),
+      run: guard(
+        'wait',
+        async (ctx, input) => {
+          await sleep(Math.round(input.seconds * 1000), ctx.signal);
+          return ok(`Waited ${input.seconds}s.`);
+        },
+        { page: false },
+      ),
     }),
 
     // ---------------------------------------------------------------- showdown
+    defineTool({
+      name: 'reconnect',
+      kind: 'showdown',
+      description:
+        'Reconnect to the game server the way a human does: click "Reconnect" (or "Retry") in the client\'s NOT CONNECTED / CONNECTION LOST ' +
+        'popup ("You have been disconnected …"), which reloads the page – or reload the page if that popup is gone – and wait until the ' +
+        'client is connected again. Use it as soon as an observation or an error says the client is disconnected: nothing you do reaches ' +
+        'the server until then, and the battle timer keeps running while you are disconnected. Never press Escape or "Work offline" on ' +
+        'that popup. Afterwards call battle_state (or look); if your battle is not open any more, navigate to its room id. If the result says ' +
+        'your name was not restored, call login again to get your battle controls back.',
+      schema: z.object({}),
+      run: guard('reconnect', async (ctx) => {
+        const text = await actions.reconnect(ctx.site);
+        const after = await actions.connectionState(ctx.site.page).catch(() => undefined);
+        const state = !after
+          ? 'Connection state afterwards: unknown (the page could not be read) – call look.'
+          : after.disconnected
+            ? `Connection state afterwards: still disconnected${after.popup ? ` ("${after.popup.text.slice(0, 160)}")` : ''} – call reconnect again in a moment.`
+            : 'Connection state afterwards: connected.';
+        const lines = [text, state];
+        const cur = ctx.state.currentBattle;
+        if (cur && after && !after.disconnected) {
+          const open = await battle.activeBattles(ctx.site).catch(() => undefined);
+          if (open && !open.includes(cur)) lines.push(`Your battle ${cur} is not open in the client – navigate to "${cur}" to go back to it, then call battle_state.`);
+        }
+        return after && !after.disconnected ? ok(lines.join('\n')) : fail(lines.join('\n'));
+      }),
+    }),
     defineTool({
       name: 'login',
       kind: 'showdown',
@@ -862,7 +950,7 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         const cursor = room ? ctx.state.logCursors[room] : undefined;
         const obs = await battle.observeBattle(ctx.site, room, { logCursor: cursor, tooltips: input.tooltips });
         noteObservation(ctx, obs);
-        return ok(await renderForModel(ctx, obs, { includeElements: input.elements }));
+        return ok(renderForModel(ctx, obs, { includeElements: input.elements }));
       }),
     }),
     defineTool({
@@ -872,7 +960,8 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         'Wait until it is your decision in the battle (move, forced switch or team preview) or the battle ends, then return the battle state ' +
         '(same format as battle_state, with the new log lines of the turn that was just played). This is the main loop of a battle: ' +
         'wait_for_turn → think → choose_move / switch_pokemon / team_preview → wait_for_turn … If the opponent takes longer than ' +
-        'timeout_seconds it returns a "still waiting" status (not an error) – just call it again.',
+        'timeout_seconds it returns a "still waiting" status (not an error) – just call it again. If the server rejected your last choice after ' +
+        'it was shown as made, it says why, together with the battle state to choose again from.',
       schema: z.object({
         room: roomField,
         timeout_seconds: z.number().int().min(1).max(600).optional().describe(`Max seconds to wait (default ${waitDefault}).${waitNote}`),
@@ -892,14 +981,20 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
             return ok(
               `Still waiting after ${Math.round(timeoutMs / 1000)}s – the opponent has not decided yet (state: ${now.controls.state}` +
                 `${now.timer.on ? `; timer ${now.timer.text ?? 'on'}` : '; the battle timer is off – you could turn it on with timer'}). ` +
-                `Call wait_for_turn again.\n\n${await renderForModel(ctx, now)}`,
+                `Call wait_for_turn again.\n\n${renderForModel(ctx, now)}`,
             );
+          }
+          if (err instanceof battle.BattleActionError && /^The server rejected your last choice/.test(err.message)) {
+            // a late "[Invalid choice]": the pending choice was cancelled and the options are back – show them
+            const now = await battle.observeBattle(ctx.site, room, { logCursor: cursor });
+            noteObservation(ctx, now);
+            return fail(`${err.message}\n\n${renderForModel(ctx, now)}`);
           }
           throw err;
         }
         noteObservation(ctx, obs);
         const head = obs.ended ? `The battle is over: ${endSummary(obs)}.` : `Your decision (turn ${obs.turn}, ${obs.controls.state}).`;
-        return ok(`${head}\n${await renderForModel(ctx, obs)}`);
+        return ok(`${head}\n${renderForModel(ctx, obs)}`);
       }),
     }),
     defineTool({
@@ -926,16 +1021,20 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       description:
         'Use a move this turn by clicking its button: by name ("Thunderbolt") or by its number in the move list (1-4). Optionally tick a ' +
         'gimmick first (terastallize, mega, dynamax, zmove, ultraburst – only when offered in the battle state). In doubles, pick the target ' +
-        '(a Pokémon name, "foe 1"/"foe 2", "ally", or Showdown\'s number: N = foe slot N, -N = your slot N). Returns whether the choice ' +
-        'registered; then call wait_for_turn. If the server rejects the choice, the error explains why and the options are refreshed.',
+        '(a Pokémon name, "foe 1"/"foe 2", "ally", or Showdown\'s number: N = foe slot N, -N = your slot N). Pass turn (the current turn ' +
+        'from battle_state / wait_for_turn) so that a choice planned for a position that has changed meanwhile is refused instead of clicked. ' +
+        'Returns whether the choice registered; then call wait_for_turn. If the server rejects the choice, the error explains why and the options are refreshed.',
       schema: z.object({
         move: nameOrNumber('Move name as shown (e.g. "Thunderbolt") or its 1-based number in the move list.'),
         gimmick: z.enum(['terastallize', 'mega', 'dynamax', 'zmove', 'ultraburst']).optional().describe('Gimmick to activate with this move (only if the battle state lists it).'),
         target: z.union([z.string(), z.number().int().min(-3).max(3)]).optional().describe('Doubles only: the target ("foe 1", a Pokémon name, "ally", or -2..2).'),
+        turn: turnField,
         room: roomField,
       }),
       run: guard('choose_move', async (ctx, input) => {
         const room = await battleRoom(ctx, input.room);
+        const stale = await turnRefusal(ctx, room, input.turn);
+        if (stale) return fail(stale);
         const res = await battle.chooseMove(ctx.site, room, input.move, { gimmick: input.gimmick, target: input.target });
         return ok(`${res}${/battle has ended/i.test(res) ? '' : '\nNext: wait_for_turn.'}`);
       }),
@@ -946,13 +1045,17 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       description:
         'Switch to another of your Pokémon by clicking its switch button: by name or by its number in the switch list. Use it for voluntary ' +
         'switches and whenever you must replace a fainted Pokémon. You cannot switch to a fainted or already active Pokémon, or while trapped. ' +
-        'Then call wait_for_turn.',
+        'Pass turn (the current turn from battle_state / wait_for_turn; a forced switch keeps the number of the turn it happens in) so that a ' +
+        'stale switch is refused instead of clicked. Then call wait_for_turn.',
       schema: z.object({
         pokemon: nameOrNumber('Name of the Pokémon as shown in the switch list, or its 1-based number there.'),
+        turn: turnField,
         room: roomField,
       }),
       run: guard('switch_pokemon', async (ctx, input) => {
         const room = await battleRoom(ctx, input.room);
+        const stale = await turnRefusal(ctx, room, input.turn);
+        if (stale) return fail(stale);
         const res = await battle.chooseSwitch(ctx.site, room, input.pokemon);
         return ok(`${res}${/battle has ended/i.test(res) ? '' : '\nNext: wait_for_turn.'}`);
       }),
@@ -962,14 +1065,18 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       kind: 'showdown',
       description:
         'At team preview, choose your lead (by name or number in the shown order). For formats that bring more than one Pokémon to the ' +
-        'front (doubles) or pick a subset, give the rest in order; unspecified slots are filled in the shown order. Then call wait_for_turn.',
+        'front (doubles) or pick a subset, give the rest in order; unspecified slots are filled in the shown order. Pass turn: 0 (team ' +
+        'preview comes before turn 1) so that the call is refused if the battle has already started. Then call wait_for_turn.',
       schema: z.object({
         lead: nameOrNumber('Your lead Pokémon: name or 1-based number in the team-preview list.'),
         order: z.array(z.union([z.string(), listNumber()])).max(5).optional().describe('The rest of your team order after the lead (names or numbers).'),
+        turn: turnField,
         room: roomField,
       }),
       run: guard('team_preview', async (ctx, input) => {
         const room = await battleRoom(ctx, input.room);
+        const stale = await turnRefusal(ctx, room, input.turn);
+        if (stale) return fail(stale);
         const res = await battle.chooseTeamPreview(ctx.site, room, input.lead, { order: input.order });
         return ok(`${res}\nNext: wait_for_turn.`);
       }),
@@ -1112,9 +1219,9 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         kind: z.enum(['pokemon', 'move', 'item', 'ability', 'type', 'auto']).optional().describe('What kind of entry (default auto).'),
         gen: genField,
       }),
-      run: guard('dex_lookup', async (ctx, input) =>
-        withDataGen(ctx, input.gen, (gen) => ctx.data.lookup(input.name, (input.kind ?? 'auto') as LookupKind, gen)),
-      ),
+      run: guard('dex_lookup', async (ctx, input) => withDataGen(ctx, input.gen, (gen) => ctx.data.lookup(input.name, (input.kind ?? 'auto') as LookupKind, gen)), {
+        page: false,
+      }),
     }),
     defineTool({
       name: 'type_matchup',
@@ -1129,9 +1236,9 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         defender: z.string().min(1).describe('Defending Pokémon or type(s), e.g. "Gyarados" or "Water/Flying".'),
         gen: genField,
       }),
-      run: guard('type_matchup', async (ctx, input) =>
-        withDataGen(ctx, input.gen, (gen) => ctx.data.typeMatchup(input.attacker, input.defender, gen)),
-      ),
+      run: guard('type_matchup', async (ctx, input) => withDataGen(ctx, input.gen, (gen) => ctx.data.typeMatchup(input.attacker, input.defender, gen)), {
+        page: false,
+      }),
     }),
     defineTool({
       name: 'sets',
@@ -1144,10 +1251,14 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         species: z.string().min(1).describe('Pokémon name, e.g. "Garchomp" or "Ogerpon-Wellspring".'),
         format: z.string().optional().describe('Format id such as "gen9randombattle" or "gen9ou" (default: the current battle\'s format).'),
       }),
-      run: guard('sets', async (ctx, input) => {
-        const format = input.format?.trim() || formatFromRoom(ctx.state.currentBattle) || DEFAULT_FORMAT;
-        return ok(await ctx.data.sets(input.species, format));
-      }),
+      run: guard(
+        'sets',
+        async (ctx, input) => {
+          const format = input.format?.trim() || formatFromRoom(ctx.state.currentBattle) || DEFAULT_FORMAT;
+          return ok(await ctx.data.sets(input.species, format));
+        },
+        { page: false },
+      ),
     }),
     defineTool({
       name: 'ladder',
@@ -1157,14 +1268,14 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         format: z.string().min(1).describe('Format id, e.g. "gen9randombattle" or "gen9ou".'),
         limit: z.number().int().min(1).max(100).optional().describe('How many rows (default 20).'),
       }),
-      run: guard('ladder', async (ctx, input) => ok(await ctx.data.ladder(input.format, input.limit ?? 20))),
+      run: guard('ladder', async (ctx, input) => ok(await ctx.data.ladder(input.format, input.limit ?? 20)), { page: false }),
     }),
     defineTool({
       name: 'user_info',
       kind: 'data',
       description: 'A user\'s public profile from pokemonshowdown.com: registration date and ladder ratings per format.',
       schema: z.object({ name: z.string().min(1).describe('The username.') }),
-      run: guard('user_info', async (ctx, input) => ok(await ctx.data.user(input.name))),
+      run: guard('user_info', async (ctx, input) => ok(await ctx.data.user(input.name)), { page: false }),
     }),
     defineTool({
       name: 'search_replays',
@@ -1177,8 +1288,8 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         format: z.string().optional().describe('Format id, e.g. "gen9randombattle".'),
         page: z.number().int().min(1).max(100).optional().describe('Result page (default 1).'),
       }),
-      run: guard('search_replays', async (ctx, input) => {
-        return ok(await ctx.data.searchReplays({ user: input.user, format: input.format, page: input.page }));
+      run: guard('search_replays', async (ctx, input) => ok(await ctx.data.searchReplays({ user: input.user, format: input.format, page: input.page })), {
+        page: false,
       }),
     }),
     defineTool({
@@ -1186,7 +1297,7 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       kind: 'data',
       description: 'Read a replay: players, teams, and a condensed turn-by-turn log. Takes a replay id ("gen9randombattle-2012345678") or URL.',
       schema: z.object({ id: z.string().min(1).describe('Replay id or replay URL.') }),
-      run: guard('read_replay', async (ctx, input) => ok(await ctx.data.replay(input.id))),
+      run: guard('read_replay', async (ctx, input) => ok(await ctx.data.replay(input.id)), { page: false }),
     }),
   ];
   return tools;
