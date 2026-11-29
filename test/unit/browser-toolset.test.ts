@@ -1,0 +1,679 @@
+/**
+ * Unit tests for the browser toolset executor (src/browser/*): key names, read_page formatting, find
+ * ranking, URL policy, browser_state shapes and the halt rule. Executor tests drive a real Chromium page
+ * filled with page.setContent fixtures (no Showdown server, no network).
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import type { Browser, BrowserContext, Page } from 'playwright';
+import { launchBrowser, installEvalShim, resolveSiteOptions, type ShowdownSite } from '../../src/site/site.js';
+import { silentLogger } from '../../src/util/logger.js';
+import { KeyNameError, chordToPlaywright, parseKeyChord, parseKeySequence, parseModifiers } from '../../src/browser/keys.js';
+import { formatTree, formatTreeItem, normalizeForSearch, rankFind, scoreFindItem, type TreeItem } from '../../src/browser/page-tree.js';
+import {
+  BROWSER_MEMBERS,
+  BrowserToolError,
+  BrowserToolsetExecutor,
+  HALT_TEXT,
+  NAV_SCHEME_REFUSED,
+  boundedUrl,
+  browserToolsetDefinition,
+  coalesceStateChanges,
+  defaultAllowedHosts,
+  friendlyError,
+  hostMatches,
+  normalizeNavigateUrl,
+  oneLine,
+  pngDimensions,
+  urlAllowed,
+  validTabId,
+} from '../../src/browser/toolset.js';
+import type { BetaToolResultBlockParam } from '@anthropic-ai/sdk/resources/beta/messages/messages';
+
+const keys = (text: string) => parseKeySequence(text).map(chordToPlaywright);
+
+describe('key names', () => {
+  it('maps xdotool and common names to Playwright keys', () => {
+    assert.deepEqual(keys('Return'), ['Enter']);
+    assert.deepEqual(keys('KP_Enter'), ['Enter']);
+    assert.deepEqual(keys('Escape'), ['Escape']);
+    assert.deepEqual(keys('esc'), ['Escape']);
+    assert.deepEqual(keys('BackSpace'), ['Backspace']);
+    assert.deepEqual(keys('Tab'), ['Tab']);
+    assert.deepEqual(keys('Up'), ['ArrowUp']);
+    assert.deepEqual(keys('Down Left Right'), ['ArrowDown', 'ArrowLeft', 'ArrowRight']);
+    assert.deepEqual(keys('Page_Down'), ['PageDown']);
+    assert.deepEqual(keys('Prior'), ['PageUp']);
+    assert.deepEqual(keys('Next'), ['PageDown']);
+    assert.deepEqual(keys('Home End Insert Delete'), ['Home', 'End', 'Insert', 'Delete']);
+    assert.deepEqual(keys('F5'), ['F5']);
+    assert.deepEqual(keys('space'), ['Space']);
+    assert.deepEqual(keys(' '), ['Space']);
+    assert.deepEqual(keys('KP_7'), ['Numpad7']);
+    assert.deepEqual(keys('ArrowUp'), ['ArrowUp']);
+    assert.deepEqual(keys('Enter'), ['Enter']);
+    assert.deepEqual(keys('a'), ['a']);
+    assert.deepEqual(keys('é'), ['é']);
+    assert.deepEqual(keys('plus'), ['+']);
+  });
+
+  it('parses "+" chords, including the plus key itself', () => {
+    assert.deepEqual(keys('ctrl+a'), ['Control+a']);
+    assert.deepEqual(keys('Ctrl+Shift+T'), ['Control+Shift+T']);
+    assert.deepEqual(keys('cmd+shift+p'), ['ControlOrMeta+Shift+p']);
+    assert.deepEqual(keys('alt+F4'), ['Alt+F4']);
+    assert.deepEqual(keys('super+l'), ['Meta+l']);
+    assert.deepEqual(keys('ctrl++'), ['Control++']);
+    assert.deepEqual(keys('+'), ['+']);
+    assert.deepEqual(keys('shift + a'), ['Shift+a']);
+    assert.deepEqual(keys('shift'), ['Shift']);
+    assert.deepEqual(keys('ctrl+shift'), ['Control+Shift']);
+    assert.deepEqual(keys('ISO_Left_Tab'), ['Shift+Tab']);
+    assert.deepEqual(parseKeyChord('ctrl+Return'), { modifiers: ['Control'], key: 'Enter' });
+  });
+
+  it('parses space-separated sequences of keys and chords', () => {
+    assert.deepEqual(keys('BackSpace BackSpace Delete'), ['Backspace', 'Backspace', 'Delete']);
+    assert.deepEqual(keys('ctrl+a BackSpace'), ['Control+a', 'Backspace']);
+    assert.deepEqual(keys('  Tab   Return  '), ['Tab', 'Enter']);
+  });
+
+  it('rejects unknown names with a helpful message', () => {
+    assert.throws(() => parseKeySequence('Foo'), KeyNameError);
+    assert.throws(() => parseKeySequence('Foo'), /Unknown key name "Foo".*Enter\/Return/);
+    assert.throws(() => parseKeySequence('a+b'), /not a modifier/);
+    assert.throws(() => parseKeySequence(''), KeyNameError);
+  });
+
+  it('parses click modifiers', () => {
+    assert.deepEqual(parseModifiers('shift'), ['Shift']);
+    assert.deepEqual(parseModifiers('ctrl+shift'), ['Control', 'Shift']);
+    assert.deepEqual(parseModifiers('cmd+alt'), ['ControlOrMeta', 'Alt']);
+    assert.deepEqual(parseModifiers(undefined), []);
+    assert.deepEqual(parseModifiers(''), []);
+    assert.throws(() => parseModifiers('ctrl+a'), /not a modifier/);
+  });
+});
+
+describe('navigation policy', () => {
+  it('normalizes URLs and refuses non-http(s) schemes', () => {
+    assert.equal(normalizeNavigateUrl('play.pokemonshowdown.com'), 'https://play.pokemonshowdown.com/');
+    assert.equal(normalizeNavigateUrl(' https://www.smogon.com/dex/ '), 'https://www.smogon.com/dex/');
+    assert.equal(normalizeNavigateUrl('localhost:8000/x'), 'https://localhost:8000/x');
+    assert.equal(normalizeNavigateUrl('//pokemonshowdown.com/ladder'), 'https://pokemonshowdown.com/ladder');
+    assert.equal(normalizeNavigateUrl('http://127.0.0.1:8000/'), 'http://127.0.0.1:8000/');
+    for (const bad of ['javascript:alert(1)', 'data:text/html,hi', 'file:///etc/passwd', 'about:blank', 'chrome://settings', 'ftp://x.org/', 'mailto:a@b.c']) {
+      assert.throws(() => normalizeNavigateUrl(bad), (e: unknown) => e instanceof BrowserToolError && e.message === NAV_SCHEME_REFUSED, bad);
+    }
+    assert.throws(() => normalizeNavigateUrl('   '), BrowserToolError);
+  });
+
+  it('matches allowed hosts and subdomains only', () => {
+    const allowed = defaultAllowedHosts({ clientUrl: 'https://play.pokemonshowdown.com/' });
+    assert.ok(allowed.includes('pokemonshowdown.com') && allowed.includes('smogon.com'));
+    assert.ok(!allowed.includes('localhost'));
+    assert.ok(hostMatches('pokemonshowdown.com', allowed));
+    assert.ok(hostMatches('replay.pokemonshowdown.com', allowed));
+    assert.ok(hostMatches('www.smogon.com', allowed));
+    assert.ok(hostMatches('PLAY.PokemonShowdown.com.', allowed));
+    assert.ok(!hostMatches('evilpokemonshowdown.com', allowed));
+    assert.ok(!hostMatches('pokemonshowdown.com.evil.net', allowed));
+    assert.ok(!hostMatches('localhost', allowed));
+    const local = defaultAllowedHosts({ clientUrl: 'https://play.pokemonshowdown.com/', serverOverride: { host: 'localhost', port: 8000 } });
+    assert.ok(hostMatches('localhost', local) && hostMatches('127.0.0.1', local));
+    assert.ok(hostMatches('x.y.com', ['*.y.com']));
+    assert.ok(urlAllowed('about:blank', allowed));
+    assert.ok(urlAllowed('https://dex.pokemonshowdown.com/pokemon/pikachu', allowed));
+    assert.ok(!urlAllowed('https://example.com/', allowed));
+    assert.ok(!urlAllowed('file:///etc/passwd', allowed));
+    assert.ok(!urlAllowed('not a url', allowed));
+  });
+});
+
+describe('read_page formatting', () => {
+  it('formats one element per line with ref, states and indentation', () => {
+    assert.equal(formatTreeItem({ d: 0, role: 'button', name: 'Battle! Find a random opponent', ref: 'ref_12' }), 'button "Battle! Find a random opponent" [ref_12]');
+    assert.equal(
+      formatTreeItem({ d: 2, role: 'checkbox', name: 'Disable animations', ref: 'ref_3', flags: ['focused', 'checked'] }),
+      '    checkbox "Disable animations" [ref_3] focused checked',
+    );
+    assert.equal(formatTreeItem({ d: 1, role: 'heading', name: 'Turn 3', ref: 'ref_9', level: 2 }), '  heading "Turn 3" [ref_9] level=2');
+    assert.equal(formatTreeItem({ d: 0, role: 'textbox', name: 'Username:', ref: 'ref_4', value: '' }), 'textbox "Username:" [ref_4] value=""');
+    assert.equal(
+      formatTreeItem({ d: 0, role: 'textbox', name: 'Chat message', ref: 'ref_5', value: 'hi "there"', placeholder: 'Lobby' }),
+      'textbox "Chat message" [ref_5] value="hi \\"there\\"" placeholder="Lobby"',
+    );
+    assert.equal(formatTreeItem({ d: 0, role: 'link', name: 'Ladder', ref: 'ref_6', href: '/ladder' }), 'link "Ladder" [ref_6] href="/ladder"');
+    assert.equal(formatTreeItem({ d: 1, role: 'text', name: 'Go! Pikachu!' }), '  text "Go! Pikachu!"');
+    assert.equal(formatTreeItem({ d: 3, role: 'button', name: 'x', ref: 'ref_1', flags: ['disabled'] }, false), 'button "x" [ref_1] disabled');
+    assert.equal(formatTreeItem({ d: 0, role: 'button', name: '', ref: 'ref_2' }), 'button [ref_2]');
+  });
+
+  it('caps output with a note and reports depth cuts and empty reads', () => {
+    const items: TreeItem[] = Array.from({ length: 200 }, (_, i) => ({ d: 0, role: 'button', name: `Button number ${i}`, ref: `ref_${i + 1}` }));
+    const full = formatTree(items);
+    assert.equal(full.capped, false);
+    assert.equal(full.text.split('\n').length, 200);
+    const capped = formatTree(items, { maxChars: 2000 });
+    assert.equal(capped.capped, true);
+    assert.ok(capped.text.length <= 2000, `length ${capped.text.length}`);
+    assert.match(capped.text, /\[Output capped at 2,000 characters; \d+ more element\(s\) not shown\. Narrow the read/);
+    assert.match(formatTree(items.slice(0, 2), { depthCut: true, maxDepth: 3 }).text, /deeper than depth 3 were omitted/);
+    assert.equal(formatTree([], { emptyText: 'nothing here' }).text, 'nothing here');
+  });
+});
+
+describe('find ranking', () => {
+  const items: TreeItem[] = [
+    { d: 0, role: 'button', name: 'Choose name', ref: 'ref_1', i: 1 },
+    { d: 0, role: 'button', name: 'Random Battle', ref: 'ref_2', i: 1, h: 'format select formatselect' },
+    { d: 0, role: 'button', name: 'Battle! Find a random opponent', ref: 'ref_3', i: 1, h: 'search button mainmenu1 big' },
+    { d: 0, role: 'button', name: 'Tournaments', ref: 'ref_4', i: 1 },
+    { d: 0, role: 'textbox', name: 'Username:', ref: 'ref_5', i: 1, h: 'username textbox' },
+    { d: 0, role: 'text', name: 'Battle started between A and B!', ref: 'ref_6' },
+    { d: 0, role: 'text', name: 'no ref here, battle' },
+  ];
+  it('prefers elements whose name starts with / equals the query', () => {
+    const { matches } = rankFind('Battle', items);
+    assert.equal(matches[0]!.ref, 'ref_3');
+    assert.ok(matches.some((m) => m.ref === 'ref_2'));
+    assert.ok(!matches.some((m) => !m.ref), 'items without a ref are never returned');
+    assert.equal(rankFind('Choose name button', items).matches[0]!.ref, 'ref_1');
+    assert.equal(rankFind('username field', items).matches[0]!.ref, 'ref_5');
+    assert.equal(rankFind('search', items).matches[0]!.ref, 'ref_3', 'DOM hints (name=search) count');
+  });
+  it('drops weak partial matches and handles role-only queries', () => {
+    const { matches } = rankFind('Choose name', items);
+    assert.ok(!matches.some((m) => m.ref === 'ref_4'), '"name" inside "Tournaments" is too weak');
+    assert.deepEqual(rankFind('text box', items).matches.map((m) => m.ref), ['ref_5']);
+    assert.equal(rankFind('nonexistent thing', items).matches.length, 0);
+    assert.equal(scoreFindItem('pokemon', { d: 0, role: 'img', name: 'Pokémon', ref: 'ref_9' }) > 0, true);
+    assert.equal(normalizeForSearch("Opponent's Pokémon!"), 'opponent s pokemon');
+  });
+  it('returns at most the limit, one line per ref', () => {
+    const many: TreeItem[] = Array.from({ length: 40 }, (_, i) => ({ d: 0, role: 'button', name: `Move ${i}`, ref: `ref_${i % 30}`, i: 1 }));
+    const { matches, total } = rankFind('move', many);
+    assert.equal(matches.length, 20);
+    assert.equal(new Set(matches.map((m) => m.ref)).size, 20);
+    assert.equal(total, 30);
+  });
+});
+
+describe('result and state helpers', () => {
+  it('defines the toolset with unsupported optional members disabled', () => {
+    const def = browserToolsetDefinition();
+    assert.equal(def.type, 'browser_toolset_20260801');
+    assert.equal((def as { name?: string }).name, undefined);
+    assert.deepEqual(def.configs, {
+      javascript_exec: { enabled: false },
+      file_upload: { enabled: false },
+      read_console: { enabled: false },
+      read_network: { enabled: false },
+    });
+    assert.equal(browserToolsetDefinition({ allowJavascript: true }).configs?.javascript_exec?.enabled, true);
+    assert.equal(BROWSER_MEMBERS.length, 31);
+  });
+  it('coalesces state changes', () => {
+    const live = new Set(['tab-1', 'tab-2']);
+    assert.deepEqual(
+      coalesceStateChanges(
+        [
+          { type: 'tab_opened', tab_id: 'tab-2' },
+          { type: 'tab_opened', tab_id: 'tab-2' },
+          { type: 'tab_opened', tab_id: 'tab-9' },
+          { type: 'download_started', download_id: 'dl-1', url: 'https://x/a' },
+          { type: 'download_completed', download_id: 'dl-1', url: 'https://x/a' },
+        ],
+        live,
+      ),
+      [
+        { type: 'tab_opened', tab_id: 'tab-2' },
+        { type: 'download_completed', download_id: 'dl-1', url: 'https://x/a' },
+      ],
+    );
+  });
+  it('validates tab ids, folds unsafe text and reads PNG sizes', () => {
+    assert.ok(validTabId('tab-1'));
+    assert.ok(!validTabId(''));
+    assert.ok(!validTabId('tab\n1'));
+    assert.ok(!validTabId(`tab${String.fromCharCode(0x2028)}1`));
+    assert.ok(!validTabId(7));
+    assert.equal(oneLine('a\nb\tc\u0007d'), 'a b c d');
+    assert.equal(boundedUrl(`https://x.org/${'a'.repeat(5000)}`).length, 4096);
+    const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    assert.deepEqual(pngDimensions(png1x1), { width: 1, height: 1 });
+  });
+  it('turns Playwright errors into short messages', () => {
+    const intercept = new Error(
+      'locator.click: Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator\n    - <div class="ps-overlay"></div> intercepts pointer events\n  - retrying click action',
+    );
+    assert.match(friendlyError(intercept, 'left_click'), /^left_click timed out after 5s: another element covers the target \(<div class="ps-overlay"><\/div> intercepts pointer events\)/);
+    assert.equal(friendlyError(new Error('page.goto: Target page, context or browser has been closed')), 'The tab was closed while the action ran.');
+    assert.equal(friendlyError(new BrowserToolError('custom')), 'custom');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Executor on page.setContent fixtures
+// ---------------------------------------------------------------------------
+
+const FIXTURE = `<!doctype html><html><head><title>Fixture</title><style>
+  body { margin: 0; font: 14px sans-serif; }
+  .ps-room { position: absolute; top: 40px; left: 0; width: 600px; height: 500px; overflow: auto; }
+  #room-hidden { display: none; }
+  .tooltips .has-tooltip { position: absolute; top: 300px; left: 700px; width: 120px; height: 100px; }
+  #tooltipwrapper { position: absolute; }
+</style></head><body>
+<div id="header"><button name="login">Choose name</button> <button name="openOptions" title="Options" aria-label="Options"><i class="fa fa-cog"></i></button></div>
+<div class="ps-room" id="room-">
+  <h2>Main menu</h2>
+  <p>Format: <button class="select formatselect" name="format" value="gen9randombattle">Random Battle</button></p>
+  <button class="button mainmenu1 big" name="search"><strong>Battle!</strong><br><small>Find a random opponent</small></button>
+  <button name="disabledone" disabled>Nope</button>
+  <button class="disabled" id="dimmed" onclick="document.getElementById('log').textContent += '[dimmed]'">Greyed</button>
+  <p><label><input type="checkbox" name="noanim" checked> Disable animations</label></p>
+  <form class="chatbox"><label>Tester:</label> <textarea aria-hidden="true" tabindex="-1" style="position:absolute;left:-9999px"></textarea><textarea class="textbox" id="chat" placeholder="Lobby"></textarea></form>
+  <select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
+  <input id="name" type="text">
+  <div id="log"></div>
+  <button id="conf" onclick="document.getElementById('log').textContent += confirm('Really leave?') ? '[yes]' : '[no]'">Confirm me</button>
+  <div id="pad" style="height: 2000px"></div>
+  <p id="far">Far down text</p>
+  <button id="farbtn">Far button</button>
+</div>
+<div class="ps-room" id="room-hidden"><button>Hidden room button</button></div>
+<div class="tooltips"><div class="has-tooltip" data-id="p2a" data-tooltip="activepokemon|1|0"></div></div>
+<script>
+  document.getElementById('name').addEventListener('keydown', (e) => {
+    const log = document.getElementById('log');
+    log.textContent += '[' + (e.ctrlKey ? 'C-' : '') + e.key + ']';
+  });
+  document.querySelector('button[name=search]').addEventListener('click', () => { document.getElementById('log').textContent += '[searched]'; });
+  const anchor = document.querySelector('.tooltips .has-tooltip');
+  anchor.addEventListener('mouseover', () => {
+    let w = document.getElementById('tooltipwrapper');
+    if (!w) { w = document.createElement('div'); w.id = 'tooltipwrapper'; w.setAttribute('role', 'tooltip'); document.body.appendChild(w); }
+    w.innerHTML = window.__tooltipHtml;
+  });
+  anchor.addEventListener('mouseout', () => { const w = document.getElementById('tooltipwrapper'); if (w) w.innerHTML = '<div class="tooltipinner"></div>'; });
+</script>
+</body></html>`;
+
+const TOOLTIP_HTML = readFileSync(new URL('../fixtures/dom-probe/tooltip-switch.html', import.meta.url), 'utf8').trim().replace(/^<div id="tooltipwrapper"[^>]*>|<\/div>$/g, '');
+
+type Content = Exclude<BetaToolResultBlockParam['content'], string | undefined>;
+const blocks = (r: BetaToolResultBlockParam): Content => r.content as Content;
+const textOf = (r: BetaToolResultBlockParam): string => blocks(r).filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join('\n');
+const refIn = (text: string, re: RegExp): string => {
+  const line = text.split('\n').find((l) => re.test(l));
+  const ref = /\[(ref_\d+)\]/.exec(line ?? '')?.[1];
+  assert.ok(ref, `no line matching ${re} in:\n${text}`);
+  return ref;
+};
+
+describe('BrowserToolsetExecutor (fixture page)', () => {
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let ex: BrowserToolsetExecutor;
+  let n = 0;
+  const call = (name: string, input: unknown = {}) => ex.run({ id: `toolu_${++n}`, name, input });
+
+  before(async () => {
+    browser = await launchBrowser({ proxy: null });
+    context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await installEvalShim(context);
+    page = await context.newPage();
+    await page.setContent(FIXTURE);
+    await page.evaluate((html) => ((window as unknown as { __tooltipHtml: string }).__tooltipHtml = html), TOOLTIP_HTML);
+    const site = { browser, context, page, options: resolveSiteOptions({ proxy: null }), logger: silentLogger, consoleLines: [] } as unknown as ShowdownSite;
+    ex = new BrowserToolsetExecutor({ site });
+  });
+  after(async () => {
+    await ex?.dispose();
+    await browser?.close();
+  });
+
+  it('read_page lists visible elements with refs, states and labels; hidden rooms are excluded', async () => {
+    const r = await call('read_page', {});
+    assert.equal(r.is_error, undefined);
+    assert.equal(r.toolset_name, 'browser');
+    const t = textOf(r);
+    assert.match(t, /^button "Choose name" \[ref_\d+\]$/m);
+    assert.match(t, /^button "Options" \[ref_\d+\]$/m);
+    assert.match(t, /^region "Home" \[ref_\d+\]$/m);
+    assert.match(t, /^ {2}heading "Main menu" \[ref_\d+\] level=2$/m);
+    assert.match(t, /^ {2}button "Battle! Find a random opponent" \[ref_\d+\]$/m);
+    assert.match(t, /^ {2}button "Nope" \[ref_\d+\] disabled$/m);
+    assert.match(t, /^ {2}checkbox "Disable animations" \[ref_\d+\] checked$/m);
+    assert.match(t, /^ {2}textbox "Chat message \(as Tester\)" \[ref_\d+\] value="" placeholder="Lobby"$/m);
+    assert.match(t, /^ {2}combobox \[ref_\d+\] value="Alpha"$/m);
+    assert.match(t, /^ {2}text "Format:"$/m);
+    assert.match(t, /^img "Opponent's active Pokémon" \[ref_\d+\] has-tooltip$/m);
+    assert.doesNotMatch(t, /Hidden room button/);
+    assert.doesNotMatch(t, /Far down text/, 'off-viewport content needs filter "all"');
+    assert.doesNotMatch(t, /text "Disable animations"/, 'label text is not repeated');
+    assert.equal(t.match(/textbox "Chat message/g)?.length, 1, 'aria-hidden clone is skipped');
+
+    const all = textOf(await call('read_page', { filter: 'all' }));
+    assert.match(all, /text "Far down text"/);
+    assert.doesNotMatch(all, /Hidden room button/);
+
+    const inter = textOf(await call('read_page', { filter: 'interactive' }));
+    assert.doesNotMatch(inter, /^\s*text /m);
+    assert.doesNotMatch(inter, /heading/);
+    assert.match(inter, /^button "Battle! Find a random opponent" \[ref_\d+\]$/m);
+
+    // refs are stable across reads
+    const ref1 = refIn(t, /Choose name/);
+    assert.equal(refIn(inter, /Choose name/), ref1);
+
+    // subtree read and depth
+    const room = refIn(t, /^region "Home"/);
+    const sub = textOf(await call('read_page', { ref: room, depth: 1 }));
+    assert.match(sub, /^region "Home" \[ref_\d+\]\n/);
+    assert.match(sub, /deeper than depth 1 were omitted/);
+    assert.doesNotMatch(sub, /Choose name/);
+  });
+
+  it('find returns matching elements in read_page format', async () => {
+    const t = textOf(await call('find', { query: 'Battle' }));
+    assert.match(t.split('\n')[0]!, /^button "Battle! Find a random opponent" \[ref_\d+\]$/);
+    assert.match(t, /button "Random Battle"/);
+    assert.match(textOf(await call('find', { query: 'nothing like this zzz' })), /^No elements matching "nothing like this zzz"/);
+  });
+
+  it('clicks by ref and coordinate, types into focus, presses chords and sequences', async () => {
+    const t = textOf(await call('read_page', { filter: 'interactive' }));
+    const name = refIn(t, /^textbox \[ref_\d+\] value=""$/);
+    let r = await call('left_click', { target: { type: 'ref', ref: name } });
+    assert.match(textOf(r), new RegExp(`^Clicked element ${name} \\(textbox\\)\\.$`));
+    r = await call('type', { text: 'Pikachu' });
+    assert.equal(textOf(r), 'Typed 7 characters into textbox.');
+    r = await call('key', { text: 'ctrl+a BackSpace' });
+    assert.equal(textOf(r), 'Pressed ctrl+a BackSpace.');
+    assert.equal(await page.inputValue('#name'), '');
+    await call('key', { text: 'Return', repeat: 2 });
+    assert.match(await page.textContent('#log') ?? '', /\[P\].*\[C-a\]\[Backspace\]\[Enter\]\[Enter\]$/);
+    // coordinate click on the Battle! button
+    const box = (await page.locator('button[name=search]').boundingBox())!;
+    r = await call('left_click', { target: { type: 'coordinate', x: box.x + 5, y: box.y + 5 } });
+    assert.match(textOf(r), /^Clicked \(\d+, \d+\) on button "Battle! Find a random opponent"\.$/);
+    assert.match(await page.textContent('#log') ?? '', /\[searched\]$/);
+    // disabled element
+    const nope = refIn(t, /"Nope"/);
+    r = await call('left_click', { target: { type: 'ref', ref: nope } });
+    assert.equal(r.is_error, true);
+    assert.match(textOf(r), /^Error: ref_\d+ \(button "Nope"\) is disabled/);
+    // bad key name / coordinates / inputs
+    // only styled as disabled (Showdown's class="disabled"): the click goes through, with a note
+    r = await call('left_click', { target: { type: 'ref', ref: refIn(t, /"Greyed"/) } });
+    assert.match(textOf(r), /\(it is shown as disabled, so the page may ignore the click\)\.$/);
+    assert.match((await page.textContent('#log')) ?? '', /\[dimmed\]$/);
+    assert.match(t, /button "Greyed" \[ref_\d+\] disabled/);
+    r = await call('key', { text: 'Bogus' });
+    assert.equal(r.is_error, true);
+    assert.match(textOf(r), /^Error: key: Unknown key name "Bogus"/);
+    r = await call('left_click', { target: { type: 'coordinate', x: 5000, y: 10 } });
+    assert.match(textOf(r), /outside the 1280x800 viewport/);
+    r = await call('scroll', { target: { type: 'coordinate', x: 10, y: 10 }, scroll_direction: 'sideways' });
+    assert.match(textOf(r), /scroll_direction/);
+  });
+
+  it('form_input sets text fields, selects and checkboxes', async () => {
+    const t = textOf(await call('read_page', { filter: 'interactive' }));
+    let r = await call('form_input', { target: { type: 'ref', ref: refIn(t, /^combobox/) }, value: 'Beta' });
+    assert.match(textOf(r), /^Selected "Beta" in ref_\d+/);
+    assert.equal(await page.inputValue('#sel'), 'b');
+    r = await call('form_input', { target: { type: 'ref', ref: refIn(t, /^checkbox/) }, value: false });
+    assert.match(textOf(r), /^Unchecked ref_\d+ \(checkbox "Disable animations"\)\.$/);
+    assert.equal(await page.isChecked('input[name=noanim]'), false);
+    r = await call('form_input', { target: { type: 'ref', ref: refIn(t, /^textbox "Chat message/) }, value: '/help' });
+    assert.match(textOf(r), /^Set the value of ref_\d+ .* to "\/help"\.$/);
+    assert.equal(await page.inputValue('#chat'), '/help');
+    r = await call('form_input', { target: { type: 'ref', ref: refIn(t, /^combobox/) }, value: 'Gamma' });
+    assert.match(textOf(r), /has no option "Gamma"\. Options: "Alpha", "Beta"/);
+    r = await call('form_input', { target: { type: 'ref', ref: refIn(t, /"Random Battle"/) }, value: 'x' });
+    assert.match(textOf(r), /is not a form field/);
+  });
+
+  it('hover reports the Showdown tooltip, or a title tooltip', async () => {
+    const t = textOf(await call('read_page', {}));
+    let r = await call('hover', { target: { type: 'ref', ref: refIn(t, /Opponent's active/) } });
+    const h = textOf(r);
+    assert.match(h, /^Hovered element ref_\d+ \(img "Opponent's active Pokémon"\)\.\nTooltip shown:\n/);
+    assert.match(h, /Sableye Male Level 88/);
+    assert.match(h, /Dark Ghost/);
+    assert.match(h, /Ability: Prankster \/ Item: Leftovers/);
+    r = await call('hover', { target: { type: 'ref', ref: refIn(t, /"Options"/) } });
+    assert.match(textOf(r), /\nTitle tooltip: Options$/);
+  });
+
+  it('screenshot and zoom return PNG images of a consistent size', async () => {
+    const shot = await call('screenshot');
+    const content = blocks(shot);
+    assert.equal(content.length, 1);
+    const img = content[0] as { type: string; source: { type: string; media_type: string; data: string } };
+    assert.equal(img.type, 'image');
+    assert.equal(img.source.media_type, 'image/png');
+    assert.deepEqual(pngDimensions(img.source.data), { width: 1280, height: 800 });
+    const zoom = await call('zoom', { region: [0, 0, 320, 200] });
+    const zimg = blocks(zoom)[0] as { type: string; source: { data: string } };
+    assert.equal(zimg.type, 'image');
+    const dims = pngDimensions(zimg.source.data);
+    assert.ok(dims.width >= 320 * 2 && dims.width <= 1600 && Math.abs(dims.width / dims.height - 1.6) < 0.05, JSON.stringify(dims));
+    const bad = await call('zoom', { region: [10, 10] });
+    assert.equal(bad.is_error, true);
+  });
+
+  it('tab members return exactly one browser_state block', async () => {
+    const state = await ex.browserState();
+    assert.equal(state.type, 'browser_state');
+    assert.equal(state.tabs.filter((t) => t.active).length, 1);
+    assert.equal(state.tabs[0]!.tab_id, 'tab-1');
+
+    const opened = await call('new_tab');
+    assert.equal(opened.is_error, undefined);
+    const ob = blocks(opened);
+    assert.equal(ob.length, 1);
+    const s1 = ob[0] as { type: string; tabs: Array<{ tab_id: string; url: string; title: string; active?: boolean }>; state_changes?: unknown[] };
+    assert.equal(s1.type, 'browser_state');
+    assert.deepEqual(s1.tabs.map((t) => [t.tab_id, !!t.active]), [['tab-1', false], ['tab-2', true]]);
+    assert.deepEqual(s1.tabs[1], { tab_id: 'tab-2', title: '', url: 'about:blank', active: true });
+    assert.deepEqual(s1.state_changes, [{ type: 'tab_opened', tab_id: 'tab-2' }]);
+
+    for (const [name, input, active] of [
+      ['list_tabs', {}, 'tab-2'],
+      ['switch_tab', { tab_id: 'tab-1' }, 'tab-1'],
+      ['switch_tab', { tab_id: 'tab-2' }, 'tab-2'],
+      ['close_tab', { tab_id: 'tab-2' }, 'tab-1'],
+    ] as const) {
+      const r = await call(name, input);
+      const b = blocks(r);
+      assert.equal(b.length, 1, name);
+      const st = b[0] as { type: string; tabs: Array<{ tab_id: string; active?: boolean }>; state_changes?: unknown };
+      assert.equal(st.type, 'browser_state', name);
+      assert.equal(st.state_changes, undefined, name);
+      assert.deepEqual(st.tabs.filter((t) => t.active).map((t) => t.tab_id), [active], name);
+    }
+    let r = await call('switch_tab', { tab_id: 'tab-9' });
+    assert.equal(r.is_error, true);
+    assert.match(textOf(r), /^Error: No open tab has tab_id "tab-9"\. Open tabs: tab-1 \(active\)\.$/);
+    r = await call('close_tab', { tab_id: 'tab-1' });
+    assert.match(textOf(r), /main Pokémon Showdown tab and cannot be closed/);
+    r = await call('read_page', { tab_id: 'tab-2' });
+    assert.match(textOf(r), /No open tab has tab_id "tab-2"/);
+  });
+
+  it('answers unknown and disabled members, stale refs and refused navigation with errors', async () => {
+    let r = await call('teleport', {});
+    assert.equal(r.is_error, true);
+    assert.equal(r.toolset_name, 'browser');
+    assert.match(textOf(r), /^Error: Unknown browser tool "teleport"/);
+    r = await call('javascript_exec', { text: '1+1' });
+    assert.equal(textOf(r), 'Error: javascript_exec is not enabled in this environment.');
+    r = await call('file_upload', { target: { type: 'ref', ref: 'ref_1' }, paths: ['/etc/passwd'] });
+    assert.equal(textOf(r), 'Error: file_upload is not enabled in this environment.');
+    r = await call('read_console', {});
+    assert.equal(textOf(r), 'Error: read_console is not enabled in this environment.');
+    r = await call('left_click', { target: { type: 'ref', ref: 'ref_4242' } });
+    assert.equal(textOf(r), 'Error: ref_4242 is stale or not found on the current page. Re-read the page to get fresh references.');
+    r = await call('left_click', { target: { type: 'ref', ref: 'button' } });
+    assert.match(textOf(r), /is not an element reference/);
+    r = await call('navigate', { url: 'javascript:alert(1)' });
+    assert.equal(textOf(r), `Error: ${NAV_SCHEME_REFUSED}`);
+    r = await call('navigate', { url: 'https://example.com/' });
+    assert.match(textOf(r), /^Error: Navigation to https:\/\/example\.com\/ refused: this browser may only visit pokemonshowdown\.com, smogon\.com/);
+    r = await call('wait', { duration: 31 });
+    assert.match(textOf(r), /between 0 and 30/);
+    // a ref whose element was re-rendered goes stale
+    const t = textOf(await call('read_page', {}));
+    const heading = refIn(t, /heading "Main menu"/);
+    await page.evaluate(() => {
+      const h = document.querySelector('h2')!;
+      h.outerHTML = '<h2>Main menu</h2>';
+    });
+    r = await call('scroll_to', { target: { type: 'ref', ref: heading } });
+    assert.equal(textOf(r), `Error: ${heading} is stale or not found on the current page. Re-read the page to get fresh references.`);
+    const again = textOf(await call('read_page', {}));
+    assert.notEqual(refIn(again, /heading "Main menu"/), heading, 'refs are never reused');
+  });
+
+  it('runBatch runs in order and halts after the first failure', async () => {
+    const t = textOf(await call('read_page', { filter: 'interactive' }));
+    const name = refIn(t, /^textbox \[ref_\d+\]/);
+    const results = await ex.runBatch([
+      { id: 'b1', name: 'left_click', input: { target: { type: 'ref', ref: name } } },
+      { id: 'b2', name: 'type', input: { text: 'ab' } },
+      { id: 'b3', name: 'left_click', input: { target: { type: 'ref', ref: 'ref_99999' } } },
+      { id: 'b4', name: 'type', input: { text: 'cd' } },
+      { id: 'b5', name: 'key', input: { text: 'Return' } },
+    ]);
+    assert.deepEqual(results.map((r) => r.tool_use_id), ['b1', 'b2', 'b3', 'b4', 'b5']);
+    assert.deepEqual(results.map((r) => !!r.is_error), [false, false, true, true, true]);
+    for (const r of results) assert.equal(r.toolset_name, 'browser');
+    assert.match(textOf(results[2]!), /^Error: ref_99999 is stale/);
+    for (const r of results.slice(3)) assert.deepEqual(r.content, [{ type: 'text', text: HALT_TEXT }]);
+    assert.equal(await page.inputValue('#name'), 'ab', 'calls after the failure were not executed');
+    // an error never carries browser_state; a successful batch runs everything
+    for (const r of results) if (r.is_error) assert.ok(blocks(r).every((b) => b.type === 'text'));
+    const ok = await ex.runBatch([
+      { id: 'c1', name: 'key', input: { text: 'End' } },
+      { id: 'c2', name: 'wait', input: { duration: 0 } },
+    ]);
+    assert.deepEqual(ok.map((r) => !!r.is_error), [false, false]);
+    assert.equal(textOf(ok[1]!), 'Waited 0s.');
+  });
+
+  it('get_page_text returns visible text, main content first', async () => {
+    const t = textOf(await call('get_page_text'));
+    assert.ok(t.indexOf('Main menu') < t.indexOf('Choose name'), 'room content before the header');
+    assert.match(t, /Battle!\nFind a random opponent/);
+    assert.match(t, /Far down text/);
+    assert.doesNotMatch(t, /Hidden room button/);
+  });
+
+  it('runs javascript_exec only when allowed', async () => {
+    const site = { browser, context, page, options: resolveSiteOptions({ proxy: null }), logger: silentLogger } as unknown as ShowdownSite;
+    const js = new BrowserToolsetExecutor({ site, allowJavascript: true });
+    try {
+      assert.equal(js.definition().configs?.javascript_exec?.enabled, true);
+      const r = await js.run({ id: 'j1', name: 'javascript_exec', input: { text: 'document.title + " " + (6 * 7)' } });
+      assert.equal(textOf(r), 'Fixture 42');
+      const obj = await js.run({ id: 'j2', name: 'javascript_exec', input: { text: '({a: [1, 2]})' } });
+      assert.deepEqual(JSON.parse(textOf(obj)), { a: [1, 2] });
+      const err = await js.run({ id: 'j3', name: 'javascript_exec', input: { text: 'throw new Error("boom")' } });
+      assert.equal(err.is_error, true);
+      assert.match(textOf(err), /boom/);
+    } finally {
+      await js.dispose();
+    }
+  });
+
+  it('runs the other pointer and keyboard members', async () => {
+    const events: string[] = [];
+    await page.exposeFunction('__ev', (e: string) => events.push(e));
+    await page.evaluate(() => {
+      const w = window as unknown as { __ev(e: string): void };
+      for (const type of ['dblclick', 'contextmenu', 'auxclick', 'mousedown', 'mouseup']) {
+        document.addEventListener(type, (e) => {
+          const m = e as MouseEvent;
+          w.__ev(`${type}:${m.button}:${m.detail}:${m.shiftKey ? 'S' : ''}${m.ctrlKey ? 'C' : ''}`);
+        });
+      }
+      document.addEventListener('keydown', (e) => w.__ev(`keydown:${e.key}`));
+      document.addEventListener('keyup', (e) => w.__ev(`keyup:${e.key}`));
+    });
+    const t = textOf(await call('read_page', { filter: 'interactive' }));
+    const name = refIn(t, /^textbox \[ref_\d+\]/);
+    assert.match(textOf(await call('double_click', { target: { type: 'ref', ref: name } })), /^Double-clicked element ref_\d+ \(textbox\)\.$/);
+    assert.match(textOf(await call('triple_click', { target: { type: 'coordinate', x: 50, y: 300 } })), /^Triple-clicked \(50, 300\)/);
+    assert.match(textOf(await call('right_click', { target: { type: 'coordinate', x: 900, y: 600 } })), /^Right-clicked \(900, 600\)/);
+    assert.match(textOf(await call('middle_click', { target: { type: 'ref', ref: name } })), /^Middle-clicked element/);
+    assert.match(textOf(await call('left_click', { target: { type: 'coordinate', x: 900, y: 600 }, modifiers: 'shift' })), /with Shift held\.$/);
+    assert.match(textOf(await call('left_click', { target: { type: 'coordinate', x: 900, y: 600 }, modifiers: 'cmd+shift' })), /with ControlOrMeta\+Shift held\.$/);
+    assert.equal(textOf(await call('left_click_drag', { from: { type: 'coordinate', x: 900, y: 600 }, target: { type: 'coordinate', x: 950, y: 650 } })), 'Dragged from (900, 600) to (950, 650).');
+    assert.equal(textOf(await call('left_mouse_down', { target: { type: 'coordinate', x: 900, y: 600 } })), 'Pressed the left mouse button at (900, 600).');
+    assert.equal(textOf(await call('mouse_move', { target: { type: 'coordinate', x: 920, y: 620 } })), 'Moved the mouse to (920, 620).');
+    assert.equal(textOf(await call('left_mouse_up', { target: { type: 'coordinate', x: 920, y: 620 } })), 'Released the left mouse button at (920, 620).');
+    assert.equal(textOf(await call('hold_key', { text: 'shift', duration: 0.1 })), 'Held shift for 0.1s.');
+    assert.match(textOf(await call('left_click_drag', { from: { type: 'ref', ref: name }, target: { type: 'coordinate', x: 1, y: 1 } })), /must be a coordinate target/);
+    assert.ok(events.includes('dblclick:0:2:'), events.join(' '));
+    assert.ok(events.some((e) => e.startsWith('mousedown:0:3')), 'triple click');
+    assert.ok(events.some((e) => e.startsWith('contextmenu:2')), 'right click');
+    assert.ok(events.some((e) => e.startsWith('auxclick:1')), 'middle click');
+    assert.ok(events.some((e) => e === 'mousedown:0:1:S'), 'shift held during the click');
+    assert.ok(events.some((e) => e === 'mousedown:0:1:SC'), 'cmd is Control on this (Linux) browser');
+    assert.ok(events.indexOf('keydown:Shift') < events.lastIndexOf('keyup:Shift'), 'hold_key presses and releases');
+  });
+
+  it('scroll reports movement; scroll_to brings a ref into view', async () => {
+    await call('left_click', { target: { type: 'coordinate', x: 300, y: 100 } });
+    const room = (await page.locator('#room-').boundingBox())!;
+    let r = await call('scroll', { target: { type: 'coordinate', x: Math.round(room.x + 100), y: Math.round(room.y + 100) }, scroll_direction: 'down', scroll_amount: 2 });
+    assert.match(textOf(r), /^Scrolled down 2 notches at \(\d+, \d+\); the content moved \d+px\.$/);
+    r = await call('scroll', { target: { type: 'coordinate', x: 1200, y: 700 }, scroll_direction: 'up' });
+    assert.match(textOf(r), /nothing moved/);
+    const all = textOf(await call('read_page', { filter: 'all' }));
+    const far = refIn(all, /button "Far button"/);
+    assert.doesNotMatch(textOf(await call('read_page', {})), /Far button/);
+    assert.match(textOf(await call('scroll_to', { target: { type: 'ref', ref: far } })), /^Scrolled ref_\d+ \(button "Far button"\) into view\.$/);
+    assert.match(textOf(await call('read_page', {})), /button "Far button"/);
+    await call('scroll', { target: { type: 'coordinate', x: Math.round(room.x + 100), y: Math.round(room.y + 100) }, scroll_direction: 'up', scroll_amount: 10 });
+    await page.evaluate(() => (document.getElementById('room-')!.scrollTop = 0));
+  });
+
+  it('reports and dismisses native dialogs', async () => {
+    const t = textOf(await call('read_page', {}));
+    const r = await call('left_click', { target: { type: 'ref', ref: refIn(t, /"Confirm me"/) } });
+    assert.equal(r.is_error, undefined);
+    assert.match(textOf(r), /\n\nA confirm dialog "Really leave\?" appeared and was dismissed\.$/);
+    assert.match((await page.textContent('#log')) ?? '', /\[no\]$/);
+  });
+
+  it('read_console returns new lines since the last read when diagnostics are enabled', async () => {
+    const site = { browser, context, page, options: resolveSiteOptions({ proxy: null }), logger: silentLogger } as unknown as ShowdownSite;
+    const diag = new BrowserToolsetExecutor({ site, enableDiagnostics: true });
+    try {
+      assert.equal(diag.definition().configs?.read_console?.enabled, true);
+      await page.evaluate(() => console.log('hello from the page'));
+      await new Promise((r) => setTimeout(r, 100));
+      let r = await diag.run({ id: 'c1', name: 'read_console', input: {} });
+      assert.match(textOf(r), /\[log\] hello from the page/);
+      r = await diag.run({ id: 'c2', name: 'read_console', input: {} });
+      assert.equal(textOf(r), 'No new console entries since the last read.');
+      r = await diag.run({ id: 'c3', name: 'read_network', input: {} });
+      assert.equal(r.is_error, undefined);
+    } finally {
+      await diag.dispose();
+    }
+  });
+
+  it('isBrowserToolUse dispatches on toolset_name', () => {
+    assert.equal(ex.isBrowserToolUse({ type: 'tool_use', name: 'navigate', toolset_name: 'browser' }), true);
+    assert.equal(ex.isBrowserToolUse({ type: 'tool_use', name: 'navigate' }), false);
+    assert.equal(ex.isBrowserToolUse({ type: 'tool_use', name: 'navigate', toolset_name: null }), false);
+    assert.equal(ex.isBrowserToolUse({ type: 'text' }), false);
+  });
+});
