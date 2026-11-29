@@ -188,6 +188,17 @@ describe('find ranking', () => {
     assert.equal(rankFind('username field', items).matches[0]!.ref, 'ref_5');
     assert.equal(rankFind('search', items).matches[0]!.ref, 'ref_3', 'DOM hints (name=search) count');
   });
+  it('"picker" / "selector" name a control that opens a list (the format picker)', () => {
+    const page: TreeItem[] = [
+      { d: 0, role: 'link', name: "(361 users) VGC Are you the next World Champion? Pokémon's official competitive format!", ref: 'ref_43', i: 1, href: '/vgc' },
+      { d: 0, role: 'text', name: 'Format:', ref: 'ref_56' },
+      ...items,
+    ];
+    for (const q of ['format picker', 'format selector', 'format chooser']) {
+      const refs = rankFind(q, page).matches.map((m) => m.ref);
+      assert.ok(refs.indexOf('ref_2') >= 0 && refs.indexOf('ref_2') < refs.indexOf('ref_43'), `${q}: ${refs.join(', ')}`);
+    }
+  });
   it('drops weak partial matches and handles role-only queries', () => {
     const { matches } = rankFind('Choose name', items);
     assert.ok(!matches.some((m) => m.ref === 'ref_4'), '"name" inside "Tournaments" is too weak');

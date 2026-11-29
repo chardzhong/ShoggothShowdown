@@ -967,6 +967,10 @@ const ROLE_WORDS: Record<string, string[]> = {
   radio: ['radio'],
   dropdown: ['combobox', 'listbox', 'button'],
   select: ['combobox', 'listbox', 'button'],
+  // Showdown's pickers (format, team) are buttons that open a list
+  picker: ['combobox', 'listbox', 'button'],
+  chooser: ['combobox', 'listbox', 'button'],
+  selector: ['combobox', 'listbox', 'button'],
   menu: ['menu', 'menuitem', 'combobox', 'button'],
   option: ['option', 'menuitem'],
   tab: ['tab'],
