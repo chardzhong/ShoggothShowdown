@@ -1,0 +1,35 @@
+{
+  "name": "shoggoth-showdown",
+  "version": "0.1.0",
+  "description": "An interface that lets an LLM play Pokémon Showdown through the real website, like a human: it reads the page and clicks, types and hovers in the web client.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "shoggoth": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "test:unit": "node --import tsx --test \"test/unit/**/*.test.ts\"",
+    "test:integration": "node --import tsx --test --test-concurrency=1 \"test/integration/**/*.test.ts\"",
+    "shoggoth": "tsx src/cli.ts",
+    "mcp": "tsx src/cli.ts mcp",
+    "local-server": "tsx scripts/local-server.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.8.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "playwright": "1.63.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "pokemon-showdown": "0.11.11",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3"
+  }
+}
