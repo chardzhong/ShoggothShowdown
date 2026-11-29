@@ -24,7 +24,7 @@ export interface FakeResponse {
   /** Default: 'tool_use' if the content has a tool_use block, else 'end_turn'. */
   stop_reason?: BetaStopReason;
   stop_details?: BetaMessage['stop_details'];
-  usage?: Partial<Pick<BetaUsage, 'input_tokens' | 'output_tokens' | 'cache_read_input_tokens' | 'cache_creation_input_tokens'>>;
+  usage?: Partial<Pick<BetaUsage, 'input_tokens' | 'output_tokens' | 'cache_read_input_tokens' | 'cache_creation_input_tokens' | 'iterations'>>;
   model?: string;
   /** Wait this long before answering (aborts like the SDK when the request's signal fires). */
   delayMs?: number;
@@ -83,7 +83,7 @@ export function message(r: FakeResponse, index: number, defaultModel: string): B
     fallback_credit: null,
     inference_geo: null,
     input_tokens: r.usage?.input_tokens ?? 1000,
-    iterations: null,
+    iterations: r.usage?.iterations ?? null,
     output_tokens: r.usage?.output_tokens ?? 100,
     output_tokens_details: null,
     server_tool_use: null,

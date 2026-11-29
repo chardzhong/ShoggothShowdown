@@ -14,6 +14,7 @@
  */
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DEFAULT_FORMAT, DEFAULT_MODEL, toID } from './config.js';
@@ -140,7 +141,7 @@ export interface CliDeps {
   logger?: Logger;
   /** Abort the command from outside (tests). */
   signal?: AbortSignal;
-  /** Install SIGINT/SIGTERM handlers that stop the command gracefully (default true). */
+  /** Install SIGINT/SIGTERM/SIGHUP handlers that stop the command gracefully (default true). */
   handleSignals?: boolean;
 }
 
@@ -172,7 +173,8 @@ Examples:
   shoggoth observe --screenshot page.png
 
 Environment: ANTHROPIC_API_KEY (play/selfplay with Claude), PS_USERNAME / PS_PASSWORD (account),
-SHOGGOTH_LOG (debug|info|warn|error|silent), HTTPS_PROXY. A .env file in the current directory is loaded.
+SHOGGOTH_LOG (debug|info|warn|error|silent), HTTPS_PROXY. A .env file in the current directory is loaded
+(for mcp: the .env in the ShoggothShowdown directory, not in the MCP client's working directory).
 Run "shoggoth help <command>" for the options of a command.`,
 
   play: `Usage: shoggoth play [options]
@@ -189,7 +191,8 @@ What to do (one of these, or --goal):
 
 Account:
   --username U           account name (default $PS_USERNAME); without one the agent picks a free name
-  --password P           password (prefer $PS_PASSWORD: command-line arguments are visible in process lists)
+  --password P           password (prefer $PS_PASSWORD: command-line arguments are visible in process lists;
+                         $PS_PASSWORD is used for --username unless PS_USERNAME names a different account)
 
 Model:
   --model M              model id (default ${DEFAULT_MODEL})
@@ -221,8 +224,12 @@ Serve the browser tools over MCP (stdio). The browser opens on the first tool ca
 ${SERVER_HELP}
   --allow-ladder         allow ladder searches (find_battle); off by default
   --allow-chat           allow chat messages; off by default
-  --username U           account for the login tool (default $PS_USERNAME; password from $PS_PASSWORD)
+  --username U           account for the login tool (default $PS_USERNAME; password from $PS_PASSWORD
+                         unless PS_USERNAME names a different account)
   -v, --verbose          debug logging (stderr)
+
+Give the account in the MCP client's env settings (PS_USERNAME / PS_PASSWORD). A .env file is only read
+from the ShoggothShowdown directory, never from the client's working directory.
 
 Claude Code:     claude mcp add shoggoth -- npx tsx /path/to/ShoggothShowdown/src/cli.ts mcp
 Claude Desktop:  {"mcpServers": {"shoggoth": {"command": "npx", "args": ["tsx", "/path/to/ShoggothShowdown/src/cli.ts", "mcp"]}}}`,
@@ -231,7 +238,8 @@ Claude Desktop:  {"mcpServers": {"shoggoth": {"command": "npx", "args": ["tsx", 
 
 Open the web client and print what a human would see (no LLM, read-only).
 
-  --username U           log in first (password from --password or $PS_PASSWORD)
+  --username U           log in first (password from --password, or $PS_PASSWORD unless PS_USERNAME names
+                         a different account)
   --battle ROOM          spectate a battle room (e.g. battle-gen9randombattle-123) and print it
   --screenshot FILE      also save a PNG screenshot
   --json                 print the observation as JSON
@@ -426,8 +434,9 @@ function playerOf(v: Values, key: 'p1' | 'p2'): PlayerKind {
 }
 
 /**
- * Account: flags first, then PS_USERNAME / PS_PASSWORD. The environment's password is only used
- * for the environment's account (not for a different --username).
+ * Account: flags first, then PS_USERNAME / PS_PASSWORD. PS_PASSWORD is the password of the account
+ * in use (PS_USERNAME, or --username when PS_USERNAME is unset); it is not sent for a --username that
+ * differs from PS_USERNAME (a notice says so).
  */
 export function resolveAccount(
   v: Values,
@@ -439,16 +448,26 @@ export function resolveAccount(
   const flagPassword = str(v, 'password');
   if (flagPassword !== undefined) notices.push(PASSWORD_FLAG_WARNING);
   const envUser = env.PS_USERNAME?.trim() || undefined;
+  const envPassword = env.PS_PASSWORD || undefined;
   const username = flagUser ?? (opts.useEnvUsername === false ? undefined : envUser);
   let password = flagPassword || undefined;
-  if (password === undefined && env.PS_PASSWORD && username && (!flagUser || (envUser && toID(envUser) === toID(flagUser)))) password = env.PS_PASSWORD;
+  if (password === undefined && envPassword && username) {
+    if (!flagUser || !envUser || toID(envUser) === toID(flagUser)) password = envPassword;
+    else notices.push(`Note: PS_PASSWORD belongs to PS_USERNAME=${envUser}, not to --username ${flagUser}, so it is not used. Set PS_USERNAME=${flagUser} (or unset it) to use it for ${flagUser}.`);
+  } else if (password === undefined && envPassword && !username && opts.useEnvUsername !== false) {
+    notices.push('Note: PS_PASSWORD is set but no account name is (PS_USERNAME or --username), so it is not used.');
+  }
   if (username && username.length > 18) throw new CliError(`Usernames are at most 18 characters ("${username}" is ${username.length}).`);
   if (password && !username) throw new CliError('A password needs a username (--username or PS_USERNAME).');
   return { username, password };
 }
 
-/** The agent's goal for `play` (the --goal text, or one built from --challenge / --accept / --ladder). */
-export function buildGoal(o: { goal?: string; mode?: PlayMode; games: number; format: string }): string {
+/**
+ * The agent's goal for `play` (the --goal text, or one built from --challenge / --accept / --ladder).
+ * It only names tools the agent is offered: `browserToolset` (default true) says whether that is the
+ * browser use toolset (read_page, …) or the generic page tools (look, …).
+ */
+export function buildGoal(o: { goal?: string; mode?: PlayMode; games: number; format: string; browserToolset?: boolean }): string {
   if (o.goal?.trim()) return o.goal.trim();
   const n = o.games;
   const battles = n === 1 ? '1 battle' : `${n} battles`;
@@ -464,7 +483,7 @@ export function buildGoal(o: { goal?: string; mode?: PlayMode; games: number; fo
       return (
         `Accept the next ${n === 1 ? 'challenge' : `${n} challenges`}${from} in ${o.format} and play ${n === 1 ? 'it' : 'them'} to the end. ` +
         `Reject challenges in other formats${o.mode.from ? ' and from other users' : ''}. ` +
-        'Until a challenge arrives, wait (the wait tool, up to 30 s at a time) and check for incoming challenges with look or accept_challenge.'
+        `Until a challenge arrives, wait (up to 30 s at a time) and check for incoming challenges with ${o.browserToolset === false ? 'look' : 'read_page'} or accept_challenge.`
       );
     }
     case 'ladder':
@@ -770,8 +789,15 @@ async function startLocal(p: number | undefined, io: CliIO, verbose: boolean): P
   }
 }
 
-/** Playwright must not exit the process on Ctrl-C: main() stops the command gracefully itself. */
-const CLI_SIGNALS = { handleSIGINT: false, handleSIGTERM: false } as const;
+/**
+ * Playwright's own signal handlers stay off: they close every browser behind the command's back (and
+ * on SIGINT exit the process; on SIGHUP the run would go on with a dead browser). main() handles
+ * SIGINT, SIGTERM and SIGHUP itself and stops the command gracefully.
+ */
+export const CLI_SIGNALS = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false } as const;
+
+/** The signals main() turns into a graceful stop. */
+export const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
 /** Open the client in a browser launched for the CLI; closing the returned site also closes that browser. */
 async function openSite(so: SiteOptions): Promise<ShowdownSite> {
@@ -821,6 +847,8 @@ interface Ctx {
   deps: CliDeps;
   signal: AbortSignal;
   logger(prefix: string, normal?: LogLevel): Logger;
+  /** The command is already shutting down: the next SIGINT/SIGTERM/SIGHUP exits at once. */
+  stopping(): void;
 }
 
 async function cmdPlay(o: PlayOptions, c: Ctx): Promise<number> {
@@ -883,6 +911,9 @@ async function cmdMcp(o: McpCliOptions, c: Ctx): Promise<number> {
       logger,
       signal: c.signal,
       onReady: () => c.io.err(`shoggoth MCP server ready (stdio). Game server: ${target.describe}. The browser opens on the first tool call${o.headed ? ' (headed)' : ''}.`),
+      // MCP clients end stdin, then send SIGTERM, then SIGKILL: a signal during the shutdown exits at once
+      // (the exit hooks still stop the local server)
+      onShutdown: () => c.stopping(),
     });
     return 0;
   } finally {
@@ -1159,28 +1190,30 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   const ac = new AbortController();
   const signal = deps.signal ? AbortSignal.any([ac.signal, deps.signal]) : ac.signal;
   const verbose = parsed.command === 'local-server' ? parsed.verbose : parsed.options.verbose;
+  let interrupts = 0;
   const c: Ctx = {
     io,
     env,
     deps,
     signal,
     logger: (prefix, normal = 'info') => deps.logger ?? createLogger(logLevel(env, verbose, normal), prefix),
+    stopping: () => {
+      interrupts = Math.max(interrupts, 1);
+    },
   };
-  let interrupts = 0;
+  // SIGINT (Ctrl-C), SIGTERM and SIGHUP (the terminal went away) stop the command gracefully: the browser
+  // is closed and a local server stopped. A second one exits at once.
   const onSignal = () => {
     interrupts++;
     if (interrupts > 1) {
-      io.err('Interrupted again – exiting now.');
+      io.err(parsed.command === 'mcp' ? 'Signal during shutdown – exiting now.' : 'Interrupted again – exiting now.');
       process.exit(130);
     }
     if (parsed.command !== 'mcp' && parsed.command !== 'local-server') io.err('Stopping… (press Ctrl-C again to quit immediately)');
     ac.abort();
   };
   const handleSignals = deps.handleSignals ?? true;
-  if (handleSignals) {
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
-  }
+  if (handleSignals) for (const s of STOP_SIGNALS) process.on(s, onSignal);
   try {
     switch (parsed.command) {
       case 'play':
@@ -1208,10 +1241,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     io.err(`shoggoth ${parsed.command} failed: ${err instanceof Error ? (verbose ? (err.stack ?? err.message) : err.message) : String(err)}`);
     return 1;
   } finally {
-    if (handleSignals) {
-      process.removeListener('SIGINT', onSignal);
-      process.removeListener('SIGTERM', onSignal);
-    }
+    if (handleSignals) for (const s of STOP_SIGNALS) process.removeListener(s, onSignal);
   }
 }
 
@@ -1229,16 +1259,59 @@ function isEntryPoint(): boolean {
   }
 }
 
-if (isEntryPoint()) {
-  // a .env file in the current directory (never overrides variables that are already set)
-  if (existsSync('.env') && typeof process.loadEnvFile === 'function') {
-    try {
-      process.loadEnvFile('.env');
-    } catch (err) {
-      process.stderr.write(`shoggoth: could not read .env: ${(err as Error).message}\n`);
-    }
+/** The oldest Node.js major version the CLI supports (package.json "engines"). */
+export const MIN_NODE_MAJOR = 22;
+
+/** A warning for a Node.js older than MIN_NODE_MAJOR (`version` like "20.10.0"), else undefined. */
+export function nodeVersionWarning(version: string = process.versions.node): string | undefined {
+  const major = Number(/^v?(\d+)/.exec(version)?.[1] ?? NaN);
+  if (!(major < MIN_NODE_MAJOR)) return undefined;
+  return `shoggoth: Node.js ${MIN_NODE_MAJOR} or newer is required (this is v${version.replace(/^v/, '')}); some features will not work.`;
+}
+
+/**
+ * The .env file the CLI loads: the current directory's, except for `mcp`. An MCP server's working
+ * directory is whatever the MCP client picks (an unrelated project, or "/"), so `mcp` reads the .env of
+ * the ShoggothShowdown directory instead (next to package.json; MCP configs should rather pass
+ * variables through the client's own env settings).
+ */
+export function dotEnvPath(argv: readonly string[], cwd: string = process.cwd()): string {
+  return argv[0] === 'mcp' ? fileURLToPath(new URL('../.env', import.meta.url)) : path.resolve(cwd, '.env');
+}
+
+export interface DotEnvOptions {
+  cwd?: string;
+  /** process.loadEnvFile (tests pass null to stand for a Node.js without it). */
+  loadEnvFile?: ((file: string) => void) | null;
+}
+
+/**
+ * Load the CLI's .env file (see dotEnvPath) into process.env; variables that are already set win.
+ * Returns a message for stderr when there is a .env file that could not be loaded.
+ */
+export function loadDotEnv(argv: readonly string[], o: DotEnvOptions = {}): string | undefined {
+  const file = dotEnvPath(argv, o.cwd);
+  if (!existsSync(file)) return undefined;
+  const builtin = (process as { loadEnvFile?: (file: string) => void }).loadEnvFile;
+  const load = o.loadEnvFile === undefined ? builtin?.bind(process) : (o.loadEnvFile ?? undefined);
+  if (!load) {
+    return `shoggoth: ${file} was not loaded: this Node.js (v${process.versions.node}) cannot read .env files (Node.js ${MIN_NODE_MAJOR} or newer is required). Export the variables in your shell instead.`;
   }
-  main(process.argv.slice(2)).then(
+  try {
+    load(file);
+    return undefined;
+  } catch (err) {
+    return `shoggoth: could not read ${file}: ${(err as Error).message}`;
+  }
+}
+
+if (isEntryPoint()) {
+  const argv = process.argv.slice(2);
+  const versionWarning = nodeVersionWarning();
+  if (versionWarning) process.stderr.write(`${versionWarning}\n`);
+  const envWarning = loadDotEnv(argv);
+  if (envWarning) process.stderr.write(`${envWarning}\n`);
+  main(argv).then(
     (code) => {
       process.exitCode = code;
       // don't let idle sockets keep a finished command alive

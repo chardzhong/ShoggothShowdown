@@ -12,7 +12,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { toID } from '../../src/config.js';
 import { SiteData } from '../../src/data/site-data.js';
-import { ClaudeAgent, timerFallbackNote } from '../../src/llm/agent.js';
+import { ClaudeAgent, MAX_CONSECUTIVE_NUDGES, battleInProgressNudge, timerFallbackNote } from '../../src/llm/agent.js';
 import { playHeuristicBattle } from '../../src/llm/heuristic.js';
 import type { AgentEvent } from '../../src/llm/tool-types.js';
 import { activeBattles, setTimer } from '../../src/site/battle.js';
@@ -246,7 +246,7 @@ describe('ClaudeAgent on a local server', () => {
     }
   });
 
-  it('timer safety net: makes a fallback choice when the turn timer is about to run out while the model stalls', { timeout: 300_000 }, async () => {
+  it('timer safety net: makes a fallback choice when the turn timer is about to run out while the model stalls', { timeout: 300_000 }, async (t) => {
     // custom challenge rules: 30 s for the first turn (and every later one)
     const pair = await startBattlePair(env, { format: 'gen9randombattle @@@ Timer Max First Turn = 30, Timer Max Per Turn = 30' });
     const stop = new AbortController();
@@ -295,6 +295,14 @@ describe('ClaudeAgent on a local server', () => {
       // the fallback choice was played out: a later decision (next turn, or a forced switch after a faint) or the end
       assert.match(resultText(waited), /^Your decision \(turn ([2-9]|\d{2,}), |^Your decision \(turn \d+, switch\)|^The battle is over/m, 'the battle moved on');
       assert.doesNotMatch(resultText(waited), /lost due to inactivity/i);
+      // "Done." while the battle is still in progress: the harness nudges (bounded) instead of ending the run
+      if (!/^The battle is over/m.test(resultText(waited))) {
+        assert.equal(fake.requests.length, 2 + MAX_CONSECUTIVE_NUDGES, 'nudged twice, then stopped');
+        assert.deepEqual(lastUserTexts(fake.requests[2]!.params), [battleInProgressNudge([pair.roomId])]);
+        assert.ok(events.some((e) => e.type === 'warning' && e.message.includes(`${pair.roomId} is still in progress`)));
+        assert.deepEqual(res.battles.map((b) => [b.roomId, b.result]), [[pair.roomId, undefined]], 'reported as unfinished');
+        t.diagnostic(`nudged ${MAX_CONSECUTIVE_NUDGES}× while ${pair.roomId} was still in progress`);
+      }
     } finally {
       stop.abort();
       await pair.a.close().catch(() => {});

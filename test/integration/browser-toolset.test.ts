@@ -7,7 +7,11 @@ import assert from 'node:assert/strict';
 import type { BetaToolResultBlockParam } from '@anthropic-ai/sdk/resources/beta/messages/messages';
 import { startLocalSiteEnv, type LocalSiteEnv } from '../helpers/local-site.js';
 import type { ShowdownSite } from '../../src/site/site.js';
-import { BrowserToolsetExecutor, HALT_TEXT, pngDimensions } from '../../src/browser/toolset.js';
+import { BrowserToolsetExecutor, HALT_TEXT, imageDimensions } from '../../src/browser/toolset.js';
+import { readSearchState } from '../../src/site/observe.js';
+import { openLocalPlayer, typeInChat } from '../helpers/battle-pair.js';
+import { quickLogin } from '../helpers/local-site.js';
+import { toID } from '../../src/config.js';
 
 type Content = Exclude<BetaToolResultBlockParam['content'], string | undefined>;
 const blocks = (r: BetaToolResultBlockParam): Content => r.content as Content;
@@ -97,17 +101,19 @@ describe('browser toolset executor on the real client (local server)', { timeout
     ok(await call('key', { text: 'Escape' }), 'Escape');
     await until(call, () => call('read_page', {}), (t) => !/^dialog /m.test(t));
 
-    // screenshot: one 1280x800 PNG; zoom: one upscaled PNG of the region
+    // screenshot: one 1280x800 JPEG; zoom: one upscaled JPEG of the region (JPEG keeps the history small)
     const shot = blocks(ok(await call('screenshot'), 'screenshot'));
     assert.equal(shot.length, 1);
     const img = shot[0] as { type: string; source: { media_type: string; data: string } };
     assert.equal(img.type, 'image');
-    assert.equal(img.source.media_type, 'image/png');
-    assert.deepEqual(pngDimensions(img.source.data), { width: 1280, height: 800 });
+    assert.equal(img.source.media_type, 'image/jpeg');
+    assert.deepEqual(imageDimensions(img.source.data), { width: 1280, height: 800 });
+    assert.ok(img.source.data.length < 400_000, `screenshot is ${img.source.data.length} base64 bytes`);
     const zoom = blocks(ok(await call('zoom', { region: [0, 0, 640, 400] }), 'zoom'));
     assert.equal(zoom.length, 1);
     assert.equal(zoom[0]!.type, 'image');
-    assert.deepEqual(pngDimensions((zoom[0] as { source: { data: string } }).source.data), { width: 1600, height: 1000 });
+    assert.equal((zoom[0] as { source: { media_type: string } }).source.media_type, 'image/jpeg');
+    assert.deepEqual(imageDimensions((zoom[0] as { source: { data: string } }).source.data), { width: 1600, height: 1000 });
 
     // tab management: each result is exactly one browser_state block
     const state = await ex.browserState();
@@ -189,6 +195,76 @@ describe('browser toolset executor on the real client (local server)', { timeout
     const moveName = /button "([^"]+?) \S+ \d+\/\d+"/.exec(controls.split('\n').find((l) => l.includes(`[${move}]`))!)?.[1];
     ok(await call('left_click', { target: { type: 'ref', ref: move } }), 'click move');
     await until(call, () => call('get_page_text'), (t) => /will use|Waiting for opponent/.test(t) && (!moveName || t.includes(moveName)));
+    await ex.dispose();
+  });
+
+  it("enforces the operator's policy on raw member calls (ladder, chat, challenges, forfeit)", async () => {
+    const suffix = String(Math.floor(Math.random() * 9000) + 1000);
+    const nameA = `TpolA${suffix}`;
+    const nameB = `TpolB${suffix}`;
+    const a = await openLocalPlayer(env);
+    const b = await openLocalPlayer(env);
+    await quickLogin(a, nameA);
+    await quickLogin(b, nameB);
+    const refused = (r: BetaToolResultBlockParam, re: RegExp, what: string) => {
+      assert.equal(r.is_error, true, `${what} should be refused: ${textOf(r)}`);
+      assert.match(textOf(r), re, what);
+    };
+
+    // default-like policy, only "SomeFriend" may be battled, no forfeiting
+    let ex = new BrowserToolsetExecutor({ site: a, policy: { allowedOpponents: ['SomeFriend'], allowForfeit: false } });
+    let call = executorCaller(ex);
+    const battleBtn = refIn(textOf(ok(await call('find', { query: 'Battle' }), 'find')), /^button "Battle! Find a random opponent"/);
+    refused(await call('left_click', { target: { type: 'ref', ref: battleBtn } }), /Laddering is disabled/, 'Battle! by ref');
+    const bb = (await a.page.locator('.mainmenu button[name=search]').first().boundingBox())!;
+    refused(await call('left_click', { target: { type: 'coordinate', x: Math.round(bb.x + bb.width / 2), y: Math.round(bb.y + bb.height / 2) } }), /Laddering is disabled/, 'Battle! by coordinate');
+    await a.page.locator('.mainmenu button[name=search]').first().focus();
+    refused(await call('key', { text: 'Return' }), /Laddering is disabled/, 'Enter on the focused Battle! button');
+    assert.equal((await readSearchState(a)).searching, false, 'no ladder search started');
+
+    // chat: messages and /search are refused, read-only commands run
+    const chatBox = refIn(textOf(ok(await call('find', { query: 'chat message box' }), 'find chat')), /^textbox "Chat message/);
+    ok(await call('left_click', { target: { type: 'ref', ref: chatBox } }), 'click into the chat box');
+    refused(await call('type', { text: 'hello from the toolset\n' }), /Chatting is disabled/, 'chat with a newline');
+    refused(await call('type', { text: '/search gen9randombattle' }), /Laddering is disabled/, '/search');
+    refused(await call('type', { text: '/msgroom lobby, /search gen9randombattle' }), /Laddering is disabled/, '/msgroom');
+    ok(await call('type', { text: '/dt pikachu' }), 'type /dt');
+    ok(await call('key', { text: 'Return' }), 'send /dt');
+    await until(call, () => call('get_page_text'), (t) => /Static|Lightning Rod/.test(t));
+    assert.equal((await readSearchState(a)).searching, false);
+
+    // a challenge from a user who is not allowed: Accept is refused
+    await typeInChat(b, `/challenge ${nameA}, gen9randombattle`);
+    const make = b.page.locator(`.pm-window[data-userid="${toID(nameA)}"] button[name=makeChallenge]`).first();
+    await make.waitFor({ state: 'visible', timeout: 30_000 });
+    await make.click();
+    const accept = refIn(await until(call, () => call('find', { query: 'Accept button' }), (t) => /^button "Accept" \[ref_\d+\]/m.test(t)), /^button "Accept"/);
+    refused(await call('left_click', { target: { type: 'ref', ref: accept } }), /only accept challenges from these users: SomeFriend/, 'Accept a stranger');
+    await ex.dispose();
+
+    // once the challenger is allowed, the same click starts the battle
+    ex = new BrowserToolsetExecutor({ site: a, policy: { allowedOpponents: [nameB], allowForfeit: false } });
+    call = executorCaller(ex);
+    const accept2 = refIn(textOf(ok(await call('find', { query: 'Accept button' }), 'find accept')), /^button "Accept"/);
+    ok(await call('left_click', { target: { type: 'ref', ref: accept2 } }), 'Accept an allowed user');
+    let roomId = '';
+    for (let i = 0; i < 60 && !roomId; i++) {
+      roomId = await a.page.evaluate(() => document.querySelector('.ps-room[id^="room-battle-"]')?.id.slice(5) ?? '');
+      if (!roomId) ok(await call('wait', { duration: 0.5 }), 'wait');
+    }
+    assert.ok(roomId, 'a battle room opened');
+
+    // forfeiting is disabled: /forfeit in the battle chat and the forfeit confirmation are refused
+    const battleChat = await until(call, () => call('find', { query: 'chat message box' }), (t) => /^textbox "Chat message/m.test(t));
+    ok(await call('left_click', { target: { type: 'ref', ref: refIn(battleChat, /^textbox "Chat message/) } }), 'click battle chat');
+    refused(await call('type', { text: '/forfeit\n' }), /Forfeiting is disabled/, '/forfeit');
+    await a.page.locator(`.tabbar a.roomtab[href="/${roomId}"]`).first().hover().catch(() => {});
+    await a.page.locator(`.tabbar button[name=closeRoom][value="${roomId}"]`).first().click({ force: true });
+    const popup = await until(call, () => call('find', { query: 'Forfeit button' }), (t) => /button "Forfeit[^"]*" \[ref_\d+\]/.test(t));
+    refused(await call('left_click', { target: { type: 'ref', ref: refIn(popup, /button "Forfeit[^"]*"/) } }), /Forfeiting is disabled/, 'forfeit confirmation');
+    ok(await call('key', { text: 'Escape' }), 'close the popup');
+    const ended = await a.page.evaluate((id) => /won the battle|forfeited/i.test(document.getElementById(`room-${id}`)?.textContent ?? ''), roomId);
+    assert.equal(ended, false, 'the battle is still running');
     await ex.dispose();
   });
 });

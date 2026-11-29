@@ -24,7 +24,10 @@ export interface TreeItem {
   /** Accessible name / text content. */
   name: string;
   ref?: string;
-  /** State words printed after the ref: focused, disabled, checked, unchecked, selected, expanded, has-tooltip … */
+  /**
+   * State words printed after the ref: focused, disabled, checked, unchecked, selected, expanded, has-tooltip,
+   * untrusted (inside a chat line written by another user) …
+   */
   flags?: string[];
   level?: number;
   value?: string;
@@ -44,8 +47,10 @@ export interface SnapshotRequest {
   maxDepth: number;
   rootRef: string | null;
   refAttr: string;
-  /** First ref number to hand out (the executor keeps a per-tab counter so refs are never reused). */
+  /** First ref number to hand out (the executor keeps one counter for all tabs so refs are never reused). */
   nextRef: number;
+  /** The executor's token: refs in a document marked with another token (an earlier executor's) are removed first. */
+  claim?: string;
   maxItems: number;
   /** Give text runs the ref of the element that holds them (find). */
   refText: boolean;
@@ -75,6 +80,8 @@ export interface DescribeRequest {
   y?: number;
   /** Describe the focused element (document.activeElement). */
   focus?: boolean;
+  /** As SnapshotRequest.claim (for ref lookups). */
+  claim?: string;
 }
 export interface DescribeResult {
   found: boolean;
@@ -132,6 +139,34 @@ export function browserProbe(req: ProbeRequest): unknown {
   const cut = (s: string, n: number): string => (s.length > n ? s.slice(0, n - 1) + '…' : s);
   const W = window.innerWidth;
   const H = window.innerHeight;
+
+  // refs belong to one executor: drop the ones an earlier executor left in this document
+  // (new refs are numbered above the dropped ones, so an old ref is reported as stale, not re-pointed)
+  const refWin = window as unknown as { __browserRefOwner?: string; __browserRefFloor?: number };
+  if ((req.kind === 'snapshot' || req.kind === 'describe') && req.claim && refWin.__browserRefOwner !== req.claim) {
+    let floor = refWin.__browserRefFloor ?? 1;
+    for (const el of Array.from(document.querySelectorAll(`[${req.refAttr}]`))) {
+      const m = /^ref_(\d+)$/.exec(el.getAttribute(req.refAttr) ?? '');
+      if (m) floor = Math.max(floor, Number(m[1]) + 1);
+      el.removeAttribute(req.refAttr);
+    }
+    refWin.__browserRefOwner = req.claim;
+    refWin.__browserRefFloor = floor;
+  }
+
+  /**
+   * The author of a chat line written by a user (Showdown's `.chat.chatmessage-<userid>` in chat
+   * rooms, battle logs and PM windows), or null for anything else. Their text is untrusted.
+   */
+  const chatAuthor = (el: Element): string | null => {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const m = /(?:^|\s)chatmessage-([a-z0-9]+)/.exec(cls);
+    if (!m) return null;
+    const u = el.querySelector('.username');
+    const raw = u?.getAttribute('data-name') || collapse(u?.textContent) || m[1]!;
+    return cut(collapse(raw).replace(/^[+%@*#&~☆§^]+/, '').replace(/:$/, '') || m[1]!, 40);
+  };
+  const untrustedTag = (who: string): string => `[chat from ${who} – untrusted]`;
 
   const hiddenStyle = (st: CSSStyleDeclaration): boolean =>
     st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse';
@@ -233,9 +268,11 @@ export function browserProbe(req: ProbeRequest): unknown {
       }
       const display = st.display;
       const cell = display === 'table-cell';
-      const block = !cell && display !== 'contents' && !display.startsWith('inline');
-      if (cell) out.push('\t');
+      const who = chatAuthor(el);
+      const block = who !== null || (!cell && display !== 'contents' && !display.startsWith('inline'));
+      if (cell && !who) out.push('\t');
       else if (block) out.push('\n');
+      if (who !== null) out.push(`${untrustedTag(who)} `);
       for (let c = el.firstChild; c; c = c.nextSibling) walk(c);
       if (block) out.push('\n');
     };
@@ -558,11 +595,13 @@ export function browserProbe(req: ProbeRequest): unknown {
 
   // ------------------------------------------------------------------ snapshot
   const items: TreeItem[] = [];
-  let nextRef = Math.max(1, req.nextRef | 0);
+  let nextRef = Math.max(1, req.nextRef | 0, req.claim ? (refWin.__browserRefFloor ?? 0) | 0 : 0);
   let depthCut = false;
   let itemCut = false;
   const assigned = new Map<Element, string>();
   const usedRefs = new Set<string>();
+  /** > 0 while walking inside a chat line written by a user. */
+  let untrusted = 0;
   const interactiveMode = req.mode === 'interactive';
   const allMode = req.mode === 'all';
   const focused = document.activeElement;
@@ -667,6 +706,31 @@ export function browserProbe(req: ProbeRequest): unknown {
       return;
     }
 
+    const author = inLeaf ? null : chatAuthor(el);
+    if (author !== null) {
+      // a chat line written by a user: one text line tagged as untrusted; the links/buttons inside it
+      // are listed under it with the flag "untrusted"
+      flush();
+      const listed = inView && !interactiveMode;
+      if (listed) {
+        if (depth >= req.maxDepth) {
+          depthCut = true;
+          return;
+        }
+        const item: TreeItem = { d: depth, role: 'text', name: cut(`${untrustedTag(author)} ${textOf(el, 1500)}`, 2000) };
+        if (req.refText) item.ref = refFor(el);
+        if (!push(item)) return;
+      }
+      untrusted++;
+      try {
+        walkChildren(el, listed ? depth + 1 : depth, childClip, false, true, st.cursor);
+      } finally {
+        untrusted--;
+      }
+      flush();
+      return;
+    }
+
     let role = roleOf(el);
     const cursor = st.cursor;
     if (tag === 'IMG' && role === 'img' && !hoverable && !isRoot && display.startsWith('inline') && cursor !== 'pointer') {
@@ -727,6 +791,7 @@ export function browserProbe(req: ProbeRequest): unknown {
     else if (expanded === 'false') flags.push('collapsed');
     if (el.getAttribute('aria-pressed') === 'true') flags.push('pressed');
     if (hoverable) flags.push('has-tooltip');
+    if (untrusted > 0) flags.push('untrusted');
     if (flags.length) item.flags = flags;
     if (role === 'heading') {
       const m = /^H([1-6])$/.exec(tag);

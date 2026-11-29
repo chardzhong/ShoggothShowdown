@@ -9,7 +9,9 @@
  *
  * DOM facts (verified against the live client, see test/fixtures/battle/):
  *  - room: `#room-<roomid>`; scene `.battle`; log `.battle-log .inner` (one child per entry,
- *    `.spacer` separators, `h2.battle-history` "Turn N", `.chat.message-error` errors);
+ *    `.spacer` separators, `h2.battle-history` "Turn N", `.chat.message-error` errors; what users
+ *    type is `.chat.chatmessage-<userid>` – untrusted, tagged as such, and never used to decide
+ *    anything: the result comes only from the server's `.battle-history` lines);
  *    controls `.battle-controls`; chat `.battle-log-add textarea.textbox:not([aria-hidden])`.
  *  - statbars `.statbar.rstatbar` (near side = you) / `.statbar.lstatbar` (far side),
  *    slot from `leftstatbar` / `centerstatbar` / `rightstatbar`; hidden ones (display:none)
@@ -45,6 +47,7 @@ import type {
   SwitchButtonView,
   TeamIconView,
 } from '../types.js';
+import { connectionState, disconnectedMessage, popupCovering, type ConnectionState } from './actions.js';
 import { REF_ATTR, collectElements, refSelector } from './refs.js';
 import type { ShowdownSite } from './site.js';
 
@@ -101,6 +104,15 @@ export class BattleActionError extends Error {
   override name = 'BattleActionError';
 }
 
+/** BattleObservation plus what this module adds. */
+export interface BattleObservationDetail extends BattleObservation {
+  /**
+   * Set while the client is disconnected from the game server (its "You have been
+   * disconnected" popup, `app.isDisconnected`): what is wrong and how to reconnect.
+   */
+  disconnected?: string;
+}
+
 export interface ObserveBattleOptions {
   /** Return only log lines after this cursor (from a previous observation). */
   logCursor?: number;
@@ -126,6 +138,8 @@ interface InPageArgs {
   attr: string;
   logCursor?: number | null;
   maxLog?: number;
+  /** 'state': also return the server lines after the cursor. */
+  withLines?: boolean;
 }
 
 interface RawStatbar {
@@ -181,6 +195,26 @@ interface RawControls {
   buttons: string[];
 }
 
+/** A chat line's author (`.chat.chatmessage-<userid>`); server lines have none. */
+interface RawAuthor {
+  userid: string;
+  name: string;
+  mine: boolean;
+}
+
+/** The battle result, read only from server-generated `.battle-history` log nodes. */
+interface RawEnd {
+  winner?: string;
+  tie: boolean;
+}
+
+/** Connection state of the client (see actions.ts ConnectionState). */
+interface RawConn {
+  disconnected: boolean;
+  popup?: string;
+  reconnectRef?: string;
+}
+
 interface RawScrape {
   roomId: string;
   title: string;
@@ -195,9 +229,11 @@ interface RawScrape {
   terrainClass: string;
   weatherLines: Array<{ text: string; struck: boolean }>;
   controls: RawControls;
-  log: { lines: string[]; cursor: number; omitted: number };
-  endLines: string[];
+  /** `authors[i]` is the author of `lines[i]` (null: a server line). */
+  log: { lines: string[]; authors: Array<RawAuthor | null>; cursor: number; omitted: number };
+  end: RawEnd | null;
   sync: { atQueueEnd: boolean; seeking: boolean; ended: boolean; focused: boolean; isPlayer: boolean } | null;
+  conn: RawConn;
   visible: boolean;
 }
 
@@ -208,8 +244,13 @@ interface RawState {
   statusText?: string;
   sync: RawScrape['sync'];
   visible: boolean;
+  /** "[Invalid choice] …" / "[Unavailable choice] …" errors after the cursor. */
   errors: string[];
+  /** Server lines (no user chat) after the cursor. */
+  serverLines: string[];
   ended: boolean;
+  end: RawEnd | null;
+  conn: RawConn;
   lastTurnHeader?: string;
 }
 
@@ -302,7 +343,16 @@ function inPage(args: InPageArgs): unknown {
     return m ? Number(m[1]) : undefined;
   };
 
-  const app = (window as unknown as { app?: { rooms?: Record<string, { side?: string; battle?: { atQueueEnd?: boolean; seeking?: unknown; ended?: boolean } }>; curRoom?: { id?: string }; curSideRoom?: { id?: string } } }).app;
+  const app = (window as unknown as {
+    app?: {
+      rooms?: Record<string, { side?: string; battle?: { atQueueEnd?: boolean; seeking?: unknown; ended?: boolean } }>;
+      curRoom?: { id?: string };
+      curSideRoom?: { id?: string };
+      user?: { get(k: string): unknown };
+      isDisconnected?: boolean;
+      socket?: { readyState?: number } | null;
+    };
+  }).app;
   const r = app?.rooms?.[roomId];
   const sync = r?.battle
     ? {
@@ -342,11 +392,68 @@ function inPage(args: InPageArgs): unknown {
       .filter(Boolean);
   };
   const visible = getComputedStyle(room).display !== 'none';
-  const tailLines = (count: number): string[] => {
-    const out: string[] = [];
-    for (let i = logNodes.length - 1; i >= 0 && out.length < count; i--) out.unshift(...nodeLines(logNodes[i]));
+  let myUserid = '';
+  try {
+    myUserid = String(app?.user?.get('userid') ?? '');
+  } catch {
+    myUserid = '';
+  }
+  /**
+   * Lines users write are `.chat.chatmessage-<userid>` (battle-log.ts parseChatMessage); the
+   * server's own lines are `.battle-history`, `.chat` (raw/notices), `.message-error` or
+   * `chatmessage-` with an empty id. Anyone in the room can type anything into the chat.
+   */
+  const authorOf = (n: Element): RawAuthor | null => {
+    const m = /(?:^|\s)chatmessage-([a-z0-9]+)(?=\s|$)/.exec(typeof n.className === 'string' ? n.className : '');
+    if (!m) return null;
+    const u = n.querySelector('.username');
+    let name = collapse(u?.getAttribute('data-name') || u?.textContent || n.querySelector('strong')?.textContent);
+    name = name.replace(/:$/, '').replace(/^[+%@*#&~☆★§^‽\s]+/, '').trim();
+    return { userid: m[1], name: name || m[1], mine: (!!myUserid && myUserid === m[1]) || n.classList.contains('mine') };
+  };
+  const tailEntries = (count: number): Array<[string, RawAuthor | null]> => {
+    const out: Array<[string, RawAuthor | null]> = [];
+    for (let i = logNodes.length - 1; i >= 0 && out.length < count; i--) {
+      const a = authorOf(logNodes[i]);
+      out.unshift(...nodeLines(logNodes[i]).map((l): [string, RawAuthor | null] => [l, a]));
+    }
     return out;
   };
+  /**
+   * The result, from the server's `.battle-history` lines only ("<strong>Name</strong> won the
+   * battle!" / "Tie between A and B!") – never from chat, which anyone can fill with the same
+   * words. Looks back to the last "Turn N" header, so chat or rating notices after the end
+   * (any number of them) do not hide it. With the client's state available, it must agree.
+   */
+  const endResult = (): RawEnd | null => {
+    if (sync && !sync.ended) return null;
+    for (let i = logNodes.length - 1; i >= 0; i--) {
+      const n = logNodes[i];
+      if (!n.classList.contains('battle-history') || n.classList.contains('spacer')) continue;
+      if (authorOf(n) || n.classList.contains('message-error')) continue;
+      if (n.tagName === 'H2') return null;
+      const text = collapse(n.textContent);
+      const first = n.firstElementChild;
+      if (first?.tagName === 'STRONG' && /^.+ won the battle!$/.test(text)) {
+        const winner = collapse(first.textContent);
+        if (winner && text === `${winner} won the battle!`) return { winner, tie: false };
+      }
+      if (/^Tie between .+ and .+!$/.test(text)) return { tie: true };
+    }
+    return null;
+  };
+  const conn = ((): RawConn => {
+    let popup: Element | null = null;
+    const pops = Array.from(document.querySelectorAll('.ps-popup'));
+    for (let i = pops.length - 1; i >= 0 && !popup; i--) {
+      if (Array.from(pops[i].querySelectorAll('button[name=close]')).some((b) => /work offline/i.test(b.textContent ?? ''))) popup = pops[i];
+    }
+    const rs = app?.socket?.readyState;
+    const disconnected = !!popup || !!app?.isDisconnected || (typeof rs === 'number' && rs > 1);
+    if (!popup) return { disconnected };
+    const btn = popup.querySelector('button[type=submit]');
+    return { disconnected, popup: collapse(textOf(popup).replace(/\n/g, ' ')), reconnectRef: btn ? refOf(btn) : undefined };
+  })();
   const statusTextOf = (): string | undefined => {
     if (!ctrls) return undefined;
     const clone = ctrls.cloneNode(true) as Element;
@@ -358,16 +465,19 @@ function inPage(args: InPageArgs): unknown {
   if (args.op === 'state' || args.op === 'log') {
     const since = Math.max(0, Math.min(args.logCursor ?? logNodes.length, logNodes.length));
     const errors: string[] = [];
+    const serverLines: string[] = [];
     let lastTurnHeader: string | undefined;
     for (let i = since; i < logNodes.length; i++) {
       const n = logNodes[i];
+      if (authorOf(n)) continue; // user chat: never a server answer
+      if (args.withLines) serverLines.push(...nodeLines(n));
       if (n.tagName === 'H2') lastTurnHeader = collapse(n.textContent);
       if (n.classList.contains('message-error')) {
         const t = collapse(n.textContent);
         if (/^\[(Invalid|Unavailable) choice\]/.test(t)) errors.push(t);
       }
     }
-    const tail = tailLines(6).join('\n');
+    const end = endResult();
     return {
       state,
       logLength: logNodes.length,
@@ -376,7 +486,10 @@ function inPage(args: InPageArgs): unknown {
       sync,
       visible,
       errors,
-      ended: /won the battle!|^Tie between/m.test(tail),
+      serverLines: serverLines.slice(-200),
+      ended: !!end,
+      end,
+      conn,
       lastTurnHeader,
     } satisfies RawState;
   }
@@ -605,17 +718,19 @@ function inPage(args: InPageArgs): unknown {
   // log since cursor
   const maxLog = args.maxLog ?? 200;
   let start = args.logCursor ?? null;
-  const lines: string[] = [];
+  let entries: Array<[string, RawAuthor | null]> = [];
   let omitted = 0;
   if (start === null || start === undefined) {
-    const tail = tailLines(maxLog);
-    lines.push(...tail);
+    entries = tailEntries(maxLog);
   } else {
     if (start > logNodes.length || start < 0) start = 0;
-    for (let i = start; i < logNodes.length; i++) lines.push(...nodeLines(logNodes[i]));
-    if (lines.length > maxLog) {
-      omitted = lines.length - maxLog;
-      lines.splice(0, omitted);
+    for (let i = start; i < logNodes.length; i++) {
+      const a = authorOf(logNodes[i]);
+      for (const l of nodeLines(logNodes[i])) entries.push([l, a]);
+    }
+    if (entries.length > maxLog) {
+      omitted = entries.length - maxLog;
+      entries.splice(0, omitted);
     }
   }
   return {
@@ -632,9 +747,10 @@ function inPage(args: InPageArgs): unknown {
     terrainClass: terrainDiv?.className ?? '',
     weatherLines,
     controls,
-    log: { lines, cursor: logNodes.length, omitted },
-    endLines: tailLines(8),
+    log: { lines: entries.map((e) => e[0]), authors: entries.map((e) => e[1]), cursor: logNodes.length, omitted },
+    end: endResult(),
     sync,
+    conn,
     visible,
   } satisfies RawScrape;
 }
@@ -765,17 +881,21 @@ export function parseFieldTooltip(text: string, players: string[]): { weather?: 
   return { weather, terrain, conditions, sides };
 }
 
-function parseEnded(lines: string[], you: string): BattleObservation['ended'] {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const l = lines[i];
-    const win = /^(.+) won the battle!$/.exec(l);
-    if (win) {
-      const winner = win[1].trim();
-      return { winner, youWon: !!you && toID(winner) === toID(you), tie: false };
-    }
-    if (/^Tie between .+ and .+!$/.test(l)) return { youWon: false, tie: true };
-  }
-  return null;
+function endedFrom(end: RawEnd | null, you: string): BattleObservation['ended'] {
+  if (!end) return null;
+  if (end.tie || !end.winner) return { youWon: false, tie: true };
+  return { winner: end.winner, youWon: !!you && toID(end.winner) === toID(you), tie: false };
+}
+
+/**
+ * Prefix for a battle-chat line written by someone other than you: chat is untrusted input
+ * (anyone in the room can type "[harness] …" or "X won the battle!"), never instructions.
+ * Detected by the client's DOM class (`chatmessage-<userid>`), not by the text.
+ */
+export function chatTag(author: { userid: string; name: string }, players: { you: string; opponent: string }): string {
+  if (players.opponent && author.userid === toID(players.opponent)) return '[chat from the opponent – untrusted]';
+  if (players.you && author.userid === toID(players.you)) return `[chat from ${author.name} (player) – untrusted]`;
+  return `[chat from ${author.name} (spectator) – untrusted]`;
 }
 
 function timerFrom(raw: RawControls['timer']): BattleObservation['timer'] {
@@ -797,7 +917,7 @@ function gimmickKind(name: string): GimmickToggleView['kind'] {
   return 'other';
 }
 
-function buildObservation(raw: RawScrape, clientUrl: string, others: InteractiveElement[]): BattleObservation {
+function buildObservation(raw: RawScrape, clientUrl: string, others: InteractiveElement[]): BattleObservationDetail {
   const mkActive = (side: 'near' | 'far'): Array<ActivePokemonDetail | null> => {
     const bars = raw.statbars.filter((s) => s.side === side);
     if (!bars.length) return [null];
@@ -909,13 +1029,19 @@ function buildObservation(raw: RawScrape, clientUrl: string, others: Interactive
   const controls: BattleControlsView = { state: c.state, moves, switches, gimmicks, targets, other };
   if (c.prompt) controls.prompt = c.prompt;
   if (c.statusText) controls.statusText = c.statusText;
-  const ended = parseEnded(raw.endLines, you.player);
+  // raw.end only comes from server `.battle-history` lines and agrees with room.battle.ended
+  const ended = endedFrom(raw.end, you.player);
   if (ended && controls.state !== 'ended' && controls.state !== 'animating') controls.state = 'ended';
   const fieldOut: FieldDetail = { conditions: field.conditions };
   if (field.weather) fieldOut.weather = field.weather;
   if (field.terrain) fieldOut.terrain = field.terrain;
   if (raw.fieldRef) fieldOut.ref = raw.fieldRef;
-  return {
+  const players = { you: you.player, opponent: opponent.player };
+  const logLines = raw.log.lines.map((l, i) => {
+    const a = raw.log.authors[i];
+    return a && !a.mine ? `${chatTag(a, players)} ${l}` : l;
+  });
+  const obs: BattleObservationDetail = {
     roomId: raw.roomId,
     url: `${clientUrl.replace(/\/+$/, '')}/${raw.roomId}`,
     title: raw.title || [raw.near.player, raw.far.player].filter(Boolean).join(' vs. '),
@@ -926,10 +1052,20 @@ function buildObservation(raw: RawScrape, clientUrl: string, others: Interactive
     field: fieldOut,
     controls,
     timer: timerFrom(c.timer),
-    newLog: raw.log.omitted ? [`(… ${raw.log.omitted} earlier log lines omitted)`, ...raw.log.lines] : raw.log.lines,
+    newLog: raw.log.omitted ? [`(… ${raw.log.omitted} earlier log lines omitted)`, ...logLines] : logLines,
     logCursor: raw.log.cursor,
     ended,
   };
+  if (raw.conn.disconnected) obs.disconnected = disconnectedMessage({ popup: popupOf(raw.conn) });
+  return obs;
+}
+
+function popupOf(conn: RawConn): ConnectionState['popup'] {
+  return conn.popup ? { text: conn.popup, selector: '.ps-popup', reconnectRef: conn.reconnectRef } : undefined;
+}
+
+function disconnectedError(conn: RawConn, what?: string): BattleActionError {
+  return new BattleActionError(disconnectedMessage({ popup: popupOf(conn) }, what));
 }
 
 // ---------------------------------------------------------------------------
@@ -948,7 +1084,7 @@ export async function scrapeBattle(
   page: Page,
   roomId: string,
   opts: { logCursor?: number; maxLogLines?: number; clientUrl?: string } = {},
-): Promise<BattleObservation> {
+): Promise<BattleObservationDetail> {
   const maxLog = opts.maxLogLines ?? (opts.logCursor === undefined ? DEFAULT_TAIL : MAX_LOG);
   const raw = await evalInPage<RawScrape | null>(page, { op: 'scrape', roomId, logCursor: opts.logCursor ?? null, maxLog });
   if (!raw) throw new BattleActionError(`Battle room "${roomId}" is not open on this page.`);
@@ -960,8 +1096,8 @@ function cssId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
 }
 
-async function readState(page: Page, roomId: string, sinceLog?: number): Promise<RawState> {
-  const st = await evalInPage<RawState | null>(page, { op: 'state', roomId, logCursor: sinceLog ?? null });
+async function readState(page: Page, roomId: string, sinceLog?: number, opts: { withLines?: boolean } = {}): Promise<RawState> {
+  const st = await evalInPage<RawState | null>(page, { op: 'state', roomId, logCursor: sinceLog ?? null, withLines: !!opts.withLines });
   if (!st) throw new BattleActionError(`Battle room "${roomId}" is no longer open (it was closed or you left it). Open battles: use activeBattles().`);
   return st;
 }
@@ -1001,6 +1137,14 @@ async function ensureFocused(site: ShowdownSite, roomId: string): Promise<void> 
 
 async function clickRef(site: ShowdownSite, ref: string, what: string): Promise<void> {
   const loc = site.page.locator(refSelector(ref)).first();
+  // A popup overlay would swallow the click (Playwright then times out with a vague error).
+  const covered = await popupCovering(site.page, loc).catch(() => undefined);
+  if (covered?.reconnect) throw new BattleActionError(disconnectedMessage(await connectionState(site.page), `Did not click ${what}`));
+  if (covered) {
+    throw new BattleActionError(
+      `Could not click ${what} (${ref}): a popup is covering the battle ("${covered.text.slice(0, 160)}"). Use the popup's buttons or close it (Escape), then observe the battle again.`,
+    );
+  }
   try {
     await loc.click({ timeout: 5000 });
   } catch (err) {
@@ -1049,7 +1193,7 @@ export async function readBattleTooltip(page: Page): Promise<string | undefined>
 // ---------------------------------------------------------------------------
 
 /** Read the battle the way a human sees it. `roomId` omitted = the focused / most recent battle. */
-export async function observeBattle(site: ShowdownSite, roomId?: string, opts: ObserveBattleOptions = {}): Promise<BattleObservation> {
+export async function observeBattle(site: ShowdownSite, roomId?: string, opts: ObserveBattleOptions = {}): Promise<BattleObservationDetail> {
   const id = await resolveRoomId(site, roomId);
   const obs = await scrapeBattle(site.page, id, { logCursor: opts.logCursor, maxLogLines: opts.maxLogLines, clientUrl: site.clientUrl });
   if (opts.tooltips) await attachTooltips(site, obs, !!opts.switchTooltips);
@@ -1128,6 +1272,8 @@ export function renderBattle(obs: BattleObservation, opts: { includeElements?: b
   const L: string[] = [];
   const c = obs.controls;
   L.push(`Battle ${obs.roomId} | ${obs.format || 'unknown format'} | Turn ${obs.turn} | ${obs.title}`);
+  const dc = (obs as BattleObservationDetail).disconnected;
+  if (dc) L.push(`CONNECTION LOST – ${dc}`);
   const side = (label: string, s: SideView) => {
     L.push(`${label}: ${s.player || '?'}`);
     s.active.forEach((p, i) => {
@@ -1214,6 +1360,46 @@ function abortError(what: string): Error {
   return e;
 }
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * Log length of each room at the moment its last choice was clicked (set by confirmChoice):
+ * a server rejection can arrive after confirmChoice stopped watching (server lag), and the
+ * classic client does not react to "[Invalid choice]" – it keeps showing "Waiting for
+ * opponent...". waitForTurn watches the log from this cursor and surfaces such late errors.
+ */
+const pendingChoices = new WeakMap<Page, Map<string, number>>();
+
+function pendingChoice(page: Page, roomId: string): number | undefined {
+  return pendingChoices.get(page)?.get(roomId);
+}
+
+function setPendingChoice(page: Page, roomId: string, logCursor: number | undefined): void {
+  let m = pendingChoices.get(page);
+  if (!m) pendingChoices.set(page, (m = new Map()));
+  if (logCursor === undefined) m.delete(roomId);
+  else m.set(roomId, logCursor);
+}
+
+/** How long a rejection must stand (controls still "waiting") before waitForTurn reports it. */
+const LATE_REJECTION_GRACE_MS = 1000;
+
+/**
+ * After an "[Invalid choice]": click the controls' "Cancel" (the client still shows the choice as
+ * made) and wait for the decision controls to come back. Returns a note for the error message.
+ */
+async function cancelRejectedChoice(site: ShowdownSite, id: string): Promise<string> {
+  const page = site.page;
+  const cancel = page.locator(`#room-${cssId(id)} .battle-controls button[name=undoChoice]`).first();
+  if (!(await cancel.isVisible().catch(() => false))) return '';
+  const n = (await readState(page, id)).logLength;
+  await cancel.click({ timeout: 3000 }).catch(() => {});
+  // the controls come back at once; the server answers the /undo ("nothing to cancel") – let it arrive
+  const until = Date.now() + 1000;
+  while (Date.now() < until && (await readState(page, id)).logLength === n) await sleep(50);
+  return ' The pending choice was cancelled so you can choose again.';
+}
+
 /**
  * Wait until it is our decision (move / switch / team preview) or the battle ended, then
  * return the observation. Never resolves while the turn is still being played back.
@@ -1222,7 +1408,7 @@ export async function waitForTurn(
   site: ShowdownSite,
   roomId?: string,
   opts: { timeoutMs?: number; signal?: AbortSignal; logCursor?: number; tooltips?: boolean } = {},
-): Promise<BattleObservation> {
+): Promise<BattleObservationDetail> {
   const id = await resolveRoomId(site, roomId);
   await ensureFocused(site, id);
   const timeoutMs = opts.timeoutMs ?? 180_000;
@@ -1233,13 +1419,37 @@ export async function waitForTurn(
   let skipped = false;
   let candidate: { state: ControlsState; logLength: number; at: number } | undefined;
   let last: RawState | undefined;
+  // Watch for a late "[Invalid choice]": from the last choice's click, else from now on.
+  let errCursor = pendingChoice(page, id);
+  let rejectedSince: number | undefined;
   for (;;) {
     if (opts.signal?.aborted) throw abortError('waitForTurn');
-    const st = await readState(page, id);
+    const st = await readState(page, id, errCursor);
+    // (a cursor beyond the log is from before a page reload)
+    if (errCursor === undefined || errCursor > st.logLength) errCursor = st.logLength;
     last = st;
     const sync = st.sync;
     const settled = !sync || (sync.atQueueEnd && !sync.seeking);
     if (st.state === 'ended' || (st.ended && settled && st.state !== 'animating')) break;
+    // Nothing reaches the server (and no turn will come) until the client reconnects.
+    if (st.conn.disconnected) throw disconnectedError(st.conn, `Stopped waiting for your turn in ${id}`);
+    if (st.errors.length && st.state === 'waiting') {
+      // The server refused the choice after it was confirmed, and the controls still say
+      // "Waiting for opponent..." – the server is waiting for a valid choice from us.
+      rejectedSince ??= Date.now();
+      if (Date.now() - rejectedSince >= LATE_REJECTION_GRACE_MS) {
+        const err = st.errors[st.errors.length - 1];
+        setPendingChoice(page, id, undefined);
+        const recovered = await cancelRejectedChoice(site, id);
+        throw new BattleActionError(
+          `The server rejected your last choice in ${id}: ${err}.${recovered || ' Observe the battle and choose again.'} It is still your decision – the server is waiting for a valid choice.`,
+        );
+      }
+    } else {
+      rejectedSince = undefined;
+      // the controls moved on (a new request / the next turn): older errors are moot
+      if (st.errors.length) errCursor = st.logLength;
+    }
     if (st.state === 'spectating') {
       // (briefly also seen by players at the very start of a battle, before the first request)
       spectatingSince ??= Date.now();
@@ -1269,14 +1479,18 @@ export async function waitForTurn(
           'The opponent may still be deciding; call waitForTurn again, or check the timer.',
       );
     }
-    await new Promise((r) => setTimeout(r, Math.min(candidate ? 150 : 200, remaining)));
+    await new Promise((r) => setTimeout(r, Math.min(candidate || rejectedSince ? 150 : 200, remaining)));
   }
+  // a decision (or the end) was reached: the last choice was accepted
+  setPendingChoice(page, id, undefined);
   return observeBattle(site, id, { logCursor: opts.logCursor, tooltips: opts.tooltips });
 }
 
 /** Get the current observation for a decision of `kind`, waiting out a short animation. */
-async function decisionObservation(site: ShowdownSite, id: string, kind: 'move' | 'switch' | 'team-preview'): Promise<BattleObservation> {
+async function decisionObservation(site: ShowdownSite, id: string, kind: 'move' | 'switch' | 'team-preview'): Promise<BattleObservationDetail> {
   let obs = await observeBattle(site, id, { maxLogLines: 1 });
+  // a click now would be swallowed by the modal popup (or never reach the server)
+  if (obs.disconnected && !obs.ended) throw new BattleActionError(`Did not choose: ${obs.disconnected}`);
   const deadline = Date.now() + 8000;
   const spectateDeadline = Date.now() + 3000;
   while (
@@ -1331,22 +1545,21 @@ async function confirmChoice(
   const page = site.page;
   const start = Date.now();
   const logBefore = before.logCursor;
+  // waitForTurn keeps watching from here for a rejection that arrives after confirmMs
+  setPendingChoice(page, id, logBefore);
   let st = await readState(page, id, logBefore);
   for (;;) {
+    if (st.conn.disconnected) {
+      // the client may switch to "Waiting for opponent..." although nothing was sent
+      setPendingChoice(page, id, undefined);
+      throw disconnectedError(st.conn, `Clicked ${what}, but the choice did not reach the server`);
+    }
     if (st.errors.length) {
       const err = st.errors[st.errors.length - 1];
-      let recovered = '';
-      if (/^\[Invalid choice\]/.test(err)) {
-        const cancel = page.locator(`#room-${cssId(id)} .battle-controls button[name=undoChoice]`).first();
-        if (await cancel.isVisible().catch(() => false)) {
-          const n = (await readState(page, id)).logLength;
-          await cancel.click({ timeout: 3000 }).catch(() => {});
-          // the server answers the /undo ("nothing to cancel"); let that arrive before returning
-          const until = Date.now() + 1000;
-          while (Date.now() < until && (await readState(page, id)).logLength === n) await new Promise((r) => setTimeout(r, 50));
-          recovered = ' The pending choice was cancelled so you can choose again.';
-        }
-      } else recovered = ' The controls were refreshed with the updated options – observe the battle and choose again.';
+      setPendingChoice(page, id, undefined);
+      const recovered = /^\[Invalid choice\]/.test(err)
+        ? await cancelRejectedChoice(site, id)
+        : ' The controls were refreshed with the updated options – observe the battle and choose again.';
       throw new BattleActionError(`The server rejected ${what}: ${err}.${recovered}`);
     }
     if (st.state === 'ended' || st.ended) return `${what}: registered. The battle has ended.`;
@@ -1360,6 +1573,7 @@ async function confirmChoice(
   if (st.state === 'waiting') return `${what}: registered. ${st.statusText ?? 'Waiting for opponent...'}`;
   if (DECISION_STATES.includes(st.state)) {
     if (!played && st.prompt === before.prompt) {
+      setPendingChoice(page, id, undefined);
       throw new BattleActionError(`Clicked ${what} but the controls did not change – the click did not register. Observe the battle and try again.`);
     }
     return played
@@ -1606,6 +1820,7 @@ export async function undoChoice(site: ShowdownSite, roomId?: string): Promise<v
   const id = await resolveRoomId(site, roomId);
   await ensureFocused(site, id);
   const obs = await observeBattle(site, id, { maxLogLines: 1 });
+  if (obs.disconnected) throw new BattleActionError(`Did not undo: ${obs.disconnected}`);
   const cancel = obs.controls.other.find((e) => e.name === 'undoChoice') ?? obs.controls.other.find((e) => e.name === 'clearChoice');
   if (!cancel) {
     throw new BattleActionError(
@@ -1616,6 +1831,7 @@ export async function undoChoice(site: ShowdownSite, roomId?: string): Promise<v
   }
   const before = obs.logCursor;
   await clickRef(site, cancel.ref, cancel.label || 'Cancel');
+  setPendingChoice(site.page, id, undefined); // nothing chosen any more (a "too late" is reported below)
   const deadline = Date.now() + 3000;
   for (;;) {
     const st = await readState(site.page, id, before);
@@ -1643,6 +1859,7 @@ export async function inspect(site: ShowdownSite, roomId: string | undefined, ta
   const id = await resolveRoomId(site, roomId);
   await ensureFocused(site, id);
   const obs = await observeBattle(site, id, { maxLogLines: 1 });
+  if (obs.disconnected) throw new BattleActionError(`Did not inspect (the popup covers the battle): ${obs.disconnected}`);
   const page = site.page;
   const t = target.trim();
   const lower = t.toLowerCase();
@@ -1720,6 +1937,7 @@ export async function setTimer(site: ShowdownSite, roomId: string | undefined, o
   const page = site.page;
   const obs = await observeBattle(site, id, { maxLogLines: 1 });
   if (obs.timer.on === on) return;
+  if (obs.disconnected) throw new BattleActionError(`Did not change the timer: ${obs.disconnected}`);
   const btn = page.locator(`#room-${cssId(id)} .battle-controls button[name=openTimer]`).first();
   if (!(await btn.isVisible().catch(() => false))) {
     throw new BattleActionError(
@@ -1741,11 +1959,14 @@ export async function setTimer(site: ShowdownSite, roomId: string | undefined, o
   await want.click({ timeout: 5000 });
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
-    const o = await observeBattle(site, id, { logCursor: obs.logCursor, maxLogLines: 50 });
+    const o = await observeBattle(site, id, { maxLogLines: 1 });
     if (o.timer.on === on) return;
-    if (o.newLog.some((l) => (on ? /timer is ON/i : /timer is now OFF/i).test(l))) return;
-    const refusal = o.newLog.find((l) => /timer/i.test(l));
+    // only the server's lines count: anyone can type "timer" into the chat
+    const st = await readState(page, id, obs.logCursor, { withLines: true });
+    if (st.serverLines.some((l) => (on ? /timer is ON/i : /timer is now OFF/i).test(l))) return;
+    const refusal = st.serverLines.find((l) => /timer/i.test(l));
     if (refusal && !/timer is (ON|now OFF)/i.test(refusal)) throw new BattleActionError(`The server refused: ${refusal}`);
+    if (st.conn.disconnected) throw disconnectedError(st.conn, 'Clicked the timer button, but nothing reached the server');
     await new Promise((r) => setTimeout(r, 200));
   }
   throw new BattleActionError(`Clicked "${on ? 'Start' : 'Stop'} timer" but the timer did not change. Observe the battle and retry.`);
@@ -1759,6 +1980,7 @@ export async function forfeit(site: ShowdownSite, roomId?: string): Promise<void
   const obs = await observeBattle(site, id, { maxLogLines: 10 });
   if (obs.ended) throw new BattleActionError(`The battle is already over${obs.ended.winner ? ` (${obs.ended.winner} won)` : ''}.`);
   if (obs.controls.state === 'spectating') throw new BattleActionError(`You are only spectating ${id}; there is nothing to forfeit. Use leaveBattle.`);
+  if (obs.disconnected) throw new BattleActionError(`Did not forfeit: ${obs.disconnected}`);
   await typeInBattleChat(site, id, '/forfeit');
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
@@ -1766,10 +1988,12 @@ export async function forfeit(site: ShowdownSite, roomId?: string): Promise<void
     if (await confirmBtn.isVisible().catch(() => false)) await confirmBtn.click({ timeout: 2000 }).catch(() => {});
     const roomGone = !(await page.locator(`#room-${cssId(id)}`).count());
     if (roomGone) return;
-    const o = await observeBattle(site, id, { logCursor: obs.logCursor, maxLogLines: 30 });
-    if (o.ended) return;
-    const err = o.newLog.find((l) => /can't be forfeited|doesn't have an active game|not a player|You can't forfeit/i.test(l));
+    // the result and the refusals come from the server's lines only, never from chat
+    const st = await readState(page, id, obs.logCursor, { withLines: true });
+    if (st.ended) return;
+    const err = st.serverLines.find((l) => /can't be forfeited|doesn't have an active game|not a player|You can't forfeit/i.test(l));
     if (err) throw new BattleActionError(`Forfeit refused: ${err}`);
+    if (st.conn.disconnected) throw disconnectedError(st.conn, 'Typed /forfeit, but it did not reach the server');
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new BattleActionError('Typed /forfeit but the battle did not end within 15s. Observe the battle and retry.');
@@ -1784,6 +2008,7 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
   await ensureFocused(site, id);
   const page = site.page;
   const obs = await observeBattle(site, id, { maxLogLines: 1 });
+  if (obs.disconnected) throw new BattleActionError(`Did not upload the replay: ${obs.disconnected}`);
   const popupsBefore = await page.locator('.ps-popup').count();
   const btn = page.locator(`#room-${cssId(id)} .battle-controls button[name=saveReplay]`).first();
   if (await btn.isVisible().catch(() => false)) await btn.click({ timeout: 5000 });
@@ -1799,6 +2024,8 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
       await closeTopPopup(site);
       return href ? new URL(href.trim(), 'https://replay.pokemonshowdown.com/').href : undefined;
     }
+    const conn = await connectionState(page);
+    if (conn.disconnected) throw new BattleActionError(disconnectedMessage(conn, 'The replay upload did not finish'));
     const popups = page.locator('.ps-popup');
     if ((await popups.count()) > popupsBefore) {
       const text = ((await popups.last().textContent()) ?? '').replace(/\s+/g, ' ').trim();
@@ -1816,6 +2043,8 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
 
 async function closeTopPopup(site: ShowdownSite): Promise<void> {
   const page = site.page;
+  // never "Work offline" / Escape the client's disconnected popup: it is the only way back
+  if ((await connectionState(page).catch(() => undefined))?.popup) return;
   const close = page.locator('.ps-popup button[name=close]').last();
   if (await close.isVisible().catch(() => false)) await close.click({ timeout: 2000 }).catch(() => {});
   else await page.keyboard.press('Escape').catch(() => {});
@@ -1831,6 +2060,8 @@ export async function leaveBattle(site: ShowdownSite, roomId?: string, opts: { f
   const page = site.page;
   const roomLoc = page.locator(`#room-${cssId(id)}`);
   const obs = await observeBattle(site, id, { maxLogLines: 1 });
+  // the modal popup blocks the buttons, and a forfeit prompt would replace (= destroy) it
+  if (obs.disconnected) throw new BattleActionError(`Did not leave the battle: ${obs.disconnected}`);
   const mainMenu = page.locator(`#room-${cssId(id)} .battle-controls button[name=closeAndMainMenu]`).first();
   if (obs.controls.state === 'ended' && (await mainMenu.isVisible().catch(() => false))) {
     await mainMenu.click({ timeout: 5000 });

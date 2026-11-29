@@ -10,10 +10,13 @@
  *    its dex entry, Terastallization / type changes shown on screen respected) × accuracy ×
  *    a rough attack/defence ratio from base stats; abilities that grant immunities are taken
  *    into account; small bonuses for priority when the foe is low; status / setup / recovery /
- *    hazard moves get modest scores so they are picked occasionally, not every turn.
- *  - switching: when forced, or when the active Pokémon is badly outmatched (threatened by a
- *    super-effective STAB and unable to hurt the foe much), to the healthiest teammate with the
- *    best defensive matchup.
+ *    hazard moves get modest scores so they are picked occasionally, not every turn (never into
+ *    a type or ability immunity, a Substitute or an existing status). Doubles: status moves are
+ *    judged per foe, moves are aimed by foe slot, spread moves that hit the partner pay for it.
+ *  - switching: when forced, when the active Pokémon is badly outmatched (threatened by a
+ *    super-effective STAB and unable to hurt the foe much), or when no move does anything, to
+ *    the healthiest teammate with the best defensive matchup. Your Pokémon's formes (random
+ *    battles call Rotom-Wash "Rotom") are read once per battle from the switch-button tooltips.
  *  - Terastallize when it makes the best move clearly stronger (and the foe is still healthy).
  *  - team preview: the team member with the best type matchups against the opposing team.
  *
@@ -22,12 +25,18 @@
  */
 import { toID } from '../config.js';
 import {
+  DexNotFoundError,
+  FOE_TARGETS,
   effectivenessFromChart,
   findTypeName,
+  moveEffectiveness,
   parseTypeList,
+  statusKindOf,
+  statusMoveImmunity,
   weightBasePower,
   type DexMoveData,
   type DexSpeciesData,
+  type MajorStatus,
   type SiteData,
   type TypeChartData,
 } from '../data/site-data.js';
@@ -52,8 +61,13 @@ export interface HeuristicDecision {
   /** Move name / Pokémon name (or 1-based number when a name is ambiguous). */
   choice: string;
   gimmick?: 'terastallize';
-  /** Doubles: the target of the move (a foe's name). */
+  /**
+   * Doubles: the foe the move is aimed at, as chooseMove takes it – the foe's slot number
+   * ("1" = the opponent's first/left slot), which cannot be confused with a same-named ally.
+   */
   target?: string;
+  /** Name of the targeted foe (for messages). */
+  targetName?: string;
   reason: string;
 }
 
@@ -82,36 +96,38 @@ function dexGen(gen: number): number | null {
   return gen === 9 ? null : gen;
 }
 
+/**
+ * Cache a dex lookup. Only definitive answers stay cached (an entry, or "no such entry"); a
+ * lookup that failed for another reason (the client reloading, a navigation, the dex not
+ * loaded yet) is forgotten so the next decision asks again.
+ */
+function cachedLookup<T>(map: Map<string, Promise<T | undefined>>, key: string, load: () => Promise<T | undefined>): Promise<T | undefined> {
+  let p = map.get(key);
+  if (!p) {
+    const mine: Promise<T | undefined> = (async () => load())().catch((err: unknown) => {
+      if (!(err instanceof DexNotFoundError) && map.get(key) === mine) map.delete(key);
+      return undefined;
+    });
+    map.set(key, mine);
+    p = mine;
+  }
+  return p;
+}
+
 async function speciesEntry(data: HeuristicData, name: string, gen: number): Promise<DexSpeciesData | undefined> {
   const id = toID(name);
   if (!id || id === 'notrevealed' || id === 'unknown') return undefined;
-  const c = cacheFor(data);
-  const key = `${gen}|${id}`;
-  let p = c.species.get(key);
-  if (!p) {
-    p = data
-      .entry('pokemon', name, dexGen(gen))
-      .then((d) => (d.kind === 'pokemon' ? d : undefined))
-      .catch(() => undefined);
-    c.species.set(key, p);
-  }
-  return p;
+  return cachedLookup(cacheFor(data).species, `${gen}|${id}`, () =>
+    data.entry('pokemon', name, dexGen(gen)).then((d) => (d.kind === 'pokemon' ? d : undefined)),
+  );
 }
 
 async function moveEntry(data: HeuristicData, name: string, gen: number): Promise<DexMoveData | undefined> {
   const id = toID(name);
   if (!id) return undefined;
-  const c = cacheFor(data);
-  const key = `${gen}|${id}`;
-  let p = c.moves.get(key);
-  if (!p) {
-    p = data
-      .entry('move', name, dexGen(gen))
-      .then((d) => (d.kind === 'move' ? d : undefined))
-      .catch(() => undefined);
-    c.moves.set(key, p);
-  }
-  return p;
+  return cachedLookup(cacheFor(data).moves, `${gen}|${id}`, () =>
+    data.entry('move', name, dexGen(gen)).then((d) => (d.kind === 'move' ? d : undefined)),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +153,15 @@ interface MonInfo {
   teraType?: string;
   terastallized: boolean;
   effects: string[];
+  /** 0-based field position (actives only). */
+  slot?: number;
 }
+
+/**
+ * A team entry, possibly with the Pokémon's species when the name alone does not tell it
+ * (random battles name every Pokémon after its base species: "Rotom" for Rotom-Wash).
+ */
+type TeamEntry = TeamIconView & { species?: string };
 
 /** Species names to try for a displayed name ("Sparky (Pikachu)", team icons "Ogerpon (Ogerpon-Wellspring)"). */
 function speciesCandidates(name: string, team: TeamIconView[]): string[] {
@@ -147,8 +171,9 @@ function speciesCandidates(name: string, team: TeamIconView[]): string[] {
     if (t && !out.includes(t)) out.push(t);
   };
   const inner = /\(([^()]+)\)\s*$/.exec(name);
-  for (const icon of team) {
+  for (const icon of team as TeamEntry[]) {
     const m = /^(.*) \(([^()]+)\)$/.exec(icon.name);
+    if (icon.species && (toID(icon.name) === toID(name) || (m && toID(m[1]) === toID(name)))) push(icon.species);
     if (m && toID(m[1]) === toID(name)) push(m[2]);
   }
   push(inner?.[1]);
@@ -181,6 +206,7 @@ async function monInfo(
   team: TeamIconView[],
   gen: number,
   chart: TypeChartData,
+  slot?: number,
 ): Promise<MonInfo> {
   let species: DexSpeciesData | undefined;
   for (const c of speciesCandidates(view.name, team)) {
@@ -232,7 +258,12 @@ async function monInfo(
     teraType,
     terastallized,
     effects,
+    ...(slot !== undefined ? { slot } : {}),
   };
+}
+
+function hasEffect(m: MonInfo, name: string): boolean {
+  return m.effects.some((e) => toID(e) === toID(name));
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +276,8 @@ interface EvalContext {
   obs: BattleObservation;
   weather: string;
   doubles: boolean;
+  /** Doubles: your other active Pokémon (hit by moves like Earthquake too). */
+  allies: MonInfo[];
 }
 
 interface MoveScore {
@@ -256,7 +289,15 @@ interface MoveScore {
   damaging: boolean;
   /** Type effectiveness against that foe (damaging moves). */
   eff?: number;
+  /** Certain to do nothing (immune, blocked, fails) – worse than any move with some effect. */
+  futile?: boolean;
 }
+
+/** Roughly how many score units knock out 1% of a target's HP (a neutral 90 BP STAB hit ≈ 135 ≈ 35-45%). */
+const SCORE_PER_HP = 4;
+
+/** Move targets that take a chosen target in doubles. */
+const SINGLE_TARGET = new Set(['normal', 'any', 'adjacentFoe']);
 
 const ABILITY_IMMUNITY: Record<string, { type: string; factor: number }> = {
   levitate: { type: 'Ground', factor: 0 },
@@ -277,14 +318,57 @@ const ABILITY_IMMUNITY: Record<string, { type: string; factor: number }> = {
 };
 
 /** Expected multiplier from the foe's possible abilities (all of them granting immunity → 0). */
-function abilityFactor(moveType: string, abilities: string[]): number {
+function abilityFactor(moveType: string, abilities: string[], ignore?: string): number {
   if (!abilities.length) return 1;
   let sum = 0;
   for (const a of abilities) {
-    const imm = ABILITY_IMMUNITY[toID(a)];
+    const id = toID(a);
+    const imm = id === ignore ? undefined : ABILITY_IMMUNITY[id];
     sum += imm && imm.type.split('|').includes(moveType) ? imm.factor : 1;
   }
   return sum / abilities.length;
+}
+
+/** Abilities that stop a major status, by the status they stop. */
+const STATUS_ABILITY_IMMUNITY: Record<string, MajorStatus[]> = {
+  insomnia: ['slp'],
+  vitalspirit: ['slp'],
+  sweetveil: ['slp'],
+  limber: ['par'],
+  waterveil: ['brn'],
+  waterbubble: ['brn'],
+  thermalexchange: ['brn'],
+  immunity: ['psn', 'tox'],
+  pastelveil: ['psn', 'tox'],
+  purifyingsalt: ['brn', 'par', 'psn', 'tox', 'slp', 'frz'],
+  comatose: ['brn', 'par', 'psn', 'tox', 'slp', 'frz'],
+};
+/** Moves Aroma Veil protects from. */
+const MENTAL_MOVES = new Set(['taunt', 'encore', 'disable', 'torment', 'healblock', 'attract']);
+
+/**
+ * Share (0-1) of the foe's possible abilities that stop this status move: Good as Gold (every
+ * status move aimed at it), Magic Bounce (bounces reflectable moves, hazards included),
+ * Overcoat (powder), the status immunities (Insomnia, Limber, Purifying Salt, …), Aroma Veil.
+ */
+function statusBlockShare(md: DexMoveData, kind: MajorStatus | undefined, foe: MonInfo): number {
+  if (!foe.abilities.length) return 0;
+  const id = toID(md.name);
+  let blocked = 0;
+  for (const a of foe.abilities) {
+    const ab = toID(a);
+    if (
+      (ab === 'goodasgold' && FOE_TARGETS.has(md.target)) ||
+      // (a bounced Defog still clears the hazards)
+      (ab === 'magicbounce' && md.flags.reflectable && id !== 'defog') ||
+      (ab === 'overcoat' && md.flags.powder) ||
+      (kind && STATUS_ABILITY_IMMUNITY[ab]?.includes(kind)) ||
+      (ab === 'aromaveil' && MENTAL_MOVES.has(id))
+    ) {
+      blocked++;
+    }
+  }
+  return blocked / foe.abilities.length;
 }
 
 function boostOf(m: MonInfo, stat: string): number {
@@ -420,24 +504,24 @@ function moveTypeFor(md: DexMoveData | undefined, button: MoveButtonView, me: Mo
   return shown ?? md?.type ?? 'Normal';
 }
 
-function effectiveness(md: DexMoveData, moveType: string, foe: MonInfo, chart: TypeChartData): number {
-  const id = toID(md.name);
-  if (!foe.types.length) return 1;
-  if (id === 'flyingpress') return effectivenessFromChart('Fighting', foe.types, chart) * effectivenessFromChart('Flying', foe.types, chart);
-  if (id === 'thousandarrows' && foe.types.includes('Flying')) return effectivenessFromChart('Ground', foe.types.filter((t) => t !== 'Flying'), chart);
-  let eff = effectivenessFromChart(moveType, foe.types, chart);
-  if (id === 'freezedry' && foe.types.includes('Water')) eff *= 4;
-  return eff;
+interface DamageScore {
+  score: number;
+  note: string;
+  eff?: number;
+  /** Expected damage in score units before the knock-out cap (for "could this KO it?"). */
+  damage?: number;
+  futile?: boolean;
 }
 
-/** Score of a damaging move against one foe. */
-function damageScore(md: DexMoveData, button: MoveButtonView, me: MonInfo, foe: MonInfo, ec: EvalContext, teraType?: string): { score: number; note: string; eff?: number } {
+/** Score of a damaging move against one foe (or, for spread moves, against your partner). */
+function damageScore(md: DexMoveData, button: MoveButtonView, me: MonInfo, foe: MonInfo, ec: EvalContext, teraType?: string): DamageScore {
   const id = toID(md.name);
   const moveType = moveTypeFor(md, button, me, ec, teraType);
-  const eff = effectiveness(md, moveType, foe, ec.chart);
-  if (eff === 0) return { score: 0, note: `no effect on ${foe.name}` };
-  const abil = abilityFactor(moveType, foe.abilities);
-  if (abil === 0) return { score: 0, note: `${foe.name}'s ability makes it immune` };
+  const eff = moveEffectiveness(md, foe.types, ec.chart, moveType);
+  if (eff === 0) return { score: 0, note: `no effect on ${foe.name}`, futile: true };
+  // Thousand Arrows hits Levitate users too
+  const abil = abilityFactor(moveType, foe.abilities, id === 'thousandarrows' ? 'levitate' : undefined);
+  if (abil === 0) return { score: 0, note: `${foe.name}'s ability makes it immune`, futile: true };
   const acc = md.ohko ? 0.3 : md.accuracy === true ? 1 : Math.max(0.1, md.accuracy / 100);
   if (FIXED_LEVEL.has(id)) {
     return { score: 85 * acc * (abil < 1 ? abil : 1), note: 'fixed damage' };
@@ -477,7 +561,9 @@ function damageScore(md: DexMoveData, button: MoveButtonView, me: MonInfo, foe: 
   if (id === 'steelroller' && !ec.obs.field.terrain) misc = 0;
   if (id === 'poltergeist') misc *= 0.9;
   if (id === 'suckerpunch' || id === 'thunderclap') misc *= 0.8;
+  if (misc === 0) return { score: 0, note: `${md.name} fails here`, futile: true };
   let damage = bp * stab * eff * abil * ratio * misc;
+  const expected = damage * acc;
   // Damage beyond what knocks the foe out is worth nothing: against a weakened foe, accuracy
   // and moving first decide (a neutral 90 BP STAB hit ≈ 135 ≈ 40-50% of an average target).
   if (foe.hp <= 50) damage = Math.min(damage, foe.hp * 3.5 + 10);
@@ -495,11 +581,34 @@ function damageScore(md: DexMoveData, button: MoveButtonView, me: MonInfo, foe: 
   if (stab > 1) notes.unshift(`${moveType} STAB`);
   notes.unshift(effNote);
   if (abil < 1) notes.push(`${foe.name} may have an absorbing ability`);
-  return { score, note: notes.join(', '), eff };
+  return { score, note: notes.join(', '), eff, damage: expected };
 }
 
-/** Score of a status / support move (kept modest so attacks are preferred most of the time). */
-function statusScore(md: DexMoveData, me: MonInfo, foes: MonInfo[], ec: EvalContext): { score: number; note: string } {
+interface StatusScore {
+  score: number;
+  note: string;
+  futile?: boolean;
+}
+
+/**
+ * Score of a status / support move (kept modest so attacks are preferred most of the time),
+ * aimed at foes[0] when it targets a foe.
+ */
+function statusScore(md: DexMoveData, me: MonInfo, foes: MonInfo[], ec: EvalContext): StatusScore {
+  const s = baseStatusScore(md, me, foes, ec);
+  const target = foes[0];
+  if (!target || s.futile || !FOE_TARGETS.has(md.target)) return s;
+  // what the target's ability or a Substitute stops
+  const share = statusBlockShare(md, statusKindOf(md), target);
+  if (share >= 1) return { score: 0, note: `${target.name}'s ability blocks ${md.name}`, futile: true };
+  if (hasEffect(target, 'Substitute') && !md.flags.bypasssub && !md.flags.sound) {
+    return { score: 0, note: `${target.name} is behind a Substitute`, futile: true };
+  }
+  if (share > 0) return { score: s.score * (1 - share), note: `${s.note} (${target.name} may have an ability that blocks it)` };
+  return s;
+}
+
+function baseStatusScore(md: DexMoveData, me: MonInfo, foes: MonInfo[], ec: EvalContext): StatusScore {
   const id = toID(md.name);
   const foe = foes[0];
   const desc = `${md.shortDesc} ${md.desc}`;
@@ -508,18 +617,22 @@ function statusScore(md: DexMoveData, me: MonInfo, foes: MonInfo[], ec: EvalCont
   const foeAlive = ec.obs.opponent.team.filter((t) => t.state !== 'fainted').length || 6;
   // recovery
   if (RECOVERY.has(id) || (md.heal && md.target === 'self') || (md.flags.heal && md.target === 'self')) {
-    if (id === 'rest' && me.status === 'slp') return { score: 0, note: 'already asleep' };
+    if (id === 'rest' && me.status === 'slp') return { score: 0, note: 'already asleep', futile: true };
     // Rest costs two turns asleep: only when really low
     const s = id === 'rest' ? (me.hp <= 35 ? 130 : me.hp <= 50 ? 50 : 0) : me.hp <= 35 ? 150 : me.hp <= 55 ? 95 : me.hp <= 70 ? 35 : 0;
     return { score: s, note: `recovery at ${me.hp}% HP` };
   }
-  if (id === 'sleeptalk') return { score: me.status === 'slp' ? 200 : 0, note: me.status === 'slp' ? 'asleep: Sleep Talk' : 'not asleep' };
+  if (id === 'sleeptalk') return me.status === 'slp' ? { score: 200, note: 'asleep: Sleep Talk' } : { score: 0, note: 'not asleep', futile: true };
   // hazards (only known when the field tooltip was read; otherwise use them sparingly)
   const known = fieldTooltipKnown(ec.obs);
   if (HAZARDS[id]) {
-    if (!known) return { score: foeAlive >= 4 ? 30 : 5, note: `set ${HAZARDS[id]} (field not checked)` };
-    if (hazardLayers(foeSide, HAZARDS[id]) >= (MAX_LAYERS[id] ?? 1)) return { score: 0, note: `${HAZARDS[id]} already up` };
-    return { score: foeAlive >= 4 ? 85 : foeAlive >= 3 ? 50 : 10, note: `set ${HAZARDS[id]}` };
+    // a foe with Magic Bounce would put them on your side instead
+    const bounce = Math.max(0, ...foes.map((f) => statusBlockShare(md, undefined, f)));
+    if (bounce >= 1) return { score: 0, note: `${HAZARDS[id]} would bounce back (Magic Bounce)`, futile: true };
+    const tail = bounce > 0 ? ' (a foe may bounce it back)' : '';
+    if (!known) return { score: (foeAlive >= 4 ? 30 : 5) * (1 - bounce), note: `set ${HAZARDS[id]} (field not checked)${tail}` };
+    if (hazardLayers(foeSide, HAZARDS[id]) >= (MAX_LAYERS[id] ?? 1)) return { score: 0, note: `${HAZARDS[id]} already up`, futile: true };
+    return { score: (foeAlive >= 4 ? 85 : foeAlive >= 3 ? 50 : 10) * (1 - bounce), note: `set ${HAZARDS[id]}${tail}` };
   }
   // hazard removal
   if (id === 'defog' || id === 'tidyup' || id === 'courtchange') {
@@ -529,20 +642,24 @@ function statusScore(md: DexMoveData, me: MonInfo, foes: MonInfo[], ec: EvalCont
   }
   // screens & tailwind
   if (SCREENS[id]) {
-    if (hasHazard(mySide, SCREENS[id])) return { score: 0, note: `${SCREENS[id]} already up` };
-    if (id === 'auroraveil' && !/hail|snow/i.test(ec.weather)) return { score: 0, note: 'Aurora Veil needs snow' };
+    if (hasHazard(mySide, SCREENS[id])) return { score: 0, note: `${SCREENS[id]} already up`, futile: true };
+    if (id === 'auroraveil' && !/hail|snow/i.test(ec.weather)) return { score: 0, note: 'Aurora Veil needs snow', futile: true };
     return { score: 45, note: `set ${SCREENS[id]}` };
   }
   if (PROTECT.has(id)) return { score: 8, note: 'protect' };
-  if (id === 'substitute') return { score: me.hp > 60 ? 25 : 0, note: 'substitute' };
+  if (id === 'substitute') {
+    if (hasEffect(me, 'Substitute')) return { score: 0, note: 'already behind a Substitute', futile: true };
+    // it needs more than 25% HP
+    return { score: me.hp > 60 ? 25 : 0, note: 'substitute', ...(me.hp <= 25 ? { futile: true } : {}) };
+  }
   if (id === 'haze' || id === 'clearsmog') {
     const boosted = foes.some((f) => Object.values(f.boosts).some((m) => m > 1));
     return { score: boosted ? 95 : 5, note: boosted ? 'remove the foe\'s boosts' : 'no boosts to remove' };
   }
   if (id === 'painsplit') return { score: me.hp <= 45 && (foe?.hp ?? 0) > me.hp + 20 ? 90 : 5, note: 'pain split' };
   if (id === 'leechseed') {
-    const ok = foe && !foe.types.includes('Grass') && !foe.effects.some((e) => /leech seed/i.test(e));
-    return { score: ok ? 55 : 0, note: 'leech seed' };
+    const ok = foe && !foe.types.includes('Grass') && !hasEffect(foe, 'Leech Seed');
+    return ok ? { score: 55, note: 'leech seed' } : { score: 0, note: 'leech seed would fail', futile: true };
   }
   // setup: boosts the user
   if ((md.target === 'self' || md.target === 'adjacentAllyOrSelf') && /\b(raises|maximizes|sharply raises|drastically raises)\b/i.test(desc) && !/\blowers the target/i.test(desc)) {
@@ -554,25 +671,12 @@ function statusScore(md: DexMoveData, me: MonInfo, foes: MonInfo[], ec: EvalCont
   // status infliction
   const target = foe;
   if (target && (md.target === 'normal' || md.target === 'allAdjacentFoes' || md.target === 'any' || md.target === 'adjacentFoe')) {
-    const kind = /badly poisons|toxic/i.test(desc)
-      ? 'tox'
-      : /\bburns?\b/i.test(desc)
-        ? 'brn'
-        : /paralyz/i.test(desc)
-          ? 'par'
-          : /\bpoisons\b/i.test(desc)
-            ? 'psn'
-            : /sleep|drowsy/i.test(desc)
-              ? 'slp'
-              : undefined;
+    const kind = statusKindOf(md);
     if (kind && md.category === 'Status') {
-      if (target.status) return { score: 0, note: `${target.name} already has a status` };
-      for (const t of target.types) {
-        if (ec.chart.special[t]?.[kind] || (kind === 'tox' && ec.chart.special[t]?.psn)) return { score: 0, note: `${target.name} cannot get ${kind}` };
-        if (md.flags.powder && ec.chart.special[t]?.powder) return { score: 0, note: `${target.name} is immune to powder` };
-      }
-      if (id === 'thunderwave' && effectivenessFromChart('Electric', target.types, ec.chart) === 0) return { score: 0, note: 'Ground types ignore Thunder Wave' };
-      if (kind === 'slp' && ec.obs.opponent.team.some((t) => t.status === 'slp')) return { score: 0, note: 'sleep clause' };
+      if (target.status) return { score: 0, note: `${target.name} already has a status`, futile: true };
+      const immune = statusMoveImmunity(md, target.types, ec.chart);
+      if (immune) return { score: 0, note: `${target.name}: ${immune}`, futile: true };
+      if (kind === 'slp' && ec.obs.opponent.team.some((t) => t.status === 'slp')) return { score: 0, note: 'sleep clause', futile: true };
       const acc = md.accuracy === true ? 1 : md.accuracy / 100;
       const base = kind === 'slp' ? 90 : kind === 'brn' ? ((target.species?.baseStats.atk ?? 0) >= (target.species?.baseStats.spa ?? 0) ? 80 : 45) : kind === 'par' ? 65 : 60;
       return { score: base * acc * (target.hp >= 40 ? 1 : 0.4), note: `inflict ${kind}` };
@@ -603,24 +707,54 @@ function scoreMove(c: Candidate, me: MonInfo, foes: MonInfo[], ec: EvalContext, 
     return { move, score: 50 * eff * stab, note: 'unknown move', foe: 0, damaging: true };
   }
   if (md.category === 'Status') {
+    // doubles: judge a status move against each foe it could be aimed at (immunities, statuses,
+    // abilities differ) and aim single-target ones at the best foe
+    if (ec.doubles && foes.length > 1 && FOE_TARGETS.has(md.target)) {
+      const aimed = SINGLE_TARGET.has(md.target);
+      let best: MoveScore | undefined;
+      foes.forEach((f, i) => {
+        const s = statusScore(md, me, [f, ...foes.filter((_, j) => j !== i)], ec);
+        if (!best || s.score > best.score || (s.score === best.score && best.futile && !s.futile)) {
+          best = { move, score: s.score, note: s.note, damaging: false, ...(aimed ? { foe: i } : {}), ...(s.futile ? { futile: true } : {}) };
+        }
+      });
+      return best!;
+    }
     const s = statusScore(md, me, foes, ec);
-    return { move, score: s.score, note: s.note, damaging: false };
+    return { move, score: s.score, note: s.note, damaging: false, ...(s.futile ? { futile: true } : {}) };
   }
   const spread = ec.doubles && (md.target === 'allAdjacentFoes' || md.target === 'allAdjacent');
   if (spread) {
     let total = 0;
+    let futile = foes.length > 0;
     const notes: string[] = [];
     for (const f of foes) {
       const s = damageScore(md, move, me, f, ec, teraType);
       total += s.score * 0.75;
       notes.push(s.note);
+      if (!s.futile) futile = false;
     }
-    return { move, score: total, note: `spread: ${notes.join('; ')}`, damaging: true };
+    // Earthquake, Surf, Discharge, Explosion, … also hit your partner
+    if (md.target === 'allAdjacent') {
+      let penalty = 1;
+      for (const ally of ec.allies) {
+        const s = damageScore(md, move, me, ally, ec, teraType);
+        if (s.score <= 0) continue;
+        const ko = (s.damage ?? s.score) * 0.75 >= ally.hp * SCORE_PER_HP;
+        total -= s.score * 0.75;
+        if (ko) penalty = 0.2;
+        notes.push(`also hits partner ${ally.name}${ko ? ' and could knock it out' : ''}`);
+      }
+      total = Math.max(0, total) * penalty;
+    }
+    return { move, score: total, note: `spread: ${notes.join('; ')}`, damaging: true, ...(futile ? { futile: true } : {}) };
   }
   let best: MoveScore | undefined;
   foes.forEach((f, i) => {
     const s = damageScore(md, move, me, f, ec, teraType);
-    if (!best || s.score > best.score) best = { move, score: s.score, note: s.note, foe: i, damaging: true, eff: s.eff };
+    if (!best || s.score > best.score || (s.score === best.score && best.futile && !s.futile)) {
+      best = { move, score: s.score, note: s.note, foe: i, damaging: true, eff: s.eff, ...(s.futile ? { futile: true } : {}) };
+    }
   });
   return best ?? { move, score: 0, note: 'no target', damaging: true };
 }
@@ -721,11 +855,26 @@ function actingIndex(obs: BattleObservation): number {
 
 async function foeInfos(obs: BattleObservation, data: HeuristicData, gen: number, chart: TypeChartData): Promise<MonInfo[]> {
   const out: MonInfo[] = [];
-  for (const p of obs.opponent.active) {
+  for (const [slot, p] of obs.opponent.active.entries()) {
     if (!p || (p.hpPercent !== undefined && p.hpPercent <= 0)) continue;
-    out.push(await monInfo(data, p, obs.opponent.team, gen, chart));
+    out.push(await monInfo(data, p, obs.opponent.team, gen, chart, slot));
   }
   return out;
+}
+
+/** Your other active Pokémon (doubles): the partner of the one choosing now. */
+async function allyInfos(obs: BattleObservation, acting: number, data: HeuristicData, gen: number, chart: TypeChartData): Promise<MonInfo[]> {
+  const out: MonInfo[] = [];
+  for (const [slot, p] of obs.you.active.entries()) {
+    if (slot === acting || !p || (p.hpPercent !== undefined && p.hpPercent <= 0)) continue;
+    out.push(await monInfo(data, p, obs.you.team, gen, chart, slot));
+  }
+  return out;
+}
+
+/** Higher score first; at equal scores a move with some effect before one certain to do nothing. */
+function byScore(a: MoveScore, b: MoveScore): number {
+  return b.score - a.score || Number(!!a.futile) - Number(!!b.futile);
 }
 
 async function decideTeamPreview(obs: BattleObservation, data: HeuristicData, gen: number, chart: TypeChartData): Promise<HeuristicDecision> {
@@ -782,9 +931,12 @@ interface DecideOptions {
 async function decideMove(obs: BattleObservation, data: HeuristicData, gen: number, chart: TypeChartData, opts: DecideOptions = {}): Promise<HeuristicDecision | undefined> {
   const c = obs.controls;
   const usable = c.moves.filter((m) => !m.disabled);
-  const ec: EvalContext = { chart, gen, obs, weather: obs.field.weather ?? '', doubles: obs.you.active.length > 1 || obs.opponent.active.length > 1 };
-  const meView = obs.you.active[actingIndex(obs)];
+  const doubles = obs.you.active.length > 1 || obs.opponent.active.length > 1;
+  const acting = actingIndex(obs);
+  const meView = obs.you.active[acting];
   const foes = await foeInfos(obs, data, gen, chart);
+  const allies = doubles ? await allyInfos(obs, acting, data, gen, chart) : [];
+  const ec: EvalContext = { chart, gen, obs, weather: obs.field.weather ?? '', doubles, allies };
   if (!usable.length) {
     const sw = c.switches.some((s) => !s.disabled) ? await decideSwitch(obs, data, gen, chart, 'no usable move') : undefined;
     if (sw) return sw;
@@ -795,7 +947,7 @@ async function decideMove(obs: BattleObservation, data: HeuristicData, gen: numb
   const candidates: Candidate[] = [];
   for (const m of usable) candidates.push({ move: m, md: await moveEntry(data, m.name, gen) });
   const scored = candidates.map((cand) => scoreMove(cand, me, foes, ec));
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort(byScore);
   let best = scored[0];
 
   // Terastallize when it makes the best attack clearly stronger (a new STAB, or a boosted
@@ -807,7 +959,7 @@ async function decideMove(obs: BattleObservation, data: HeuristicData, gen: numb
   // (also never when one of your actives already shows Terastallization)
   const teraUsedOnScreen = obs.you.active.some((p) => p?.effects?.some((e) => /^Terastallized/.test(e)));
   if (teraToggle && teraType && !me.terastallized && !opts.noTera && !teraUsedOnScreen) {
-    const withTera = candidates.map((cand) => scoreMove(cand, me, foes, ec, teraType)).sort((a, b) => b.score - a.score)[0];
+    const withTera = candidates.map((cand) => scoreMove(cand, me, foes, ec, teraType)).sort(byScore)[0];
     const foeHp = withTera.foe !== undefined ? (foes[withTera.foe]?.hp ?? 100) : 100;
     const curThreat = threatTo(me.types, foes, chart);
     const teraThreat = teraType !== 'Stellar' ? threatTo([teraType], foes, chart) : curThreat;
@@ -851,13 +1003,33 @@ async function decideMove(obs: BattleObservation, data: HeuristicData, gen: numb
     }
   }
 
-  const target = ec.doubles && best.foe !== undefined && foes.length > 1 ? foes[best.foe]?.name : undefined;
+  // Nothing on the menu does anything here (immune, blocked, fails): rather switch out – to the
+  // best switch-in, whatever its matchup – than click a move that has no effect; when trapped,
+  // at least use a move that does something.
+  if (best.score <= 0 && !gimmick) {
+    if (canSwitch && foes.length) {
+      const pick = (await evaluateSwitches(obs, data, gen, chart, foes))[0];
+      if (pick) {
+        return {
+          action: 'switch',
+          choice: switchChoice(obs, pick),
+          reason: `none of ${me.name}'s moves does anything here (${best.move.name}: ${best.note}); switching to ${pick.button.name} (${pick.info.hp}% HP)`,
+        };
+      }
+    }
+    best = scored.find((s) => !s.futile) ?? best;
+  }
+
+  // Doubles: aim at the chosen foe by its slot (names can repeat across the field).
+  const targetFoe = ec.doubles && best.foe !== undefined ? foes[best.foe] : undefined;
+  const target = targetFoe ? { target: String((targetFoe.slot ?? best.foe!) + 1), targetName: targetFoe.name } : {};
+  const next = scored.find((s) => s !== best && s.move !== best.move);
   return {
     action: 'move',
     choice: best.move.name,
     ...(gimmick ? { gimmick } : {}),
-    ...(target ? { target } : {}),
-    reason: `${best.move.name}${gimmick ? ` with Terastallization (${teraType}${teraWhy})` : ''}: ${best.note} (score ${Math.round(best.score)}${scored[1] ? `; next best ${scored[1].move.name} ${Math.round(scored[1].score)}` : ''})`,
+    ...target,
+    reason: `${best.move.name}${gimmick ? ` with Terastallization (${teraType}${teraWhy})` : ''}: ${best.note} (score ${Math.round(best.score)}${next ? `; next best ${next.move.name} ${Math.round(next.score)}` : ''})`,
   };
 }
 
@@ -919,7 +1091,8 @@ async function execute(site: ShowdownSite, roomId: string, d: HeuristicDecision)
 function describeDecision(d: HeuristicDecision): string {
   if (d.action === 'team-preview') return `lead ${d.choice}`;
   if (d.action === 'switch') return `switch to ${d.choice}`;
-  return `${d.choice}${d.gimmick ? ` + ${d.gimmick}` : ''}${d.target ? ` → ${d.target}` : ''}`;
+  const target = d.target ? ` → ${d.targetName ? `${d.targetName} (foe slot ${d.target})` : d.target}` : '';
+  return `${d.choice}${d.gimmick ? ` + ${d.gimmick}` : ''}${target}`;
 }
 
 /**
@@ -958,6 +1131,101 @@ function sameChoice(a: HeuristicDecision, b: HeuristicDecision): boolean {
   return a.action === b.action && toID(a.choice) === toID(b.choice) && a.gimmick === b.gimmick;
 }
 
+// ---------------------------------------------------------------------------
+// Your own Pokémon's species (formes)
+// ---------------------------------------------------------------------------
+
+/**
+ * Species of a Pokémon from its tooltip header: "Rotom (Rotom-Wash) Level 86" → "Rotom-Wash",
+ * "Sableye Male Level 88" → "Sableye". Undefined when the text is not a Pokémon tooltip.
+ */
+export function speciesFromTooltip(text: string | undefined): string | undefined {
+  if (!text || !/(?:^|\n)HP: /.test(text)) return undefined;
+  const head = (text.split('\n')[0] ?? '').replace(/\s+/g, ' ').trim();
+  const h = head
+    .replace(/ (?:Level|L) ?\d+$/i, '')
+    .replace(/ (?:Male|Female)$/, '')
+    .trim();
+  const m = /\(([^()]+)\)$/.exec(h);
+  const species = (m ? m[1] : h).trim();
+  return species || undefined;
+}
+
+/**
+ * Learn the species of your Pokémon whose species is not known yet by hovering their switch
+ * buttons (random battles name every Pokémon after its base species: "Rotom" for Rotom-Wash,
+ * "Ninetales" for Ninetales-Alola; only the tooltip header shows the forme). `known` maps
+ * toID(name) → species (null: could not be read; not retried). `hover` returns a ref's tooltip.
+ */
+export async function learnOwnSpecies(known: Map<string, string | null>, obs: BattleObservation, hover: (ref: string) => Promise<string>): Promise<void> {
+  const counts = new Map<string, number>();
+  for (const s of obs.controls.switches) counts.set(toID(s.name), (counts.get(toID(s.name)) ?? 0) + 1);
+  for (const s of obs.controls.switches) {
+    const id = toID(s.name);
+    if (!id || known.has(id) || s.fainted || !s.ref) continue;
+    if ((counts.get(id) ?? 0) > 1) {
+      known.set(id, null); // two Pokémon with the same name: cannot tell them apart by name
+      continue;
+    }
+    let species: string | undefined;
+    try {
+      species = speciesFromTooltip(await hover(s.ref));
+    } catch {
+      species = undefined;
+    }
+    known.set(id, species ?? null);
+  }
+}
+
+/** The observation with the species learned by learnOwnSpecies attached to your team entries. */
+export function withOwnSpecies(obs: BattleObservation, known: ReadonlyMap<string, string | null>): BattleObservation {
+  const formeOf = (name: string) => {
+    const sp = known.get(toID(name));
+    return sp && toID(sp) !== toID(name) ? sp : undefined;
+  };
+  let changed = false;
+  const team: TeamEntry[] = obs.you.team.map((t) => {
+    const sp = formeOf(t.name);
+    if (!sp || (t as TeamEntry).species) return t;
+    changed = true;
+    return { ...t, species: sp };
+  });
+  const names = [...obs.controls.switches.map((s) => s.name), ...obs.you.active.map((p) => p?.name ?? '')];
+  for (const name of names) {
+    const sp = formeOf(name);
+    if (sp && !team.some((t) => toID(t.name) === toID(name))) {
+      team.push({ name, state: 'unknown', species: sp });
+      changed = true;
+    }
+  }
+  return changed ? { ...obs, you: { ...obs.you, team } } : obs;
+}
+
+/** Per site and battle room: toID(name) → species of your Pokémon (see learnOwnSpecies). */
+const ownSpecies = new WeakMap<ShowdownSite, Map<string, Map<string, string | null>>>();
+const MAX_SPECIES_ROOMS = 20;
+
+function ownSpeciesFor(site: ShowdownSite, roomId: string): Map<string, string | null> {
+  let rooms = ownSpecies.get(site);
+  if (!rooms) ownSpecies.set(site, (rooms = new Map()));
+  let known = rooms.get(roomId);
+  if (!known) {
+    rooms.set(roomId, (known = new Map()));
+    while (rooms.size > MAX_SPECIES_ROOMS) rooms.delete(rooms.keys().next().value!);
+  }
+  return known;
+}
+
+/** What the heuristic has learned about your Pokémon's species in a battle (for diagnostics/tests). */
+export function knownOwnSpecies(site: ShowdownSite, roomId: string): ReadonlyMap<string, string | null> | undefined {
+  return ownSpecies.get(site)?.get(roomId);
+}
+
+/** Hovering takes a moment: not when the battle timer is about to run out. */
+function timeToHover(obs: BattleObservation): boolean {
+  return !(obs.timer.on && obs.timer.secondsLeft !== undefined && obs.timer.secondsLeft <= 30);
+}
+
 async function playTurn(site: ShowdownSite, data: SiteData, observed: BattleObservation): Promise<string> {
   const obs = await withFieldInfo(site, observed);
   const state = obs.controls.state;
@@ -967,7 +1235,9 @@ async function playTurn(site: ShowdownSite, data: SiteData, observed: BattleObse
   }
   let teraRooms = teraRegistered.get(site);
   if (!teraRooms) teraRegistered.set(site, (teraRooms = new Set()));
-  const decision = (await decide(obs, data, { noTera: teraRooms.has(obs.roomId) })) ?? fallbackDecision(obs);
+  const species = ownSpeciesFor(site, obs.roomId);
+  if (timeToHover(obs)) await learnOwnSpecies(species, obs, (ref) => inspect(site, obs.roomId, ref));
+  const decision = (await decide(withOwnSpecies(obs, species), data, { noTera: teraRooms.has(obs.roomId) })) ?? fallbackDecision(obs);
   if (!decision) throw new BattleActionError(`No usable option in ${obs.roomId} (state: ${state}).`);
   try {
     const res = await execute(site, obs.roomId, decision);
@@ -980,7 +1250,7 @@ async function playTurn(site: ShowdownSite, data: SiteData, observed: BattleObse
     const again = await observeBattle(site, obs.roomId, { maxLogLines: 1 });
     if (again.ended) return `Heuristic: ${describeDecision(decision)} – the battle ended meanwhile.`;
     const sameActor = actorOf(again) === actorOf(obs);
-    let retry = await decide(again, data, { noTera: true });
+    let retry = await decide(withOwnSpecies(again, species), data, { noTera: true });
     if (!retry || (sameActor && sameChoice(retry, decision))) retry = fallbackDecision(again, sameActor ? decision : undefined);
     if (!retry) throw err;
     const res = await execute(site, obs.roomId, retry);

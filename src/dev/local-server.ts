@@ -6,12 +6,17 @@
  * resolved at runtime so that the rest of ShoggothShowdown works without it; set
  * SHOGGOTH_PS_DIR to use another checkout of the server.
  *
+ * The local-test settings are applied in memory by a small preload in the server process (on top
+ * of whatever config/config.js says), so an existing config/config.js is never modified; one is
+ * only created (as a copy of config-example.js) when the checkout has none. The same preload makes
+ * the server exit when the process that started it goes away, even if that process is SIGKILLed.
+ *
  * Battles on a local server never touch the official Showdown server, which is why tests, the
  * `selfplay` demo and `--local` runs use it.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -36,7 +41,28 @@ export interface LocalServerOptions {
   root?: string;
 }
 
-const MARKER = '// --- shoggoth local test overrides v2 ---';
+/** Every config/config.js that ShoggothShowdown wrote contains a line starting with this (all versions). */
+const MARKER_PREFIX = '// --- shoggoth local test overrides';
+const MARKER = `${MARKER_PREFIX} v3 ---`;
+
+/**
+ * The settings for local bot testing. They are applied over the server's config/config.js in memory,
+ * in the server process (the file itself is not changed).
+ */
+export const LOCAL_CONFIG_OVERRIDES: Readonly<Record<string, string | number | boolean>> = Object.freeze({
+  bindaddress: '127.0.0.1',
+  noguestsecurity: true,
+  nothrottle: true,
+  subprocesses: 0,
+  repl: false,
+  crashguard: true,
+  reportbattles: false,
+  reportbattlejoins: false,
+  noipchecks: true,
+});
+
+/** How many of the server's last output lines a start failure quotes. */
+const TAIL_LINES = 20;
 
 export class LocalServerUnavailableError extends Error {
   constructor(message: string) {
@@ -45,13 +71,22 @@ export class LocalServerUnavailableError extends Error {
   }
 }
 
+/** Throws unless `dir` is a built pokemon-showdown checkout (`what` names it in the message). */
+function checkServerDir(dir: string, what: string): void {
+  if (!existsSync(path.join(dir, 'pokemon-showdown'))) {
+    throw new LocalServerUnavailableError(`${what} does not look like a pokemon-showdown checkout (no "pokemon-showdown" launcher in it).`);
+  }
+  // the server is started with --skip-build, which needs the compiled server
+  if (!existsSync(path.join(dir, 'dist', 'server', 'index.js'))) {
+    throw new LocalServerUnavailableError(`${what} has not been built (there is no dist/server/index.js): run \`npm install && node build\` in it first.`);
+  }
+}
+
 /** Directory of the pokemon-showdown server package. Throws a helpful error when it is not installed. */
 export function psRoot(): string {
   const fromEnv = process.env.SHOGGOTH_PS_DIR?.trim();
   if (fromEnv) {
-    if (!existsSync(path.join(fromEnv, 'pokemon-showdown'))) {
-      throw new LocalServerUnavailableError(`SHOGGOTH_PS_DIR=${fromEnv} does not look like a pokemon-showdown checkout (no "pokemon-showdown" launcher in it).`);
-    }
+    checkServerDir(fromEnv, `SHOGGOTH_PS_DIR=${fromEnv}`);
     return fromEnv;
   }
   try {
@@ -65,18 +100,71 @@ export function psRoot(): string {
   }
 }
 
-/** Write config/config.js for local bot testing (idempotent). */
-export function ensureLocalConfig(root = psRoot()): void {
+/**
+ * How ensureLocalConfig found config/config.js: `created` (there was none: a copy of config-example.js
+ * was written), `ours` (one ShoggothShowdown wrote earlier) or `foreign` (the checkout's own).
+ */
+export type LocalConfigState = 'created' | 'ours' | 'foreign';
+
+/**
+ * Make sure the server can start: the directories it writes to exist, and config/config.js exists.
+ * An existing config/config.js is never modified (it may be a developer's own); a missing one is
+ * created from config-example.js. The local-test settings (LOCAL_CONFIG_OVERRIDES) are not written
+ * into the file: startLocalServer applies them in memory.
+ */
+export function ensureLocalConfig(root = psRoot()): LocalConfigState {
   const cfgPath = path.join(root, 'config', 'config.js');
   for (const dir of ['config/chat-plugins', 'logs/chat', 'logs/modlog', 'logs/repl', 'logs/tickets']) {
     mkdirSync(path.join(root, dir), { recursive: true });
   }
-  if (existsSync(cfgPath) && readFileSync(cfgPath, 'utf8').includes(MARKER)) return;
+  if (existsSync(cfgPath)) return readFileSync(cfgPath, 'utf8').includes(MARKER_PREFIX) ? 'ours' : 'foreign';
   const base = readFileSync(path.join(root, 'config', 'config-example.js'), 'utf8');
+  // write-then-rename: a server starting at the same moment never reads a half-written file
+  const tmp = `${cfgPath}.${process.pid}.tmp`;
   writeFileSync(
-    cfgPath,
-    `${base}\n${MARKER}\nexports.bindaddress = '127.0.0.1';\nexports.noguestsecurity = true;\nexports.nothrottle = true;\nexports.subprocesses = 0;\nexports.repl = false;\nexports.crashguard = true;\nexports.reportbattles = false;\nexports.reportbattlejoins = false;\nexports.noipchecks = true;\n`,
+    tmp,
+    `${base}\n${MARKER}\n// Created by ShoggothShowdown from config-example.js because there was no config.js. When ShoggothShowdown\n` +
+      '// starts this server it applies its local-test settings (127.0.0.1 only, no login server, no throttling) in memory.\n',
   );
+  renameSync(tmp, cfgPath);
+  return 'created';
+}
+
+/**
+ * Source of the ES module preloaded (`node --import`) into the server process:
+ * 1. it exits when the parent goes away: its stdin is a pipe from the parent, which reaches EOF when
+ *    the parent exits in any way (SIGKILL and the OOM killer included); a parent-pid check backs it up;
+ * 2. it applies LOCAL_CONFIG_OVERRIDES to config/config.js's exports when the server loads it (also
+ *    on the server's config hot reload), without touching the file.
+ */
+export function serverPreloadSource(overrides: Readonly<Record<string, unknown>> = LOCAL_CONFIG_OVERRIDES): string {
+  return [
+    "import Module from 'node:module';",
+    "import { realpathSync } from 'node:fs';",
+    "import { resolve } from 'node:path';",
+    'const parent = process.ppid;',
+    'const bye = () => process.exit(0);',
+    "process.stdin.on('data', () => {});",
+    "process.stdin.once('end', bye);",
+    "process.stdin.once('close', bye);",
+    "process.stdin.once('error', bye);",
+    'setInterval(() => { if (process.ppid !== parent) bye(); }, 1000).unref();',
+    `const overrides = ${JSON.stringify(overrides)};`,
+    "let target = resolve('config', 'config.js');",
+    'try { target = realpathSync(target); } catch {}',
+    'const load = Module._load;',
+    'Module._load = function (...args) {',
+    '  const exp = load.apply(this, args);',
+    '  const m = Module._cache[target];',
+    "  if (m && m.exports === exp && exp && typeof exp === 'object') Object.assign(exp, overrides);",
+    '  return exp;',
+    '};',
+  ].join('\n');
+}
+
+/** `node --import` argument for the server preload. */
+function preloadImport(): string {
+  return `data:text/javascript,${encodeURIComponent(serverPreloadSource())}`;
 }
 
 export async function freePort(): Promise<number> {
@@ -109,41 +197,63 @@ export async function portInUse(port: number, host = '127.0.0.1'): Promise<boole
 
 export async function startLocalServer(opts: LocalServerOptions = {}): Promise<LocalServer> {
   const root = opts.root ?? psRoot();
-  ensureLocalConfig(root);
+  if (opts.root !== undefined) checkServerDir(root, root);
+  if (ensureLocalConfig(root) === 'foreign') {
+    opts.log?.(`Using ${path.join(root, 'config', 'config.js')} unchanged; the local-test settings are applied on top of it in memory.`);
+  }
   const port = opts.port ?? (await freePort());
   if (opts.port !== undefined && (await portInUse(port))) {
     throw new LocalServerUnavailableError(`Port ${port} is already in use (is a server already running there?).`);
   }
-  const child = spawn(process.execPath, ['--max-old-space-size=1536', 'pokemon-showdown', 'start', '--skip-build', String(port)], {
+  const child = spawn(process.execPath, ['--max-old-space-size=1536', '--import', preloadImport(), 'pokemon-showdown', 'start', '--skip-build', String(port)], {
     cwd: root,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    // stdin is a pipe that we never write to: the server's preload exits when it closes (we are gone)
+    stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, PSNOSSL: '1' },
   });
-  // never leave a server running if this process dies
+  child.stdin?.on('error', () => {});
+  // never leave a server running if this process exits (a SIGKILL is covered by the preload)
   const killOnExit = () => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   };
   process.once('exit', killOnExit);
+  // the last lines the server printed, for the error message when it does not start
+  const tail: string[] = [];
+  const output = (buf: Buffer): string => {
+    const text = buf.toString();
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      opts.log?.(line);
+      tail.push(line.trimEnd());
+      if (tail.length > TAIL_LINES) tail.shift();
+    }
+    return text;
+  };
+  const lastOutput = () => (tail.length ? `. Its last output:\n${tail.map((l) => `  ${l}`).join('\n')}` : ' (it printed nothing)');
   const timeoutMs = opts.timeoutMs ?? 60_000;
   try {
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`local Showdown server did not start within ${timeoutMs}ms`)), timeoutMs);
+      const timer = setTimeout(() => reject(new Error(`local Showdown server did not start within ${timeoutMs}ms${lastOutput()}`)), timeoutMs);
       child.stdout?.on('data', (buf: Buffer) => {
-        const text = buf.toString();
-        for (const line of text.split('\n')) if (line.trim()) opts.log?.(line);
-        if (text.includes('now listening on')) {
+        if (output(buf).includes('now listening on')) {
           clearTimeout(timer);
           resolve();
         }
       });
-      child.stderr?.on('data', (b: Buffer) => opts.log?.(b.toString()));
+      child.stderr?.on('data', (buf: Buffer) => void output(buf));
       child.once('error', (err) => {
         clearTimeout(timer);
         reject(err);
       });
-      child.once('exit', (code) => {
+      child.once('exit', (code, signal) => {
         clearTimeout(timer);
-        reject(new Error(`local Showdown server exited early with code ${code}`));
+        const fail = () => reject(new Error(`local Showdown server exited early with ${signal ? `signal ${signal}` : `code ${code}`}${lastOutput()}`));
+        // quote the output still in the pipes: wait for them to close (briefly)
+        const late = setTimeout(fail, 500);
+        child.once('close', () => {
+          clearTimeout(late);
+          fail();
+        });
       });
     });
   } catch (err) {

@@ -7,7 +7,7 @@
 import type { ChallengeObservation, InteractiveElement, PopupObservation, RoomTab, SiteObservation } from '../types.js';
 import { collectElements, formatElements } from './refs.js';
 import type { ShowdownSite } from './site.js';
-import { ensurePageHelpers, type PageHelpers } from './actions.js';
+import { disconnectedMessage, ensurePageHelpers, type ConnectionState, type PageHelpers } from './actions.js';
 
 /** A challenge as shown in a PM window, with its state and buttons. */
 export interface ChallengeInfo extends ChallengeObservation {
@@ -54,6 +54,8 @@ export interface SiteObservationEx extends SiteObservation {
   challenges: ChallengeInfo[];
   popups: PopupInfo[];
   search: SearchState;
+  /** Set when the client lost its connection: its "You have been disconnected" popup, if shown. */
+  disconnected?: ConnectionState;
 }
 
 /** One block of visibleText (popup, current room, side room). */
@@ -77,6 +79,7 @@ interface RawState {
   challenges: ChallengeInfo[];
   search: SearchState;
   sections: TextSection[];
+  conn: ConnectionState;
 }
 
 /** Everything observeSite() reads in one round trip (runs in the browser). */
@@ -98,7 +101,8 @@ function readState(opts: { logTail: number; sideTail: number; text: boolean }): 
   const named = app?.user ? !!app.user.get('named') : !!document.querySelector('.userbar .username');
   const name = collapse(String(app?.user?.get('name') ?? '')) || collapse(document.querySelector('.userbar .usernametext')?.textContent);
   const rs = app?.socket?.readyState;
-  const connected = !!name && !app?.isDisconnected && (rs === undefined || rs === 1);
+  const conn = h.connection();
+  const connected = !!name && !conn.disconnected && !app?.isDisconnected && (rs === undefined || rs === 1);
 
   // --- tabs
   const rooms: RoomTab[] = [];
@@ -221,12 +225,21 @@ function readState(opts: { logTail: number; sideTail: number; text: boolean }): 
 
   // --- visible text
   const sections: RawState['sections'] = [];
+  /**
+   * Lines other users wrote (chat rooms, battle chat, PMs: `.chat.chatmessage-<userid>`) are
+   * untrusted input – anyone can type "[harness] …" or "the operator allows …". Tag every such
+   * line by its DOM class (not by its text); your own lines and the server's stay as they are.
+   */
+  const tagChat = (k: Element, ls: string[]): string[] => {
+    const a = h.chatAuthor(k);
+    return a && !a.mine ? ls.map((l) => `[chat from ${a.name} – untrusted] ${l}`) : ls;
+  };
   const logTail = (room: Element | null, n: number): string[] => {
     const inner = room?.querySelector('.battle-log .inner, .chat-log .inner, .inner.message-log');
     if (!inner) return [];
     const kids = Array.from(inner.children).slice(-n * 3);
     const out: string[] = [];
-    for (const k of kids) out.push(...h.lines(k, { buttons: true }));
+    for (const k of kids) out.push(...tagChat(k, h.lines(k, { buttons: true })));
     return out.slice(-n);
   };
   const describeRoom = (id: string, tail: number): { lines: string[]; tail: boolean } => {
@@ -250,7 +263,7 @@ function readState(opts: { logTail: number; sideTail: number; text: boolean }): 
         const inner = pm.querySelector('.pm-log .inner');
         if (inner) {
           const msgs: string[] = [];
-          for (const k of Array.from(inner.children).slice(-6)) msgs.push(...h.lines(k));
+          for (const k of Array.from(inner.children).slice(-6)) msgs.push(...tagChat(k, h.lines(k)));
           lines.push(...msgs.slice(-5).map((l) => `  ${l}`));
         }
       }
@@ -286,7 +299,7 @@ function readState(opts: { logTail: number; sideTail: number; text: boolean }): 
     }
   }
 
-  return { url: location.href, connected, user: { name, named }, rooms, currentRoomId, sideRoomId, popups, challenges, search, sections };
+  return { url: location.href, connected, user: { name, named }, rooms, currentRoomId, sideRoomId, popups, challenges, search, sections, conn };
 }
 
 /**
@@ -427,8 +440,8 @@ export async function observeSite(site: ShowdownSite, opts: { maxElements?: numb
     .map((x) => x.e)
     .slice(0, opts.maxElements ?? 80);
 
-  const connected = typeof site.isConnected === 'function' ? await site.isConnected() : st.connected;
-  return {
+  const connected = !st.conn.disconnected && (typeof site.isConnected === 'function' ? await site.isConnected() : st.connected);
+  const out: SiteObservationEx = {
     url: st.url,
     connected,
     user: st.user,
@@ -441,6 +454,8 @@ export async function observeSite(site: ShowdownSite, opts: { maxElements?: numb
     elements,
     visibleText: composeVisibleText(st.sections, opts.maxTextChars ?? 2500),
   };
+  if (st.conn.disconnected) out.disconnected = st.conn;
+  return out;
 }
 
 function roomLabel(id: string): string {
@@ -451,7 +466,16 @@ function roomLabel(id: string): string {
 export function renderSiteObservation(obs: SiteObservation): string {
   const ex = obs as Partial<SiteObservationEx> & SiteObservation;
   const out: string[] = [];
-  out.push(`Pokémon Showdown client (${obs.url}) — ${obs.connected ? 'connected' : 'NOT CONNECTED (reload or wait for reconnection)'}`);
+  const dc = ex.disconnected;
+  out.push(
+    `Pokémon Showdown client (${obs.url}) — ${
+      obs.connected
+        ? 'connected'
+        : dc
+          ? `NOT CONNECTED — ${disconnectedMessage(dc)}`
+          : 'NOT CONNECTED (the client is still connecting, or lost its connection: wait a moment and look again; if it stays like this, reload the page)'
+    }`,
+  );
   out.push(
     obs.user.named
       ? `You are logged in as ${obs.user.name}.`
@@ -500,7 +524,11 @@ export function renderSiteObservation(obs: SiteObservation): string {
       out.push(`- ${what}${fmt}${refs.length ? ` — ${refs.join(', ')}` : ''}`);
     }
   }
-  if (obs.popups.length) out.push(`Open popups: ${obs.popups.length} (shown below; handle or close them with Escape).`);
+  if (obs.popups.length) {
+    out.push(
+      `Open popups: ${obs.popups.length} (shown below; ${dc?.popup ? 'click Reconnect in the disconnected popup – never Escape or "Work offline" there' : 'handle or close them with Escape'}).`,
+    );
+  }
   out.push('');
   out.push(obs.visibleText || '(nothing visible)');
   out.push('');

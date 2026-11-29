@@ -8,9 +8,18 @@
  *  2. The real stdio entry point (`src/cli.ts mcp --server-port …`) spawned as a child process:
  *     stdout carries only JSON-RPC, tools are listed, `look` opens the browser, and closing stdin
  *     shuts the server (and its browser) down by itself.
+ *  3. Shutdown and environment details that need no Showdown server: closing the server while the
+ *     browser is still opening does not wait for the page, the stdio server runs without Playwright's
+ *     signal handlers, SIGHUP shuts it down gracefully, and it ignores a .env in its working directory.
  */
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -18,7 +27,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SiteData } from '../../src/data/site-data.js';
 import { playHeuristicBattle } from '../../src/llm/heuristic.js';
 import { createTools } from '../../src/llm/tools.js';
-import { createMcpServer, toCallToolResult } from '../../src/mcp/server.js';
+import { NO_BROWSER_SIGNALS, createMcpServer, toCallToolResult } from '../../src/mcp/server.js';
 import { acceptChallenge, waitForBattleStart } from '../../src/site/lobby.js';
 import { silentLogger } from '../../src/util/logger.js';
 import type { BattleObservation } from '../../src/types.js';
@@ -91,6 +100,120 @@ describe('toCallToolResult', () => {
       ],
     });
     assert.deepEqual(toCallToolResult({ text: '' }), { content: [{ type: 'text', text: '(no output)' }] });
+  });
+});
+
+/** Listen on a free 127.0.0.1 port; resolves to [server, port]. */
+async function listen<S extends net.Server>(server: S): Promise<[S, number]> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return [server, (server.address() as net.AddressInfo).port];
+}
+
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+/** `--import` value for tsx that works from any working directory. */
+const TSX = import.meta.resolve('tsx');
+const CLI = path.join(ROOT, 'src', 'cli.ts');
+
+function envWithoutAccount(): Record<string, string> {
+  const e: Record<string, string> = { ...(process.env as Record<string, string>), SHOGGOTH_LOG: 'info' };
+  delete e.PS_USERNAME;
+  delete e.PS_PASSWORD;
+  return e;
+}
+
+// runs before anything else in this file has launched a browser (Playwright's handlers are per process)
+describe('MCP shutdown and environment (no Showdown server)', { timeout: 300_000 }, () => {
+  it('close() does not wait for a site that is still opening; NO_BROWSER_SIGNALS installs no Playwright handlers', { timeout: 120_000 }, async () => {
+    let requested!: () => void;
+    const gotRequest = new Promise<void>((r) => (requested = r));
+    // a "web client" that never answers: opening the site hangs in page.goto (up to 60 s)
+    const [hang, port] = await listen(http.createServer(() => requested()));
+    const before = STOP_SIGNALS.map((s) => process.listenerCount(s));
+    const mcp = await createMcpServer({
+      siteOptions: { clientUrl: `http://127.0.0.1:${port}/`, logger: silentLogger },
+      logger: silentLogger,
+      browserSignals: NO_BROWSER_SIGNALS,
+    });
+    const client = new Client({ name: 'shoggoth-close-test', version: '0.0.0' });
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    await mcp.server.connect(serverT);
+    await client.connect(clientT);
+    try {
+      const look = call(client, 'look', {}, 110_000).catch((err: Error) => ({ text: err.message, isError: true, images: [] }));
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([gotRequest, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('the browser never requested the page')), 60_000)))]);
+      clearTimeout(timer);
+      assert.deepEqual(STOP_SIGNALS.map((s) => process.listenerCount(s)), before, "the browser was launched without Playwright's signal handlers");
+      const t0 = Date.now();
+      await mcp.close();
+      const ms = Date.now() - t0;
+      assert.ok(ms < 15_000, `close() returned after ${ms} ms instead of waiting for the page to load`);
+      const r = await look;
+      assert.equal(r.isError, true);
+    } finally {
+      await client.close().catch(() => {});
+      await mcp.close();
+      hang.closeAllConnections();
+      hang.close();
+    }
+  });
+
+  it("shoggoth mcp ignores a .env in the client's working directory, and SIGHUP shuts it down gracefully", { timeout: 180_000 }, async () => {
+    const [fakeServer, fakePort] = await listen(net.createServer((s) => s.destroy())); // stands in for a running game server
+    const cwd = mkdtempSync(path.join(tmpdir(), 'shoggoth-mcp-cwd-'));
+    writeFileSync(path.join(cwd, '.env'), 'PS_USERNAME=CwdDotEnvUser\n');
+    try {
+      // 1. an unrelated project's .env (the client's cwd) is not loaded
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: ['--import', TSX, CLI, 'mcp', '--server-port', String(fakePort)],
+        cwd,
+        env: envWithoutAccount(),
+        stderr: 'pipe',
+      });
+      let stderr1 = '';
+      transport.stderr?.on('data', (d: Buffer) => (stderr1 += d.toString()));
+      const client = new Client({ name: 'shoggoth-env-test', version: '0.0.0' });
+      await client.connect(transport);
+      try {
+        const st = await call(client, 'status');
+        assert.match(st.text, /Configured account: none/, `${st.text}\n${stderr1}`);
+        assert.ok(!st.text.includes('CwdDotEnvUser'));
+      } finally {
+        await client.close();
+      }
+
+      // 2. SIGHUP (e.g. the terminal it was started from went away) is a graceful shutdown, not a crash
+      const child = spawn(process.execPath, ['--import', TSX, CLI, 'mcp', '--server-port', String(fakePort)], {
+        cwd,
+        env: envWithoutAccount(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      const ready = new Promise<void>((resolve, reject) => {
+        child.stderr.on('data', (d: Buffer) => {
+          stderr += d.toString();
+          if (/MCP server ready/.test(stderr)) resolve();
+        });
+        child.once('exit', (code, sig) => reject(new Error(`exited before it was ready (${code ?? sig}): ${stderr}`)));
+      });
+      const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => child.once('exit', (code, sig) => resolve([code, sig])));
+      try {
+        await ready;
+        child.kill('SIGHUP');
+        let timer: NodeJS.Timeout | undefined;
+        const [code, sig] = await Promise.race([exited, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`still running after SIGHUP: ${stderr}`)), 30_000)))]);
+        clearTimeout(timer);
+        assert.equal(sig, null, `killed by ${sig} instead of shutting down: ${stderr}`);
+        assert.equal(code, 0, stderr);
+        assert.match(stderr, /MCP server shutting down/);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    } finally {
+      fakeServer.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
 

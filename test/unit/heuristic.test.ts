@@ -6,8 +6,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { toID } from '../../src/config.js';
-import type { DexMoveData, DexSpeciesData, SiteData, StatId, TypeChartData } from '../../src/data/site-data.js';
-import { decideHeuristic, fallbackDecision } from '../../src/llm/heuristic.js';
+import { DexNotFoundError, type DexMoveData, type DexSpeciesData, type SiteData, type StatId, type TypeChartData } from '../../src/data/site-data.js';
+import { decideHeuristic, fallbackDecision, learnOwnSpecies, speciesFromTooltip, withOwnSpecies } from '../../src/llm/heuristic.js';
 import type { BattleObservation, ControlsState, GimmickToggleView, MoveButtonView, SwitchButtonView, TeamIconView } from '../../src/types.js';
 
 const chart = JSON.parse(readFileSync(new URL('../fixtures/data/typechart-gen9.json', import.meta.url), 'utf8')) as TypeChartData;
@@ -50,6 +50,11 @@ const SPECIES: Record<string, DexSpeciesData> = Object.fromEntries(
     sp('Azumarill', ['Water', 'Fairy'], [100, 50, 80, 60, 80, 50], ['Thick Fat', 'Huge Power', 'Sap Sipper'], 28),
     sp('Weavile', ['Dark', 'Ice'], [70, 120, 65, 45, 85, 125], ['Pressure', 'Pickpocket'], 34),
     sp('Blissey', ['Normal'], [255, 10, 10, 75, 135, 55], ['Natural Cure', 'Serene Grace', 'Healer'], 47),
+    sp('Piloswine', ['Ice', 'Ground'], [100, 100, 80, 60, 60, 50], ['Oblivious', 'Snow Cloak', 'Thick Fat'], 55.8),
+    sp('Gholdengo', ['Steel', 'Ghost'], [87, 60, 95, 133, 91, 84], ['Good as Gold'], 30),
+    sp('Rotom', ['Electric', 'Ghost'], [50, 50, 77, 95, 77, 91], ['Levitate'], 0.3),
+    sp('Ninetales', ['Fire'], [73, 76, 75, 81, 100, 100], ['Flash Fire', 'Drought'], 19.9),
+    sp('Ninetales-Alola', ['Ice', 'Fairy'], [73, 67, 75, 81, 100, 109], ['Snow Cloak', 'Snow Warning'], 19.9),
   ].map((d) => [toID(d.name), d]),
 );
 
@@ -72,19 +77,23 @@ const MOVES: Record<string, DexMoveData> = Object.fromEntries(
     mv('Hydro Pump', 'Water', 'Special', 110, 80),
     mv('Ice Beam', 'Ice', 'Special', 90, 100),
     mv('Rest', 'Psychic', 'Status', 0, true, { target: 'self', flags: { heal: 1 }, shortDesc: 'User sleeps 2 turns and restores HP and status.' }),
+    mv('Substitute', 'Normal', 'Status', 0, true, { target: 'self', shortDesc: 'User takes 1/4 its max HP to put in a substitute.' }),
   ].map((d) => [toID(d.name), d]),
 );
 
-function stubData(opts: { failAll?: boolean } = {}): SiteData {
-  const calls = { entry: 0 };
+function stubData(opts: { failAll?: boolean; failOnce?: string[] } = {}): SiteData {
+  const calls = { entry: 0, byName: {} as Record<string, number> };
+  const failOnce = new Set(opts.failOnce ?? []);
   const data = {
     calls,
     async entry(kind: string, name: string) {
       calls.entry++;
+      calls.byName[toID(name)] = (calls.byName[toID(name)] ?? 0) + 1;
       if (opts.failAll) throw new Error('dex unavailable');
+      if (failOnce.delete(toID(name))) throw new Error("Reading the client's data failed: Execution context was destroyed");
       const table = kind === 'pokemon' ? SPECIES : kind === 'move' ? MOVES : {};
       const d = (table as Record<string, unknown>)[toID(name)];
-      if (!d) throw new Error(`Unknown ${kind} '${name}'`);
+      if (!d) throw new DexNotFoundError(`Unknown ${kind} '${name}'`);
       return d;
     },
     async typeChart() {
@@ -102,6 +111,10 @@ function stubData(opts: { failAll?: boolean } = {}): SiteData {
 interface ObsSpec {
   state?: ControlsState;
   me?: string;
+  /** Doubles: your other active Pokémon (slot 2). */
+  ally?: { name: string; hp?: number };
+  /** Your team entries (default none). */
+  team?: Array<TeamIconView & { species?: string }>;
   meHp?: number;
   meEffects?: string[];
   meStatus?: string;
@@ -110,7 +123,7 @@ interface ObsSpec {
   foeStatus?: string;
   foeEffects?: string[];
   moves?: Array<string | { name: string; disabled?: boolean }>;
-  switches?: Array<{ name: string; hp?: number; fainted?: boolean; active?: boolean; disabled?: boolean }>;
+  switches?: Array<{ name: string; hp?: number; fainted?: boolean; active?: boolean; disabled?: boolean; ref?: string }>;
   gimmicks?: GimmickToggleView[];
   foeTeam?: TeamIconView[];
   ended?: boolean;
@@ -128,7 +141,7 @@ function buildObs(o: ObsSpec): BattleObservation {
     return { ref: `e${++refN}`, name, type: d?.type, pp: 'PP 10/10', disabled: typeof m === 'string' ? false : !!m.disabled, index: i + 1 } as MoveButtonView;
   });
   const switches: SwitchButtonView[] = (o.switches ?? []).map((s) => ({
-    ref: `e${++refN}`,
+    ref: s.ref ?? `e${++refN}`,
     name: s.name,
     hpPercent: s.fainted ? undefined : (s.hp ?? 100),
     disabled: !!(s.disabled || s.fainted || s.active),
@@ -144,8 +157,11 @@ function buildObs(o: ObsSpec): BattleObservation {
     turn: 3,
     you: {
       player: 'A',
-      active: o.me ? [{ name: o.me, hpPercent: o.meHp ?? 100, status: o.meStatus, effects: o.meEffects ?? [] }] : [null],
-      team: [],
+      active: [
+        o.me ? { name: o.me, hpPercent: o.meHp ?? 100, status: o.meStatus, effects: o.meEffects ?? [] } : null,
+        ...(o.ally ? [{ name: o.ally.name, hpPercent: o.ally.hp ?? 100, effects: [] }] : []),
+      ],
+      team: o.team ?? [],
       sideConditions: [],
     },
     opponent: {
@@ -323,10 +339,11 @@ describe('heuristic: switching and team preview', () => {
     assert.equal(d?.choice, 'Skarmory', d?.reason);
   });
 
-  it('doubles: picks the target the move hurts most', async () => {
+  it('doubles: picks the target the move hurts most (by foe slot)', async () => {
     const d = await decideHeuristic(buildObs({ me: 'Pikachu', foe: ['Garchomp', 'Gyarados'], moves: ['Thunderbolt', 'Quick Attack'] }), stubData());
     assert.equal(d?.choice, 'Thunderbolt');
-    assert.equal(d?.target, 'Gyarados');
+    assert.equal(d?.target, '2');
+    assert.equal(d?.targetName, 'Gyarados');
   });
 });
 
@@ -362,5 +379,123 @@ describe('heuristic: odd states never throw', () => {
     assert.deepEqual([sw?.action, sw?.choice], ['switch', '2']);
     assert.equal(fallbackDecision(buildObs({ state: 'team-preview', switches: [{ name: 'Gyarados' }] }))?.choice, '1');
     assert.equal(fallbackDecision(buildObs({ state: 'waiting' })), undefined);
+  });
+});
+
+describe('heuristic: review regressions', () => {
+  it('heur-1: when no move does anything it switches out (whatever the switch-in), or uses a move with some effect', async () => {
+    const moves = ['Thunderbolt', 'Volt Switch', 'Thunder Wave', 'Substitute'];
+    const team = [{ name: 'Pikachu', active: true }, { name: 'Blissey' }];
+    // every move scores 0 (Ground immunity; Substitute needs > 60% HP) and Blissey is only neutral
+    const d = await decideHeuristic(buildObs({ me: 'Pikachu', meHp: 50, foe: 'Piloswine', moves, switches: team }), stubData());
+    assert.deepEqual([d?.action, d?.choice], ['switch', 'Blissey'], d?.reason);
+    assert.match(d!.reason, /none of Pikachu's moves does anything/);
+    // trapped: a move that at least does something (Substitute) instead of an immune attack
+    const trapped = await decideHeuristic(
+      buildObs({ me: 'Pikachu', meHp: 50, foe: 'Piloswine', moves, switches: team.map((s) => ({ ...s, disabled: true })) }),
+      stubData(),
+    );
+    assert.deepEqual([trapped?.action, trapped?.choice], ['move', 'Substitute'], trapped?.reason);
+    // Choice-locked into an immune move, only a neutral teammate below 90% HP: still switch
+    const locked = await decideHeuristic(
+      buildObs({
+        me: 'Pikachu',
+        foe: 'Garchomp',
+        moves: ['Thunderbolt', { name: 'Volt Switch', disabled: true }, { name: 'Quick Attack', disabled: true }],
+        switches: [{ name: 'Pikachu', active: true }, { name: 'Blissey', hp: 80 }],
+      }),
+      stubData(),
+    );
+    assert.deepEqual([locked?.action, locked?.choice], ['switch', 'Blissey'], locked?.reason);
+    // at 25% HP or less too
+    const low = await decideHeuristic(buildObs({ me: 'Pikachu', meHp: 20, foe: 'Garchomp', moves: ['Thunderbolt', 'Volt Switch'], switches: TEAM }), stubData());
+    assert.equal(low?.action, 'switch', low?.reason);
+  });
+
+  it('heur-2: doubles status moves are judged per foe and aimed at that foe by slot', async () => {
+    // Thunder Wave is fine on Gyarados (slot 1) but not on Garchomp (slot 2, Ground)
+    const a = await decideHeuristic(buildObs({ me: 'Pikachu', foe: ['Gyarados', 'Garchomp'], moves: ['Quick Attack', 'Thunder Wave'] }), stubData());
+    assert.deepEqual([a?.choice, a?.target, a?.targetName], ['Thunder Wave', '1', 'Gyarados'], a?.reason);
+    const b = await decideHeuristic(buildObs({ me: 'Pikachu', foe: ['Garchomp', 'Gyarados'], moves: ['Quick Attack', 'Thunder Wave'] }), stubData());
+    assert.deepEqual([b?.choice, b?.target, b?.targetName], ['Thunder Wave', '2', 'Gyarados'], b?.reason);
+  });
+
+  it('heur-3: formes from your team entries (species) and from switch-button tooltips are used', async () => {
+    // random battles call Rotom-Wash "Rotom": with the species known, Hydro Pump gets STAB
+    const rotom = buildObs({ me: 'Rotom', foe: 'Garchomp', moves: ['Hydro Pump', 'Thunderbolt'], team: [{ name: 'Rotom', state: 'active', species: 'Rotom-Wash' }] });
+    const d = await decideHeuristic(rotom, stubData());
+    assert.equal(d?.choice, 'Hydro Pump');
+    assert.match(d!.reason, /Water STAB/, d?.reason);
+
+    assert.equal(speciesFromTooltip('Rotom (Rotom-Wash) Level 86\nElectric Water (Tera Water)\nHP: 100.0% (231/231)'), 'Rotom-Wash');
+    assert.equal(speciesFromTooltip('Sableye Male Level 88\nDark Ghost (Tera Steel)\nHP: 100.0% (231/231)'), 'Sableye');
+    assert.equal(speciesFromTooltip('Ninetales (Ninetales-Alola) Female\nIce Fairy\nHP: 100.0% (281/281)'), 'Ninetales-Alola');
+    assert.equal(speciesFromTooltip('Thunderbolt\nElectric Special\nBase power: 90'), undefined);
+
+    // the bench: Ninetales-Alola (Ice/Fairy) walls Garchomp, base Ninetales (Fire) does not
+    const forced = buildObs({ state: 'switch', foe: 'Garchomp', switches: [{ name: 'Gyarados', ref: 'e501' }, { name: 'Ninetales', ref: 'e502' }, { name: 'Pikachu', fainted: true, ref: 'e503' }] });
+    assert.equal((await decideHeuristic(forced, stubData()))?.choice, 'Gyarados');
+    const hovered: string[] = [];
+    const tips: Record<string, string> = {
+      e501: 'Gyarados Male Level 80\nWater Flying\nHP: 100.0% (300/300)',
+      e502: 'Ninetales (Ninetales-Alola) Female Level 85\nIce Fairy\nHP: 100.0% (260/260)',
+    };
+    const known = new Map<string, string | null>();
+    await learnOwnSpecies(known, forced, async (ref) => {
+      hovered.push(ref);
+      return tips[ref]!;
+    });
+    assert.deepEqual(hovered, ['e501', 'e502'], 'fainted Pokémon are not hovered');
+    assert.deepEqual([...known], [['gyarados', 'Gyarados'], ['ninetales', 'Ninetales-Alola']]);
+    await learnOwnSpecies(known, forced, async () => assert.fail('known names are not hovered again'));
+    const d2 = await decideHeuristic(withOwnSpecies(forced, known), stubData());
+    assert.equal(d2?.choice, 'Ninetales', d2?.reason);
+    // a failed hover is remembered (not retried every turn) and changes nothing
+    const failed = new Map<string, string | null>();
+    await learnOwnSpecies(failed, forced, async () => {
+      throw new Error('No tooltip appeared');
+    });
+    assert.deepEqual([...failed.values()], [null, null]);
+    assert.equal(withOwnSpecies(forced, failed), forced);
+  });
+
+  it('heur-4: status moves respect blocking abilities and Substitutes', async () => {
+    const trapped = [{ name: 'Pikachu', active: true }, { name: 'Gyarados', disabled: true }];
+    // Good as Gold: Thunder Wave can never land
+    const gold = await decideHeuristic(buildObs({ me: 'Pikachu', foe: 'Gholdengo', moves: ['Thunder Wave', 'Iron Tail'], switches: trapped }), stubData());
+    assert.equal(gold?.choice, 'Iron Tail', gold?.reason);
+    // the foe is behind a Substitute
+    const sub = await decideHeuristic(buildObs({ me: 'Pikachu', foe: 'Skarmory', foeEffects: ['Substitute'], moves: ['Thunder Wave', 'Iron Tail'], switches: trapped }), stubData());
+    assert.equal(sub?.choice, 'Iron Tail', sub?.reason);
+    const noSub = await decideHeuristic(buildObs({ me: 'Pikachu', foe: 'Skarmory', moves: ['Thunder Wave', 'Iron Tail'], switches: trapped }), stubData());
+    assert.equal(noSub?.choice, 'Thunder Wave', noSub?.reason);
+    // already behind our own Substitute
+    const own = await decideHeuristic(buildObs({ me: 'Pikachu', meEffects: ['Substitute'], foe: 'Skarmory', moves: ['Substitute', 'Quick Attack'], switches: trapped }), stubData());
+    assert.equal(own?.choice, 'Quick Attack', own?.reason);
+  });
+
+  it('heur-5: doubles spread moves that hit the partner count the damage to it', async () => {
+    const base = { me: 'Garchomp', foe: ['Pikachu', 'Rotom-Wash'], moves: ['Earthquake', 'Dragon Claw'] };
+    const hurt = await decideHeuristic(buildObs({ ...base, ally: { name: 'Blissey', hp: 30 } }), stubData());
+    assert.equal(hurt?.choice, 'Dragon Claw', hurt?.reason);
+    assert.deepEqual([hurt?.target, hurt?.targetName], ['1', 'Pikachu']);
+    // a partner immune to Ground is not hurt by Earthquake
+    const flying = await decideHeuristic(buildObs({ ...base, ally: { name: 'Gyarados', hp: 30 } }), stubData());
+    assert.equal(flying?.choice, 'Earthquake', flying?.reason);
+  });
+
+  it('heur-6: a transient dex failure is not cached; a definitive "not found" is', async () => {
+    const data = stubData({ failOnce: ['gyarados'] });
+    const obs = buildObs({ me: 'Pikachu', foe: 'Gyarados', moves: ['Thunderbolt', 'Quick Attack'] });
+    const first = await decideHeuristic(obs, data);
+    assert.doesNotMatch(first!.reason, /4x/, 'the first decision did not know Gyarados');
+    const second = await decideHeuristic(obs, data);
+    assert.match(second!.reason, /4x on Gyarados/, second?.reason);
+    const calls = (data as unknown as { calls: { byName: Record<string, number> } }).calls.byName;
+    assert.equal(calls.gyarados, 2);
+    const unknown = buildObs({ me: 'Pikachu', foe: 'Xyzzy', moves: ['Thunderbolt'] });
+    await decideHeuristic(unknown, data);
+    await decideHeuristic(unknown, data);
+    assert.equal(calls.xyzzy, 1, 'not-found answers are cached');
   });
 });

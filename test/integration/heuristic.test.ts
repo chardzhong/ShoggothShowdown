@@ -5,8 +5,9 @@
  */
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { SiteData } from '../../src/data/site-data.js';
-import { playHeuristicBattle, playHeuristicTurn } from '../../src/llm/heuristic.js';
+import { toID } from '../../src/config.js';
+import { SiteData, type DexSpeciesData } from '../../src/data/site-data.js';
+import { knownOwnSpecies, playHeuristicBattle, playHeuristicTurn } from '../../src/llm/heuristic.js';
 import { observeBattle, waitForTurn } from '../../src/site/battle.js';
 import type { ShowdownSite } from '../../src/site/site.js';
 import type { BattleObservation } from '../../src/types.js';
@@ -69,6 +70,18 @@ describe('heuristic vs heuristic (local server)', { timeout: 1_200_000 }, () => 
     const teras = [...decA, ...decB].filter((d) => /\+ terastallize/.test(d)).length;
     t.diagnostic(`turn ${endA.turn}; ${endA.ended.tie ? 'tie' : `${endA.ended.winner} won`}; decisions A ${decA.length}, B ${decB.length}; moves ${moves}, switches ${switches}, tera ${teras}`);
     t.diagnostic(`sample: ${decA.slice(0, 3).join(' || ').slice(0, 700)}`);
+    // Both sides read each of their Pokémon's species (forme) once from its switch-button tooltip:
+    // random battles name a Pokémon after its base species ("Rotom" for Rotom-Wash).
+    for (const [site, data, side] of [[a, dataA, 'A'], [b, dataB, 'B']] as const) {
+      const known = [...(knownOwnSpecies(site, roomId) ?? [])];
+      const learned = known.filter((e): e is [string, string] => !!e[1]);
+      assert.ok(learned.length >= 4, `${side} learned its team's species: ${JSON.stringify(known)}`);
+      for (const [id, species] of learned) {
+        const entry = (await data.entry('pokemon', species, null)) as DexSpeciesData;
+        assert.equal(toID(entry.baseSpecies), id, `${side}: ${species} is a forme of the Pokémon named ${id}`);
+      }
+      t.diagnostic(`${side} species: ${learned.map(([id, sp]) => (toID(sp) === id ? sp : `${id}=${sp}`)).join(', ')}`);
+    }
   });
 
   it('plays a gen9randomdoublesbattle to completion with zero choice errors', { timeout: 600_000 }, async (t) => {

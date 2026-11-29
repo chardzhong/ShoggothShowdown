@@ -13,19 +13,35 @@ import { launchBrowser, installEvalShim, resolveSiteOptions, type ShowdownSite }
 import { silentLogger } from '../../src/util/logger.js';
 import { BROWSER_MEMBERS, HALT_TEXT, browserToolsetDefinition } from '../../src/browser/toolset.js';
 import { createTools } from '../../src/llm/tools.js';
-import { SYSTEM_PROMPT, goalMessage } from '../../src/llm/prompt.js';
+import { SYSTEM_PROMPT, SYSTEM_PROMPT_GENERIC, goalMessage, systemPromptFor } from '../../src/llm/prompt.js';
 import { defineTool, type AgentEvent, type ShoggothTool } from '../../src/llm/tool-types.js';
 import {
   AGENT_BETAS,
   ClaudeAgent,
   CONTEXT_EDIT,
+  GOAL_IMPOSSIBLE,
+  INTERRUPTED_PROGRESS_TEXT,
+  MAX_CONSECUTIVE_NUDGES,
   MAX_TOKENS_NOTE,
   MAX_TOKENS_TOOL_TEXT,
+  PRICING,
+  THINKING_UPDATES_BETA,
   TimerSafetyNet,
+  UNKNOWN_MODEL_PRICING,
+  battleInProgressNudge,
   estimateCostUsd,
+  gamesUnfinishedNudge,
+  isKnownModel,
+  normalizeModelId,
+  pricingFor,
   redactInput,
+  responseCost,
+  staleActionText,
+  staleFallbacksFor,
+  thinkingDisplayFor,
   timerFallbackNeeded,
   timerFallbackNote,
+  type BattleProbe,
   type ClaudeAgentOptions,
   type ObservedBattle,
 } from '../../src/llm/agent.js';
@@ -206,11 +222,12 @@ describe('request shape', () => {
     const r = fake.requests[0]!.params;
     assert.equal(r.model, 'claude-opus-5-5');
     assert.equal(r.max_tokens, 16000);
-    assert.deepEqual(r.betas, ['server-side-fallback-2026-07-01', 'context-management-2025-06-27']);
-    assert.deepEqual(r.betas, [...AGENT_BETAS]);
+    // display 'updates' (with its beta) returns Opus 5.5's between-tool progress notes; reasoning stays hidden
+    assert.deepEqual(r.betas, ['server-side-fallback-2026-07-01', 'context-management-2025-06-27', 'thinking-display-updates-2026-08-18']);
+    assert.deepEqual(r.betas, [...AGENT_BETAS, THINKING_UPDATES_BETA]);
     assert.equal(r.fallbacks, 'default');
     assert.deepEqual(r.output_config, { effort: 'medium' });
-    assert.deepEqual(r.thinking, { type: 'adaptive', display: 'omitted' });
+    assert.deepEqual(r.thinking, { type: 'adaptive', display: 'updates' });
     assert.deepEqual(r.cache_control, { type: 'ephemeral' });
     assert.equal(r.tool_choice, undefined, 'no forced tool_choice');
     assert.deepEqual(r.context_management, {
@@ -294,6 +311,8 @@ describe('request shape', () => {
     assert.deepEqual(r.output_config, { effort: 'high' });
     assert.equal(r.max_tokens, 9000);
     assert.deepEqual(r.thinking, { type: 'adaptive', display: 'summarized' });
+    assert.deepEqual(r.betas, [...AGENT_BETAS], 'no display-updates beta without display updates');
+    assert.equal(r.system, SYSTEM_PROMPT_GENERIC, 'the page-tools prompt variant when the browser toolset is off');
     const names = (r.tools ?? []).map((t) => (t as { name?: string; type?: string }).name ?? (t as { type: string }).type);
     assert.ok(names.includes('look'));
     assert.ok(!names.includes('browser_toolset_20260801'));
@@ -327,7 +346,13 @@ describe('history', () => {
     assert.equal(res.stopReason, 'end_turn');
     assert.equal(res.finalText, 'Finished: nothing else to do.');
     assert.ok(events.some((e) => e.type === 'warning' && /claude-opus-5-5 declined; claude-opus-5 continued/.test(e.message)), 'fallback hops are reported');
-    assert.deepEqual(events.filter((e) => e.type === 'thinking').map((e) => (e.type === 'thinking' ? e.text : '')), ['Let me look at the page first.', 'Done.'], 'empty thinking blocks are not reported');
+    // under display 'updates' a non-empty thinking block is a progress note: reported as commentary
+    assert.deepEqual(
+      events.filter((e) => e.type === 'text' && e.progress).map((e) => (e.type === 'text' ? e.text : '')),
+      ['Let me look at the page first.', 'Done.'],
+      'empty thinking blocks are not reported',
+    );
+    assert.ok(!events.some((e) => e.type === 'thinking'));
     assert.equal(res.steps, 3);
     const reqs = fake.requests.map((r) => r.params);
     for (let i = 0; i + 1 < reqs.length; i++) {
@@ -732,5 +757,360 @@ describe('timer safety net', () => {
     const lines = note.text.split('\n');
     assert.ok(lines.length >= 1);
     for (const l of lines) assert.equal(l, timerFallbackNote('battle-gen9randombattle-9', 'Thunderbolt'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review regressions
+// ---------------------------------------------------------------------------
+
+const chooseMoveDouble = defineTool({
+  name: 'choose_move',
+  kind: 'showdown',
+  description: 'Test double for choose_move.',
+  schema: z.object({ move: z.number(), room: z.string().optional() }),
+  run: async (_ctx, i) => {
+    calls.push(`choose:${i.move}${i.room ? `@${i.room}` : ''}`);
+    return { text: `chose ${i.move}` };
+  },
+});
+
+describe('a timer fallback makes the plan being generated stale (agent-2)', () => {
+  it('does not run the battle/page actions of the response generated while the net chose; read-only calls and other rooms still run', async () => {
+    calls.length = 0;
+    const room = 'battle-gen9randombattle-7';
+    let fired = 0;
+    const net = new TimerSafetyNet({
+      site,
+      data: {} as never,
+      thresholdSeconds: 20,
+      intervalMs: 20,
+      logger: silentLogger,
+      rooms: async () => [room],
+      // only the first poll finds our decision with the timer nearly out
+      observe: async () => obsStub({ secondsLeft: fired ? 60 : 10, turn: 7 }),
+      fallback: async () => {
+        fired++;
+        return 'Tackle';
+      },
+    });
+    const fake = new FakeAnthropic([
+      {
+        delayMs: 150,
+        content: [
+          thinking('Earthquake is the play for turn 7.'),
+          toolUse('choose_move', { move: 1 }, 'c1'),
+          browserUse('left_click', { target: { type: 'coordinate', coordinate: [10, 10] } }, 'c2'),
+          toolUse('echo', { text: 'fresh' }, 'c3'),
+          toolUse('choose_move', { move: 2, room: 'battle-gen9randombattle-8' }, 'c4'),
+        ],
+      },
+      { content: [toolUse('choose_move', { move: 3 }, 'c5')] },
+      done(),
+    ]);
+    const { agent, events } = makeAgent(fake, { tools: [...TOOLS, chooseMoveDouble], timerSafety: true, timerSafetyNet: net });
+    const res = await agent.run('Play.');
+    assert.equal(res.stopReason, 'end_turn');
+    assert.equal(fired, 1);
+    // the stale choice and the stale click never ran; the read-only call and the other room's choice did
+    assert.deepEqual(calls, ['echo:fresh', 'choose:2@battle-gen9randombattle-8', 'choose:3']);
+    const results = lastToolResults(fake.requests[1]!.params);
+    assert.deepEqual(results.map((r) => r.tool_use_id), ['c1', 'c2', 'c3', 'c4']);
+    assert.deepEqual(results.map((r) => !!r.is_error), [true, true, false, false]);
+    const expected = staleActionText([{ roomId: room, choice: 'Tackle', turn: 7, secondsLeft: 10 }]);
+    assert.equal(resultText(results[0]!), expected);
+    assert.match(expected, /^Not executed: while you were thinking the turn timer nearly ran out, so in battle-gen9randombattle-7 the harness chose 'Tackle' for turn 7\./);
+    assert.equal(resultText(results[1]!), expected);
+    assert.equal(results[1]!.toolset_name, 'browser', 'skipped browser calls still echo toolset_name');
+    assert.equal(resultText(results[2]!), 'echo: fresh');
+    // the tool results come first, the harness note after them
+    const content = fake.requests[1]!.params.messages.at(-1)!.content as Array<{ type: string; text?: string }>;
+    assert.deepEqual(content.map((b) => b.type), ['tool_result', 'tool_result', 'tool_result', 'tool_result', 'text']);
+    assert.equal(content[4]!.text, timerFallbackNote(room, 'Tackle'));
+    // the next response was planned after Claude heard of the fallback: it runs normally
+    assert.equal(lastToolResults(fake.requests[2]!.params)[0]!.is_error, undefined);
+    assert.ok(events.some((e) => e.type === 'warning' && /Not executed \(planned before the timer fallback.*choose_move, browser\.left_click/.test(e.message)));
+  });
+
+  it('staleFallbacksFor: only actions on the page or on the fallback room are stale', () => {
+    const f = [{ roomId: 'battle-gen9ou-1', choice: 'Protect', turn: 3, secondsLeft: 9 }];
+    const stale = (name: string, input: unknown = {}, toolset?: string) => staleFallbacksFor({ name, input, toolset_name: toolset as 'browser' | undefined }, f).length > 0;
+    for (const n of ['choose_move', 'switch_pokemon', 'team_preview', 'undo_choice', 'forfeit', 'click', 'type_text', 'press_key', 'select_option']) assert.ok(stale(n), n);
+    for (const n of ['battle_state', 'wait_for_turn', 'inspect', 'dex_lookup', 'look', 'screenshot', 'timer', 'chat']) assert.ok(!stale(n), n);
+    for (const n of ['left_click', 'double_click', 'left_click_drag', 'left_mouse_down', 'type', 'key', 'hold_key', 'form_input']) assert.ok(stale(n, {}, 'browser'), `browser.${n}`);
+    for (const n of ['screenshot', 'read_page', 'find', 'get_page_text', 'zoom', 'hover', 'scroll', 'list_tabs']) assert.ok(!stale(n, {}, 'browser'), `browser.${n}`);
+    assert.ok(stale('switch_pokemon', { room: 'battle-gen9ou-1' }));
+    assert.ok(stale('switch_pokemon', { room: 'https://play.pokemonshowdown.com/battle-gen9ou-1' }));
+    assert.ok(!stale('switch_pokemon', { room: 'battle-gen9ou-2' }), 'another battle is not affected');
+    assert.deepEqual(staleFallbacksFor({ name: 'choose_move', input: {} }, []), [], 'nothing is stale without a fallback');
+  });
+});
+
+describe('conversation size (agent-3)', () => {
+  const bigTool = defineTool({
+    name: 'big',
+    kind: 'data',
+    description: 'Returns a lot of text.',
+    schema: z.object({ n: z.number() }),
+    run: async (_ctx, i) => ({ text: `result ${i.n}: ${'x'.repeat(4000)}` }),
+  });
+
+  function fixedBytes(extra: Partial<ClaudeAgentOptions>): number {
+    const a = new ClaudeAgent({ site, client: new FakeAnthropic([]), tools: [...TOOLS, bigTool], logger: silentLogger, ...extra });
+    return Buffer.byteLength(JSON.stringify(a.buildRequest([])));
+  }
+
+  it('continues in a fresh conversation from a harness summary instead of sending an oversized request (bytes)', async () => {
+    const maxRequestBytes = fixedBytes({}) + 16_000;
+    const fake = new FakeAnthropic((_req, ctx) =>
+      ctx.index < 9 ? { content: [text(`Looking at step ${ctx.index}.`), toolUse('big', { n: ctx.index })] } : done('Finished growing.'),
+    );
+    const { agent, events } = makeAgent(fake, { tools: [...TOOLS, bigTool], maxRequestBytes });
+    const res = await agent.run('Grow the conversation.');
+    assert.equal(res.stopReason, 'end_turn');
+    assert.equal(res.finalText, 'Finished growing.');
+    assert.equal(fake.requests.length, 10);
+    // no request ever exceeds the limit
+    for (const r of fake.requests) assert.ok(Buffer.byteLength(r.json) <= maxRequestBytes, `request of ${Buffer.byteLength(r.json)} bytes`);
+    // each step either appends to the conversation or starts a fresh one – earlier turns are never edited
+    const fresh: number[] = [];
+    for (let i = 0; i + 1 < fake.requests.length; i++) {
+      const prev = fake.requests[i]!.params.messages;
+      const next = fake.requests[i + 1]!.params.messages;
+      if (next.length === 1) fresh.push(i + 1);
+      else assert.equal(JSON.stringify(next.slice(0, prev.length)), JSON.stringify(prev), `request ${i + 1} appends to request ${i}`);
+    }
+    assert.ok(fresh.length >= 1, 'the run rolled over at least once');
+    // the fresh conversation starts with the goal, the run's state and the last results
+    const k = fresh[0]!;
+    const summary = (fake.requests[k]!.params.messages[0]!.content as Array<{ type: string; text?: string }>)[0]!.text!;
+    assert.match(summary, /^\[harness\] This conversation grew too large to keep resending/);
+    assert.ok(summary.includes(fake.requests[0]!.params.messages[0]!.content as string), 'the original goal message is repeated');
+    assert.match(summary, /API calls so far: \d+/);
+    assert.match(summary, /Your last message: "Looking at step \d+\."/);
+    assert.match(summary, /- big \{"n":\d+\} → result \d+: x+/);
+    assert.match(summary, new RegExp(`<tool_output name="big">\\nresult ${k - 1}: x{4000}\\n</tool_output>`), 'the last tool result is carried over in full');
+    assert.match(summary, /call wait_for_turn \(or battle_state\)/);
+    assert.ok(events.some((e) => e.type === 'warning' && /continuing in a fresh conversation from a harness summary/.test(e.message)));
+    assert.equal(agent.history[0]!.role, 'user');
+  });
+
+  it('…and when the history holds too many images (the last image is carried over)', async () => {
+    const fake = new FakeAnthropic((_req, ctx) => (ctx.index < 6 ? { content: [toolUse('snap', {})] } : done()));
+    const { agent } = makeAgent(fake, { maxRequestImages: 2 });
+    const res = await agent.run('Take pictures.');
+    assert.equal(res.stopReason, 'end_turn');
+    const images = (json: string) => json.match(/"type":"image"/g)?.length ?? 0;
+    for (const r of fake.requests) assert.ok(images(r.json) <= 2, `a request carried ${images(r.json)} images`);
+    const fresh = fake.requests.filter((r, i) => i > 0 && r.params.messages.length === 1);
+    assert.ok(fresh.length >= 1);
+    const content = fresh[0]!.params.messages[0]!.content as Array<{ type: string; text?: string; source?: { data: string } }>;
+    assert.deepEqual(content.map((b) => b.type), ['text', 'image']);
+    assert.equal(content[1]!.source!.data, PNG_1X1);
+    assert.match(content[0]!.text!, /<tool_output name="snap">\na picture\n<\/tool_output>/);
+  });
+});
+
+function battleProbe(o: { rooms: () => string[]; ended?: () => boolean; state?: string }): BattleProbe {
+  return {
+    open: async () => o.rooms(),
+    observe: async () => ({
+      ended: o.ended?.() ? { winner: 'ShogBot', youWon: true, tie: false } : null,
+      controls: { state: (o.state ?? 'move') as ObservedBattle['controls']['state'], moves: [], switches: [], gimmicks: [], targets: [], other: [] },
+    }),
+  };
+}
+
+describe('end of turn with unfinished work (agent-4)', () => {
+  const room = 'battle-gen9randombattle-42';
+
+  it('nudges Claude (at most twice in a row) while one of its battles is still in progress', async () => {
+    const fake = new FakeAnthropic([done('Waiting for the opponent.'), done('Still waiting.'), done('I will stop here.')]);
+    const { agent, events } = makeAgent(fake, { battles: battleProbe({ rooms: () => [room] }) });
+    const res = await agent.run('Play the battle.');
+    assert.equal(res.stopReason, 'end_turn');
+    assert.equal(fake.requests.length, 1 + MAX_CONSECUTIVE_NUDGES);
+    const nudge = fake.requests[1]!.params.messages.at(-1)!;
+    assert.equal(nudge.role, 'user');
+    assert.deepEqual(nudge.content, [{ type: 'text', text: battleInProgressNudge([room]) }]);
+    assert.match(battleInProgressNudge([room]), /\[harness\] The battle battle-gen9randombattle-42 is still in progress/);
+    assert.equal(events.filter((e) => e.type === 'warning' && /ended its turn but battle-gen9randombattle-42 is still in progress/.test(e.message)).length, 2);
+    assert.deepEqual(res.battles, [{ roomId: room, url: `https://play.pokemonshowdown.com/${room}` }], 'still reported as unfinished');
+  });
+
+  it('stops once the battle has ended, and the nudge budget resets after Claude acts again', async () => {
+    calls.length = 0;
+    let over = false;
+    const fake = new FakeAnthropic((_req, ctx) => {
+      if (ctx.index === 0) return done('Brb.');
+      if (ctx.index === 1) return { content: [toolUse('echo', { text: 'my move' })] };
+      if (ctx.index === 2) return done('Waiting.');
+      if (ctx.index === 3) return done('Still waiting.');
+      if (ctx.index === 4) {
+        over = true;
+        return { content: [toolUse('echo', { text: 'last move' })] };
+      }
+      return done('Won the battle.');
+    });
+    const { agent } = makeAgent(fake, { battles: battleProbe({ rooms: () => [room], ended: () => over }) });
+    const res = await agent.run('Play the battle.');
+    assert.equal(res.stopReason, 'end_turn');
+    assert.equal(fake.requests.length, 6, 'nudges after requests 0, 2 and 3 (the count restarts after a tool call); none once it ended');
+    assert.deepEqual(calls, ['echo:my move', 'echo:last move']);
+    assert.equal(res.finalText, 'Won the battle.');
+    assert.deepEqual(res.battles, [{ roomId: room, url: `https://play.pokemonshowdown.com/${room}`, result: 'ShogBot won (you won)' }]);
+  });
+
+  it('respects "Goal impossible:", and does not nudge for spectated battles or with nothing left to do', async () => {
+    const fake = new FakeAnthropic([done('Goal impossible: the opponent disconnected and the battle cannot continue.')]);
+    const { agent } = makeAgent(fake, { battles: battleProbe({ rooms: () => [room] }) });
+    await agent.run('Play the battle.');
+    assert.equal(fake.requests.length, 1);
+    assert.ok(GOAL_IMPOSSIBLE.test('**Goal impossible:** nobody accepted'));
+    assert.ok(!GOAL_IMPOSSIBLE.test('The goal is not impossible.'));
+
+    const fake2 = new FakeAnthropic([done('Watching only.')]);
+    const { agent: agent2 } = makeAgent(fake2, { battles: battleProbe({ rooms: () => [room], state: 'spectating' }) });
+    await agent2.run('Watch.');
+    assert.equal(fake2.requests.length, 1);
+
+    const fake3 = new FakeAnthropic([done()]);
+    const { agent: agent3 } = makeAgent(fake3, { battles: battleProbe({ rooms: () => [] }) });
+    await agent3.run('Nothing.', { games: 0 });
+    assert.equal(fake3.requests.length, 1);
+  });
+
+  it('nudges when fewer battles than the goal asked for are finished', async () => {
+    const r1 = 'battle-gen9randombattle-1';
+    const fake = new FakeAnthropic([
+      { content: [toolUse('battle_start', { room: r1 })] },
+      { content: [toolUse('battle_end', { room: r1, summary: 'ShogBot won' })] },
+      done('Played one battle.'),
+      done('Goal impossible: nobody else accepts challenges.'),
+    ]);
+    const { agent } = makeAgent(fake, { battles: battleProbe({ rooms: () => [] }) });
+    const res = await agent.run('Play 2 battles.', { games: 2 });
+    assert.equal(fake.requests.length, 4);
+    assert.deepEqual(lastUserTexts(fake.requests[3]!.params), [gamesUnfinishedNudge(1, 2)]);
+    assert.match(gamesUnfinishedNudge(1, 2), /1 of the 2 battles the goal asks for has been played/);
+    assert.equal(res.finalText, 'Goal impossible: nobody else accepts challenges.');
+  });
+});
+
+describe('cost estimate (agent-5)', () => {
+  it('prices current models, normalizes ids, and prices unknown models at the highest known rates', () => {
+    const m = { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const out = { inputTokens: 0, outputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    assert.equal(estimateCostUsd(m, 'claude-fable-5-2'), 8);
+    assert.equal(estimateCostUsd(out, 'claude-fable-5-2'), 40);
+    assert.equal(estimateCostUsd(m, 'claude-fable-5-1'), 10);
+    assert.equal(estimateCostUsd(out, 'claude-sonnet-5-5'), 10);
+    assert.equal(estimateCostUsd(m, 'claude-opus-5-5'), 4);
+    assert.equal(estimateCostUsd(m), 4, 'no model = the default model');
+    assert.equal(estimateCostUsd({ ...m, inputTokens: 50_000 }, 'claude-haiku-5-5'), 0.005);
+    assert.equal(estimateCostUsd({ ...m, inputTokens: 200_000 }, 'claude-haiku-5-5'), 0.1, 'the long-prompt rate card above 100K tokens');
+    assert.equal(normalizeModelId('us.anthropic.claude-opus-5-5'), 'claude-opus-5-5');
+    assert.equal(normalizeModelId('anthropic.claude-haiku-4-5-20251001-v1:0'), 'claude-haiku-4-5');
+    assert.equal(normalizeModelId('claude-opus-5-5[1m]'), 'claude-opus-5-5');
+    assert.ok(isKnownModel('claude-sonnet-4-6') && !isKnownModel('claude-future-9'));
+    assert.deepEqual(pricingFor('claude-future-9'), UNKNOWN_MODEL_PRICING);
+    for (const p of Object.values(PRICING)) {
+      for (const k of ['input', 'output', 'cacheRead', 'cacheWrite'] as const) assert.ok(UNKNOWN_MODEL_PRICING[k] >= p[k], 'never below a known rate');
+    }
+    assert.equal(estimateCostUsd(m, 'claude-future-9'), 10);
+  });
+
+  it('sums usage.iterations at each attempt\'s own rates (a declined attempt is billed too) and warns about unpriced models', async () => {
+    const it = (type: 'message' | 'fallback_message', model: string, input: number, output: number) =>
+      ({ type, model, input_tokens: input, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, cache_creation: null }) as never;
+    const usage = {
+      input_tokens: 80_000,
+      output_tokens: 1_000,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      iterations: [it('message', 'claude-opus-5-5', 80_000, 400), it('fallback_message', 'claude-opus-5', 80_000, 1_000)],
+    };
+    const expected = (80_000 * 4 + 400 * 20) / 1e6 + (80_000 * 5 + 1_000 * 25) / 1e6;
+    const fake = new FakeAnthropic([{ content: [text('Done after a fallback.')], usage, model: 'claude-opus-5' }]);
+    const { agent, events } = makeAgent(fake);
+    const res = await agent.run('Go.');
+    assert.ok(Math.abs(res.totalCostUsd - expected) < 1e-9, `${res.totalCostUsd} vs ${expected}`);
+    const u = events.find((e): e is Extract<AgentEvent, { type: 'usage' }> => e.type === 'usage')!;
+    assert.equal(u.inputTokens, 160_000);
+    assert.equal(u.outputTokens, 1_400);
+    // without iterations: the top-level counts at the response's model
+    const plain = responseCost({ input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } as never, 'claude-opus-5-5', 'claude-opus-5');
+    assert.equal(plain.costUsd, 5);
+
+    const fake2 = new FakeAnthropic([done(), done()]);
+    const { agent: agent2, events: events2 } = makeAgent(fake2, { model: 'claude-fable-9' });
+    await agent2.run('Go.');
+    const warnings = events2.filter((e) => e.type === 'warning' && /No price is known for model "claude-fable-9"/.test(e.message));
+    assert.equal(warnings.length, 1, 'warned once');
+    assert.equal(agent2.model, 'claude-fable-9');
+  });
+});
+
+describe('commentary between tool calls (agent-6)', () => {
+  it('requests display "updates" where supported and reports progress notes as Claude\'s commentary', async () => {
+    const first = [thinking('Garchomp outspeeds, so Earthquake first.', 'sig-a'), toolUse('echo', { text: 'eq' })];
+    const fake = new FakeAnthropic([
+      { content: first },
+      { content: [thinking(INTERRUPTED_PROGRESS_TEXT, 'sig-b'), thinking('', 'sig-c'), text('Won.')] },
+    ]);
+    const { agent, events } = makeAgent(fake);
+    const res = await agent.run('Play.');
+    assert.deepEqual(fake.requests[0]!.params.thinking, { type: 'adaptive', display: 'updates' });
+    assert.ok(fake.requests[0]!.params.betas?.includes(THINKING_UPDATES_BETA));
+    const texts = events.filter((e): e is Extract<AgentEvent, { type: 'text' }> => e.type === 'text');
+    assert.deepEqual(texts.map((e) => [e.text, !!e.progress]), [['Garchomp outspeeds, so Earthquake first.', true], ['Won.', false]]);
+    assert.equal(res.finalText, 'Won.', 'progress notes are not the final summary');
+    // the progress blocks still go back unchanged
+    assert.equal(JSON.stringify(fake.requests[1]!.params.messages[1]!.content), JSON.stringify(first));
+  });
+
+  it('chooses the display per model: summarized with showThinking, omitted where notes arrive as text', () => {
+    assert.equal(thinkingDisplayFor('claude-opus-5-5', false), 'updates');
+    assert.equal(thinkingDisplayFor('claude-sonnet-5-5', false), 'updates');
+    assert.equal(thinkingDisplayFor('claude-fable-5-2', false), 'updates');
+    assert.equal(thinkingDisplayFor('claude-opus-5', false), 'omitted');
+    assert.equal(thinkingDisplayFor('claude-opus-5-5', true), 'summarized');
+    const older = new ClaudeAgent({ site, client: new FakeAnthropic([]), tools: TOOLS, logger: silentLogger, model: 'claude-opus-5' });
+    const r = older.buildRequest([]);
+    assert.deepEqual(r.thinking, { type: 'adaptive', display: 'omitted' });
+    assert.deepEqual(r.betas, [...AGENT_BETAS]);
+  });
+});
+
+describe('prompt variants (agent-8)', () => {
+  const snake = (s: string) => new Set(s.match(/\b[a-z]+(?:_[a-z]+)+\b/g) ?? []);
+
+  it('without the browser toolset the frozen system prompt and goal message name only the offered page tools', async () => {
+    const fake = new FakeAnthropic([{ content: [toolUse('echo', { text: 'a' })] }, done()]);
+    const plain = new ClaudeAgent({ site, client: fake, logger: silentLogger, useBrowserToolset: false, timerSafety: false });
+    await plain.run('Look around.');
+    for (const r of fake.requests) assert.equal(r.params.system, SYSTEM_PROMPT_GENERIC, 'frozen for the configuration');
+    assert.equal(systemPromptFor({ browserToolset: false }), SYSTEM_PROMPT_GENERIC);
+    assert.equal(systemPromptFor({ browserToolset: true }), SYSTEM_PROMPT);
+    const goal = fake.requests[0]!.params.messages[0]!.content as string;
+    assert.match(goal, /Start by checking the page \(look or screenshot\)/);
+    assert.match(goal, /browser toolset is not available in this session/);
+    for (const member of ['read_page', 'get_page_text', 'left_click']) {
+      assert.ok(!SYSTEM_PROMPT_GENERIC.includes(member), `generic prompt does not name ${member}`);
+      assert.ok(!goal.includes(member), `generic goal message does not name ${member}`);
+    }
+    for (const t of ['look', 'click', 'type_text', 'press_key', 'select_option']) assert.match(SYSTEM_PROMPT_GENERIC, new RegExp(`\\b${t}\\b`));
+    const offered = new Set(plain.toolNames);
+    for (const id of snake(`${SYSTEM_PROMPT_GENERIC}\n${goal}`)) assert.ok(offered.has(id), `"${id}" is an offered tool`);
+  });
+
+  it('with the browser toolset every identifier names an offered tool or a browser member', () => {
+    const agent = new ClaudeAgent({ site, client: new FakeAnthropic([]), logger: silentLogger });
+    const goal = agent.firstMessage('Play.');
+    assert.match(goal, /Start by checking the page \(read_page or screenshot\)/);
+    const known = new Set<string>([...agent.toolNames, ...BROWSER_MEMBERS]);
+    for (const id of snake(SYSTEM_PROMPT)) assert.ok(known.has(id), `"${id}" from the system prompt is offered`);
+    // (the goal message names type_text only to say that the generic page tools are not offered)
+    for (const id of snake(goal)) assert.ok(known.has(id) || id === 'type_text', `"${id}" from the goal message`);
   });
 });

@@ -7,7 +7,7 @@
  */
 import { after, before, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { SiteData, SiteDataError } from '../../src/data/site-data.js';
+import { DexNotFoundError, SiteData, SiteDataError, type DexMoveData } from '../../src/data/site-data.js';
 import { quickLogin, startLocalSiteEnv, type LocalSiteEnv } from '../helpers/local-site.js';
 import type { ShowdownSite } from '../../src/site/site.js';
 
@@ -95,6 +95,23 @@ describe('SiteData on the real client', { timeout: 180_000 }, () => {
     const m = await data.matchup('Garchomp', 'Rotom-Wash');
     assert.match(m, /Garchomp's STAB vs Rotom-Wash: Dragon 1x, Ground 2x/);
     assert.match(m, /Levitate: immune to Ground/);
+  });
+
+  it('typeMatchup(): move type rules, status immunities and per-gen data from the real dex', async () => {
+    const twave = (await data.entry('move', 'Thunder Wave', null)) as DexMoveData;
+    assert.equal(twave.status, 'par');
+    assert.equal(((await data.entry('move', 'Will-O-Wisp', null)) as DexMoveData).status, 'brn');
+    assert.match(await data.typeMatchup('Freeze-Dry', 'Gyarados'), /vs Gyarados \(Water\/Flying\): 4x – super effective/);
+    assert.match(await data.typeMatchup('Thousand Arrows', 'Zapdos'), /vs Zapdos \(Electric\/Flying\): 2x/);
+    assert.match(await data.typeMatchup('Will-O-Wisp', 'Rapidash'), /no effect – Fire types cannot be burned/);
+    assert.match(await data.typeMatchup('Spore', 'Venusaur'), /no effect – Grass types are immune to powder/);
+    assert.match(await data.typeMatchup('Thunder Wave', 'Pikachu'), /no effect – Electric types cannot be paralyzed/);
+    // gen 5: Electric types could still be paralyzed; gen 4 Togekiss was Normal/Flying
+    assert.match(await data.typeMatchup('Thunder Wave', 'Pikachu', 5), /the type chart does not apply/);
+    assert.match(await data.typeMatchup('Dragon', 'Togekiss', 4), /^Dragon vs Togekiss \(Normal\/Flying\): 1x/);
+    assert.match(await data.typeMatchup('Dragon', 'Togekiss'), /^Dragon vs Togekiss \(Fairy\/Flying\): 0x/);
+    assert.match(await data.lookup('Gengar', 'pokemon', 4), /Abilities: Levitate/);
+    await assert.rejects(data.entry('move', 'Thunderbolz', null), (e: unknown) => e instanceof DexNotFoundError);
   });
 
   it('works while the user is logged in (data reads do not disturb the client)', async () => {

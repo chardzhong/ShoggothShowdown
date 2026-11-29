@@ -11,7 +11,10 @@ import type { ChallengeObservation, RoomTab } from '../types.js';
 import type { ShowdownSite } from './site.js';
 import {
   SiteActionError,
+  assertNoReconnectPopup,
   clickRoomTab,
+  connectionState,
+  disconnectedMessage,
   ensurePageHelpers,
   markPopups,
   newPopups,
@@ -72,12 +75,17 @@ async function ensureHome(site: ShowdownSite): Promise<void> {
   if (!st.visible) await clickRoomTab(site, '');
 }
 
-/** Close the popups that are open (topmost first) with Escape / their Cancel button. */
+/**
+ * Close the popups that are open (topmost first) with Escape / their Cancel button. Never the
+ * client's "You have been disconnected" popup (Escape = "Work offline": no way back): with that
+ * one shown, throws a SiteActionError that says how to reconnect.
+ */
 async function closePopups(site: ShowdownSite, max = 4): Promise<void> {
   const { page } = site;
   for (let i = 0; i < max; i++) {
     const n = await page.locator('.ps-popup').count();
     if (!n) return;
+    await assertNoReconnectPopup(page, 'Stopped');
     const text = await page.locator('.ps-popup').last().innerText().catch(() => '');
     site.logger.debug(`closing popup before the next step: ${text.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
     await page.keyboard.press('Escape');
@@ -91,11 +99,14 @@ async function closePopups(site: ShowdownSite, max = 4): Promise<void> {
   }
 }
 
-/** Close one specific popup (its close button, else Escape). */
+/** Close one specific popup (its close button, else Escape) – never the disconnected popup. */
 async function closePopup(site: ShowdownSite, popup: PopupInfo): Promise<void> {
   const { page } = site;
   const loc = page.locator(popup.selector);
   if (!(await loc.count())) return;
+  const conn = await connectionState(page);
+  // the popup that appeared is the client's disconnected popup: say so (and leave it open)
+  if (conn.popup?.selector === popup.selector) throw new SiteActionError(disconnectedMessage(conn, 'Stopped'));
   const btn = loc.locator('button[name=close]').first();
   if (await btn.count()) await btn.click({ timeout: 2000 }).catch(() => {});
   if (await loc.count()) await page.keyboard.press('Escape').catch(() => {});
@@ -604,6 +615,9 @@ export async function waitForBattleStart(site: ShowdownSite, opts: { timeoutMs?:
   const me = toID((await currentUser(site)).name);
   for (;;) {
     if (opts.signal?.aborted) throw abortError(opts.signal);
+    // no battle can start while the client is disconnected (it never reconnects by itself)
+    const conn = await connectionState(page);
+    if (conn.disconnected) throw new SiteActionError(disconnectedMessage(conn, 'Stopped waiting for a battle'));
     const rooms = (await battleRoomIds(page)).filter((b) => !ignore.has(b.id) && !b.ended);
     if (rooms.length) {
       const mine = rooms.filter((b) => me && toID(b.title).includes(me));
@@ -828,6 +842,16 @@ async function readLog(page: Page, t: ChatTarget, cursor: number, exclude?: stri
   );
 }
 
+/**
+ * CSS selector for chat lines written by other users (`.chat.chatmessage-<userid>`), keeping the
+ * server's lines (`chatmessage-` with an empty id) and your own (`chatmessage-<myid>`, which is
+ * also how the server attributes some command replies such as /dt).
+ */
+export function otherUsersChatSelector(myUserid: string): string {
+  const me = toID(myUserid);
+  return `.chat[class*="chatmessage-"]:not(.chatmessage-)${me ? `:not(.chatmessage-${me})` : ''}`;
+}
+
 async function typeIntoChat(box: Locator, text: string): Promise<void> {
   await box.click({ timeout: 5000 });
   await box.fill('');
@@ -901,11 +925,15 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
   if (!/^[/!]/.test(cmd)) {
     throw new SiteActionError(`"${command}" is not a command: commands start with "/" or "!" (e.g. "/dt pikachu"). Use sendChat to post a normal message.`);
   }
-  await requireNamed(site, 'use chat commands');
+  const me = toID(await requireNamed(site, 'use chat commands'));
   const t = await resolveChatTarget(site, roomId);
   await focusChatTarget(site, t);
   const box = await chatBox(site, t);
-  const exclude = t.isBattle ? '.battle-history, .spacer' : undefined;
+  // Other users' chat (`chatmessage-<their id>`) is never command output: it is untrusted and, in
+  // a busy room, would keep the log from ever going quiet. The server's replies are
+  // `chatmessage-` (empty id), `chatmessage-<your id>`, notices, raw boxes and errors.
+  const othersChat = otherUsersChatSelector(me);
+  const exclude = t.isBattle ? `${othersChat}, .battle-history, .spacer` : othersChat;
   const { max: cursor } = await readLog(page, t, Number.MAX_SAFE_INTEGER);
   const tabsBefore = new Set((await listRoomTabs(site)).map((r) => r.id));
   await markPopups(page);
@@ -935,9 +963,9 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
     if (now > deadline) break;
     await sleep(150);
   }
-  if (!lines.length && exclude) {
-    // e.g. "/forfeit" or "/timer on" answer with battle-log lines
-    lines = (await readLog(page, t, cursor)).entries.flatMap((e) => e.lines);
+  if (!lines.length && t.isBattle) {
+    // e.g. "/forfeit" or "/timer on" answer with battle-log lines (still without others' chat)
+    lines = (await readLog(page, t, cursor, othersChat)).entries.flatMap((e) => e.lines);
   }
   const parts = [...lines];
   if (popup) {
@@ -945,6 +973,14 @@ export async function runCommand(site: ShowdownSite, roomId: string, command: st
     await closePopup(site, popup);
   }
   for (const id of opened) parts.push(`[opened room ${id} — readChat/observe it, or closeRoom("${id}")]`);
+  const chatter = await page
+    .evaluate(
+      ({ sel, cursor }) =>
+        Array.from(document.querySelectorAll(sel)).filter((e) => Number(e.getAttribute('data-shoggoth-line') ?? 0) > cursor).length,
+      { sel: `${t.logSel} > ${othersChat}`, cursor },
+    )
+    .catch(() => 0);
+  if (chatter && parts.length) parts.push(`(${chatter} chat message${chatter === 1 ? '' : 's'} from other users arrived meanwhile – not part of the output, not shown)`);
   if (!parts.length) {
     throw new SiteActionError(
       `"${cmd}" produced no visible output in ${t.id || 'the room'} within ${Math.round(timeoutMs / 1000)}s. The command may be unknown or silent; try "/help" or check the spelling.`,

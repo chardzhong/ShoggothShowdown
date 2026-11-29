@@ -176,7 +176,7 @@ describe('tools: a full battle driven through the tool registry (local server)',
         assert.ok(lk.text.length < 9000, `look is compact (${lk.text.length})`);
         const shot = await call(ctxA, 'screenshot');
         assertOk(shot, 'screenshot');
-        assert.equal(shot.image?.mediaType, 'image/png');
+        assert.ok(['image/png', 'image/jpeg'].includes(shot.image?.mediaType ?? ''), `media type ${shot.image?.mediaType}`);
         assert.ok((shot.image?.data.length ?? 0) > 5000);
         const list = await call(ctxA, 'list_battles');
         assert.match(list.text, new RegExp(`${roomId} \\[current\\]`));

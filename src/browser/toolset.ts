@@ -12,14 +12,35 @@
  * after pointer/keyboard actions the executor waits briefly (≤ 300 ms) for the UI to settle;
  * read_page only lists what is rendered (Showdown keeps hidden rooms in the DOM with display:none).
  *
- * Safety: main-frame navigations are limited to an allowlist of hosts (default: pokemonshowdown.com
- * and its subdomains, smogon.com, the client's own host, and localhost when a serverOverride is in
- * use), enforced on every tab by request interception and re-checked after redirects. Tabs opened by
- * the executor or the page get the same config.js server override and ad blocking as the main tab,
- * so a new tab of the client never reaches the official game server when a local one is configured.
- * javascript_exec is off unless constructed with allowJavascript; file_upload is never offered.
+ * Safety:
+ *  - The operator's policy (ToolPolicy: ladder, chat, opponents, forfeit) is enforced on every member
+ *    that can act, with the same checks as the generic tools (src/llm/policy-guard.ts): clicks of every
+ *    kind (by ref: the element and what its click point hits; by coordinate: what is there), mouse
+ *    down/up and drags, Enter/Space on the focused element (key, hold_key, and newlines/spaces in type),
+ *    typing into chat/PM boxes and password fields, and form_input. A refusal is an ordinary error
+ *    result that explains the rule, so the halt rule applies. Without a `policy` option the defaults
+ *    apply (no ladder, no chat).
+ *  - Main-frame navigations are limited to an allowlist of hosts (default: pokemonshowdown.com and its
+ *    subdomains, smogon.com, the client's own host, and localhost when a serverOverride is in use).
+ *    Request interception refuses the first URL of a navigation; because route handlers do not see
+ *    redirect hops, every committed main-frame navigation is checked as well (framenavigated, and
+ *    after each member): a tab that ends up off the allowlist is reset to about:blank, and members
+ *    other than navigate refuse to act on such a tab.
+ *  - Tabs opened by the executor or the page get the same config.js server override and ad blocking as
+ *    the main tab, so a new tab of the client never reaches the official game server when a local one
+ *    is configured.
+ *  - javascript_exec is off unless constructed with allowJavascript (it can do anything, policy
+ *    included, so only enable it for trusted local experiments); file_upload is never offered.
+ *  - Element refs come from one counter for all tabs, and refs left in a page by an earlier executor
+ *    are removed when this one first reads or resolves refs there, so a ref is never silently taken
+ *    to mean a different element.
+ *  - read_page / get_page_text / find mark chat lines written by other users ("[chat from X –
+ *    untrusted]", flag "untrusted"): they are data, never instructions.
+ *  - Screenshots and zooms are JPEG (a fraction of the size of PNG; history is append-only and
+ *    every request re-sends every image). Their pixel size equals the viewport / region scale, so
+ *    coordinates read off a screenshot are viewport coordinates.
  */
-import type { ConsoleMessage, Dialog, Download, Locator, Page, Request, Route } from 'playwright';
+import type { ConsoleMessage, Dialog, Download, Frame, Locator, Page, Request, Route } from 'playwright';
 import type {
   BetaBrowserMemberName,
   BetaBrowserStateBlockParam,
@@ -33,7 +54,20 @@ import type {
 import { BLOCKED_REQUEST_PATTERN } from '../config.js';
 import { EVAL_SHIM, serverOverrideScript, type ShowdownSite } from '../site/site.js';
 import type { Logger, ServerOverride } from '../types.js';
-import { KeyNameError, chordToPlaywright, parseKeyChord, parseKeySequence, parseModifiers, type PlaywrightModifier } from './keys.js';
+import {
+  clickRefusal,
+  formInputRefusal,
+  keyRefusal,
+  probeGuard,
+  probePage,
+  typeRefusal,
+  type ActivationKey,
+  type ElementContext,
+  type GuardOptions,
+  type GuardProbeResult,
+} from '../llm/policy-guard.js';
+import { DEFAULT_POLICY, type ToolPolicy } from '../llm/tool-types.js';
+import { KeyNameError, chordToPlaywright, parseKeyChord, parseKeySequence, parseModifiers, type KeyChord, type PlaywrightModifier } from './keys.js';
 import {
   BROWSER_REF_ATTR,
   FIND_LIMIT,
@@ -90,6 +124,11 @@ export interface BrowserToolsetOptions {
   allowedHosts?: string[];
   /** Offer and run read_console / read_network (default false). */
   enableDiagnostics?: boolean;
+  /**
+   * The operator's policy, enforced on clicks, keys, typing and form inputs (merged over
+   * DEFAULT_POLICY: without it, laddering and chatting are refused).
+   */
+  policy?: Partial<ToolPolicy>;
 }
 
 /**
@@ -211,13 +250,55 @@ export function pngDimensions(png: Buffer | string): { width: number; height: nu
   return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
 }
 
+/** Width and height of a baseline or progressive JPEG (from its SOFn segment). */
+export function jpegDimensions(jpeg: Buffer | string): { width: number; height: number } {
+  const buf = typeof jpeg === 'string' ? Buffer.from(jpeg, 'base64') : jpeg;
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) throw new Error('not a JPEG');
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const marker = buf[i + 1]!;
+    if (marker === 0xff) {
+      i++;
+      continue;
+    }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    const len = buf.readUInt16BE(i + 2);
+    // SOF0-SOF15 except DHT (C4), JPG (C8) and DAC (CC)
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+    }
+    i += 2 + len;
+  }
+  throw new Error('no JPEG frame header');
+}
+
+/** Width and height of a PNG or JPEG image. */
+export function imageDimensions(data: Buffer | string): { width: number; height: number } {
+  const buf = typeof data === 'string' ? Buffer.from(data, 'base64') : data;
+  return buf[0] === 0xff && buf[1] === 0xd8 ? jpegDimensions(buf) : pngDimensions(buf);
+}
+
 export function textBlock(text: string): BetaTextBlockParam {
   return { type: 'text', text };
 }
 
-export function imageBlock(base64: string): BetaImageBlockParam {
-  return { type: 'image', source: { type: 'base64', media_type: 'image/png', data: base64 } };
+export type ImageMediaType = 'image/jpeg' | 'image/png';
+
+export function imageBlock(base64: string, mediaType: ImageMediaType = 'image/png'): BetaImageBlockParam {
+  return { type: 'image', source: { type: 'base64', media_type: mediaType, data: base64 } };
 }
+
+/** JPEG quality of screenshots (a 1280x800 battle page is ~0.1 MB instead of ~0.6 MB as PNG). */
+export const SCREENSHOT_JPEG_QUALITY = 75;
+/** JPEG quality of zooms (rendered at 2-4x device scale, where small text must stay crisp). */
+export const ZOOM_JPEG_QUALITY = 85;
 
 export function errorResult(toolUseId: string, message: string): BetaToolResultBlockParam {
   const text = message.startsWith('Error:') ? message : `Error: ${message}`;
@@ -339,6 +420,20 @@ function describeEl(d: Pick<DescribeResult, 'role' | 'name'>): string {
   return `${d.role || 'element'}${name}`;
 }
 
+/** Short description of a policy-checked element: `button "Battle!"`, `chat box`, `textarea`. */
+function describeCtx(e: ElementContext): string {
+  const what = e.chatBox ? 'chat box' : e.password ? 'password field' : e.tag === 'a' ? 'link' : e.tag;
+  const label = e.chatBox || e.textEntry ? '' : oneLine(e.label, 60);
+  return `${what}${label ? ` ${JSON.stringify(label)}` : ''}`;
+}
+
+/** The activation key a chord presses (Enter submits/activates, Space activates a focused button), if any. */
+export function chordActivation(chord: KeyChord): ActivationKey | undefined {
+  if (chord.key === 'Enter' || chord.key === 'NumpadEnter') return 'Enter';
+  if (chord.key === 'Space' || chord.key === ' ') return 'Space';
+  return undefined;
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new BrowserToolError('The action was cancelled.'));
@@ -407,12 +502,16 @@ async function evalInPage(code: string): Promise<string> {
 interface Tab {
   id: string;
   page: Page;
-  /** Next ref number for this tab: refs are never reused within a tab. */
-  nextRef: number;
   console: string[];
   consoleRead: number;
   network: string[];
   networkRead: number;
+  /** A navigate member is running in this tab (it reports a blocked redirect itself). */
+  navigating: boolean;
+  /** The off-allowlist URL the tab was last reset from (see enforceAllowlist). */
+  blockedUrl?: string;
+  /** A reset to about:blank started by the framenavigated check (awaited before the next member). */
+  reset?: Promise<unknown>;
   /** Removes the executor's listeners from the page. */
   detach: () => void;
 }
@@ -429,8 +528,18 @@ export class BrowserToolsetExecutor {
   readonly allowJavascript: boolean;
   readonly enableDiagnostics: boolean;
   readonly allowedHosts: readonly string[];
+  /** The operator's policy (DEFAULT_POLICY merged with the `policy` option). */
+  readonly policy: ToolPolicy;
+  private readonly guardOpts: GuardOptions;
 
   private readonly tabs: Tab[] = [];
+  /** Next ref number, shared by all tabs: a ref names one element in one tab, and is never reused. */
+  private nextRef = 1;
+  /**
+   * Marks the documents whose refs this executor numbered. The first snapshot or ref lookup in a
+   * document carrying another token (refs left by an earlier executor) removes those refs first.
+   */
+  private readonly refToken = `x${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   private readonly byPage = new Map<Page, Tab>();
   private activeId = '';
   private readonly mru: string[] = [];
@@ -449,6 +558,12 @@ export class BrowserToolsetExecutor {
     this.allowJavascript = !!opts.allowJavascript;
     this.enableDiagnostics = !!opts.enableDiagnostics;
     this.allowedHosts = (opts.allowedHosts ?? defaultAllowedHosts(opts.site.options)).map((h) => h.toLowerCase());
+    const policy: ToolPolicy = { ...DEFAULT_POLICY };
+    for (const [k, v] of Object.entries(opts.policy ?? {})) {
+      if (v !== undefined) (policy as unknown as Record<string, unknown>)[k] = v;
+    }
+    this.policy = policy;
+    this.guardOpts = { localServer: !!opts.site.options?.serverOverride };
     this.registerPage(this.site.page);
     for (const p of this.site.context.pages()) this.registerPage(p);
     this.site.context.on('page', this.onPage);
@@ -544,7 +659,7 @@ export class BrowserToolsetExecutor {
     const tab: Tab = {
       id: `tab-${++this.tabCounter}`,
       page,
-      nextRef: 1,
+      navigating: false,
       console: [],
       consoleRead: 0,
       network: [],
@@ -558,6 +673,12 @@ export class BrowserToolsetExecutor {
     if (!this.activeId) this.setActive(tab.id);
     page.evaluate(EVAL_SHIM).catch(() => {});
     on('close', () => this.removeTab(tab));
+    // route handlers only see the first URL of a redirect chain: check where the tab really is
+    on('framenavigated', (frame: Frame) => {
+      if (frame !== page.mainFrame() || urlAllowed(frame.url(), this.allowedHosts)) return;
+      const prev = tab.reset ?? Promise.resolve();
+      tab.reset = prev.then(() => this.enforceAllowlist(tab)).catch(() => undefined);
+    });
     on('dialog', (dialog: Dialog) => {
       const what = `A ${dialog.type()} dialog ${JSON.stringify(oneLine(dialog.message(), 200))} appeared`;
       // leaving a page is what the action asked for; anything else is dismissed (as Playwright does by default),
@@ -666,6 +787,56 @@ export class BrowserToolsetExecutor {
     return `this browser may only visit ${this.allowedHosts.join(', ')} (and their subdomains).`;
   }
 
+  /**
+   * Reset a tab whose page is off the allowlist (reached through a redirect, which request
+   * interception cannot see) to about:blank. Returns the URL it was on, or undefined when it is allowed.
+   */
+  private async enforceAllowlist(tab: Tab, quiet = false): Promise<string | undefined> {
+    if (tab.page.isClosed()) return undefined;
+    const url = tab.page.url();
+    if (urlAllowed(url, this.allowedHosts)) return undefined;
+    tab.blockedUrl = url;
+    if (!quiet && !tab.navigating) this.note(`${tab.id} ended up on ${oneLine(url, 300)}, which is not allowed (${this.hostRestriction()}); it was reset to about:blank.`);
+    await tab.page.goto('about:blank', { timeout: 10_000 }).catch(() => {});
+    return url;
+  }
+
+  /** enforceAllowlist for every open tab (after any reset the framenavigated check started). */
+  private async enforceAllowlistAll(): Promise<void> {
+    await this.pendingResets();
+    for (const tab of [...this.tabs]) await this.enforceAllowlist(tab);
+  }
+
+  /** Wait for resets the framenavigated check started, so that none lands in the middle of the next member. */
+  private async pendingResets(): Promise<void> {
+    const resets = this.tabs.map((t) => t.reset).filter((r): r is Promise<unknown> => !!r);
+    if (resets.length) await withTimeout(Promise.all(resets), 12_000, []);
+  }
+
+  // ------------------------------------------------------------------ policy
+
+  /** Throw the policy refusal (an ordinary error result) when there is one. */
+  private refuse(member: string, reason: string | undefined, what?: string): void {
+    if (reason) throw new BrowserToolError(`${member}${what ? ` on ${what}` : ''} refused: ${reason}`);
+  }
+
+  /** Check activating the control at a viewport point. */
+  private async checkPoint(page: Page, member: string, p: Point): Promise<void> {
+    const g = await probePage(page, { kind: 'point', x: p.x, y: p.y });
+    this.refuse(member, clickRefusal(this.policy, g.target, this.guardOpts), `(${p.x}, ${p.y})${g.target ? ` (${describeCtx(g.target)})` : ''}`);
+  }
+
+  /** Check pressing Enter / Space on the focused element of a page. */
+  private async checkKey(page: Page, member: string, key: ActivationKey, shown: string): Promise<GuardProbeResult> {
+    const focus = await probePage(page, { kind: 'focus' });
+    const reason = keyRefusal(this.policy, key, focus, this.guardOpts);
+    if (reason) {
+      const where = focus.target && focus.target.tag !== 'body' ? ` with ${describeCtx(focus.target)} focused` : '';
+      throw new BrowserToolError(`${member} refused: pressing ${shown}${where} is not allowed. ${reason}`);
+    }
+    return focus;
+  }
+
   private resolveTab(tabId: unknown): Tab {
     if (tabId === undefined || tabId === null || tabId === '') {
       const active = this.tabs.find((t) => t.id === this.activeId) ?? this.tabs[0];
@@ -726,6 +897,7 @@ export class BrowserToolsetExecutor {
       }
       if (!this.isEnabled(name)) throw new BrowserToolError(`${name} is not enabled in this environment.`);
       await this.ready();
+      await this.pendingResets();
       const input = asInput(block.input);
       this.logger.debug(`browser ${name}`, oneLine(JSON.stringify(input) ?? '', 300));
       const before = TAB_MEMBERS.has(name) ? '' : JSON.stringify(await this.tabEntries());
@@ -733,6 +905,8 @@ export class BrowserToolsetExecutor {
       const out = await this.dispatch(name as BetaBrowserMemberName, input, signal);
       const opened = this.call.opened;
       this.call = undefined;
+      // a click or key may have followed a redirect off the allowlist (in this tab or a new one)
+      await this.enforceAllowlistAll();
 
       let content: BetaToolResultBlockParam['content'];
       if (out.kind === 'tabs') {
@@ -782,15 +956,27 @@ export class BrowserToolsetExecutor {
     }
     const tab = this.resolveTab(input.tab_id);
     const page = tab.page;
+    if (name !== 'navigate' && name !== 'wait' && !urlAllowed(page.url(), this.allowedHosts)) {
+      const url = (await this.enforceAllowlist(tab, true)) ?? page.url();
+      throw new BrowserToolError(
+        `${tab.id} was on ${oneLine(url, 300)}, which is not allowed: ${this.hostRestriction()} It has been reset to about:blank; navigate it to an allowed page.`,
+      );
+    }
     switch (name) {
       case 'navigate':
-        return text(await this.navigate(page, input));
+        tab.navigating = true;
+        tab.blockedUrl = undefined;
+        try {
+          return text(await this.navigate(page, input, tab));
+        } finally {
+          tab.navigating = false;
+        }
       case 'screenshot': {
-        const buf = await page.screenshot({ type: 'png', scale: 'css', timeout: 15_000 });
-        return { kind: 'content', blocks: [imageBlock(buf.toString('base64'))] };
+        const buf = await page.screenshot({ type: 'jpeg', quality: SCREENSHOT_JPEG_QUALITY, scale: 'css', timeout: 15_000 });
+        return { kind: 'content', blocks: [imageBlock(buf.toString('base64'), 'image/jpeg')] };
       }
       case 'zoom':
-        return { kind: 'content', blocks: [imageBlock(await this.zoom(page, input))] };
+        return { kind: 'content', blocks: [imageBlock(await this.zoom(page, input), 'image/jpeg')] };
       case 'left_click':
       case 'right_click':
       case 'middle_click':
@@ -807,6 +993,9 @@ export class BrowserToolsetExecutor {
       case 'left_click_drag': {
         const from = await this.point(page, parseTarget(input.from, name, 'from', false));
         const to = await this.point(page, parseTarget(input.target, name, 'target', false));
+        // pressing and releasing over the same control clicks it
+        await this.checkPoint(page, name, from);
+        await this.checkPoint(page, name, to);
         await page.mouse.move(from.x, from.y);
         await page.mouse.down();
         await page.mouse.move(to.x, to.y, { steps: 12 });
@@ -816,12 +1005,14 @@ export class BrowserToolsetExecutor {
       }
       case 'left_mouse_down': {
         const p = await this.point(page, parseTarget(input.target, name, 'target', false));
+        await this.checkPoint(page, name, p);
         await page.mouse.move(p.x, p.y);
         await page.mouse.down();
         return text(`Pressed the left mouse button at (${p.x}, ${p.y}).`);
       }
       case 'left_mouse_up': {
         const p = await this.point(page, parseTarget(input.target, name, 'target', false));
+        await this.checkPoint(page, name, p);
         await page.mouse.move(p.x, p.y);
         await page.mouse.up();
         await this.settle(page);
@@ -923,16 +1114,17 @@ export class BrowserToolsetExecutor {
   private async snapshot(tab: Tab, opts: { mode: SnapshotMode; maxDepth: number; rootRef: string | null; find?: boolean }): Promise<SnapshotResult> {
     const res = (await this.probe(tab.page, {
       kind: 'snapshot',
+      claim: this.refToken,
       mode: opts.mode,
       maxDepth: opts.maxDepth,
       rootRef: opts.rootRef,
       refAttr: BROWSER_REF_ATTR,
-      nextRef: tab.nextRef,
+      nextRef: this.nextRef,
       maxItems: opts.find ? 8000 : 6000,
       refText: !!opts.find,
       hints: !!opts.find,
     })) as SnapshotResult;
-    tab.nextRef = Math.max(tab.nextRef, res.nextRef);
+    this.nextRef = Math.max(this.nextRef, res.nextRef);
     return res;
   }
 
@@ -956,7 +1148,7 @@ export class BrowserToolsetExecutor {
 
   private async resolveRef(tab: Tab, ref: string): Promise<{ locator: Locator; desc: DescribeResult }> {
     if (!/^ref_\d+$/.test(ref)) throw new BrowserToolError(`"${oneLine(ref, 60)}" is not an element reference. References look like ref_12 and come from read_page or find.`);
-    const desc = (await this.probe(tab.page, { kind: 'describe', refAttr: BROWSER_REF_ATTR, ref })) as DescribeResult;
+    const desc = (await this.probe(tab.page, { kind: 'describe', refAttr: BROWSER_REF_ATTR, ref, claim: this.refToken })) as DescribeResult;
     if (!desc.found) throw staleRef(ref);
     if (!desc.visible) {
       throw new BrowserToolError(`${ref} (${describeEl(desc)}) is not visible right now – it is hidden (e.g. in a background room, a closed popup or a collapsed section). Re-read the page to get fresh references.`);
@@ -997,7 +1189,9 @@ export class BrowserToolsetExecutor {
 
   // ------------------------------------------------------------------ members
 
-  private async navigate(page: Page, input: Input): Promise<string> {
+  private async navigate(page: Page, input: Input, tab?: Tab): Promise<string> {
+    const redirected = (url: string) =>
+      new BrowserToolError(`Navigation was redirected to ${oneLine(url, 300)}, which is not allowed: ${this.hostRestriction()} The tab was reset to about:blank.`);
     const raw = reqString(input, 'url', 'navigate');
     const keyword = raw.trim().toLowerCase();
     const beforeUrl = page.url();
@@ -1019,6 +1213,11 @@ export class BrowserToolsetExecutor {
       }
     } catch (err) {
       if (err instanceof BrowserToolError) throw err;
+      // the framenavigated check reset the tab while the navigation was being waited for
+      if (tab?.blockedUrl) {
+        await this.pendingResets();
+        throw redirected(tab.blockedUrl);
+      }
       const msg = String(err instanceof Error ? err.message : err);
       const what = target || keyword;
       if (/ERR_BLOCKED_BY_CLIENT/.test(msg)) throw new BrowserToolError(`Navigation to ${what} was blocked: ${this.hostRestriction()}`);
@@ -1026,11 +1225,13 @@ export class BrowserToolsetExecutor {
       throw new BrowserToolError(`Navigation to ${what} failed: ${oneLine(msg.split('\n')[0] ?? msg, 300)}`);
     }
     await this.settle(page);
+    await this.pendingResets();
     const finalUrl = page.url();
     if (!urlAllowed(finalUrl, this.allowedHosts)) {
       await page.goto('about:blank').catch(() => {});
-      throw new BrowserToolError(`Navigation was redirected to ${oneLine(finalUrl, 300)}, which is not allowed: ${this.hostRestriction()} The tab was reset to about:blank.`);
+      throw redirected(finalUrl);
     }
+    if (tab?.blockedUrl) throw redirected(tab.blockedUrl);
     const title = oneLine(await withTimeout(page.title().catch(() => ''), 2000, ''), 300);
     const verb = keyword === 'back' ? 'Went back to' : keyword === 'forward' ? 'Went forward to' : keyword === 'reload' ? 'Reloaded' : 'Navigated to';
     return `${verb} ${boundedUrl(finalUrl)}${title ? ` — ${title}` : ''}${status && status >= 400 ? ` (HTTP ${status})` : ''}`;
@@ -1057,7 +1258,8 @@ export class BrowserToolsetExecutor {
       try {
         const scroll = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
         const shot = (await cdp.send('Page.captureScreenshot', {
-          format: 'png',
+          format: 'jpeg',
+          quality: ZOOM_JPEG_QUALITY,
           clip: { x: x0 + scroll.x, y: y0 + scroll.y, width: w, height: h, scale },
           captureBeyondViewport: false,
           fromSurface: true,
@@ -1068,7 +1270,7 @@ export class BrowserToolsetExecutor {
       }
     } catch (err) {
       this.logger.debug('zoom: CDP capture failed, using a plain crop:', String(err));
-      const buf = await page.screenshot({ type: 'png', scale: 'css', clip: { x: x0, y: y0, width: w, height: h }, timeout: 15_000 });
+      const buf = await page.screenshot({ type: 'jpeg', quality: ZOOM_JPEG_QUALITY, scale: 'css', clip: { x: x0, y: y0, width: w, height: h }, timeout: 15_000 });
       return buf.toString('base64');
     }
   }
@@ -1090,12 +1292,21 @@ export class BrowserToolsetExecutor {
     if (target.type === 'ref') {
       const { locator, desc } = await this.resolveRef(tab, target.ref);
       if (desc.disabled) throw new BrowserToolError(`${target.ref} (${describeEl(desc)}) is disabled; clicking it does nothing right now.`);
+      // the click lands at the element's center, which may be a different (guarded) control inside it
+      await locator.scrollIntoViewIfNeeded({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
+      const g = await probeGuard(locator, { kind: 'self-hit' });
+      this.refuse(
+        member,
+        clickRefusal(this.policy, g.target, this.guardOpts) ?? clickRefusal(this.policy, g.hit, this.guardOpts),
+        `${target.ref} (${describeEl(desc)})`,
+      );
       if (clickCount === 2) await locator.dblclick({ button, modifiers, timeout: ACTION_TIMEOUT_MS });
       else await locator.click({ button, clickCount, modifiers, timeout: ACTION_TIMEOUT_MS });
       what = `element ${target.ref} (${describeEl(desc)})`;
       if (desc.dimmed) held += ' (it is shown as disabled, so the page may ignore the click)';
     } else {
       const p = await this.point(page, target);
+      await this.checkPoint(page, member, p);
       const desc = await this.describePoint(page, p);
       for (const m of modifiers) await page.keyboard.down(m);
       try {
@@ -1167,12 +1378,44 @@ export class BrowserToolsetExecutor {
     const value = reqString(input, 'text', 'type');
     if (!value) throw new BrowserToolError('type needs non-empty "text".');
     if (value.length > 20_000) throw new BrowserToolError('type: "text" is too long (max 20,000 characters).');
-    await page.keyboard.type(value);
+    const start = await probePage(page, { kind: 'focus' });
+    this.refuse('type', typeRefusal(this.policy, value, start.target, this.guardOpts), start.target ? `${describeCtx(start.target)}` : undefined);
+    await this.typeGuarded(page, value, start);
     await this.settle(page);
     const focus = (await this.probe(page, { kind: 'describe', refAttr: BROWSER_REF_ATTR, focus: true }).catch(() => null)) as DescribeResult | null;
     const n = [...value].length;
     const where = focus?.found && focus.tag !== 'body' && focus.tag !== 'html' ? ` into ${describeEl(focus)}` : ' (no text field had focus, so the keys went to the page)';
     return `Typed ${n} character${n === 1 ? '' : 's'}${where}.`;
+  }
+
+  /**
+   * keyboard.type with the policy applied: before each character that can send or activate something
+   * (a line break is Enter; a space is Space on a focused button) the focused element is checked.
+   */
+  private async typeGuarded(page: Page, value: string, start: GuardProbeResult): Promise<void> {
+    // spaces typed into a text field are just text; anywhere else they may press a focused button
+    let textFocus = !!start.target?.textEntry;
+    let typed = 0;
+    try {
+      for (const part of value.split(/([\n\r \t])/)) {
+        if (!part) continue;
+        if (part === '\n' || part === '\r') {
+          await this.checkKey(page, 'type', 'Enter', 'Enter (a line break in the text)');
+          textFocus = false; // Enter may submit, close a popup or move the focus
+        } else if (part === ' ' && !textFocus) {
+          textFocus = !!(await this.checkKey(page, 'type', 'Space', 'Space')).target?.textEntry;
+        } else if (part === '\t') {
+          textFocus = false;
+        }
+        await page.keyboard.type(part);
+        typed += [...part].length;
+      }
+    } catch (err) {
+      if (err instanceof BrowserToolError && typed > 0) {
+        throw new BrowserToolError(`${err.message} (${typed} character${typed === 1 ? ' was' : 's were'} typed before that; the rest was not.)`);
+      }
+      throw err;
+    }
   }
 
   private async key(page: Page, input: Input): Promise<string> {
@@ -1184,7 +1427,22 @@ export class BrowserToolsetExecutor {
     } catch (err) {
       throw new BrowserToolError(`key: ${(err as Error).message}`);
     }
-    for (let r = 0; r < repeat; r++) for (const c of chords) await page.keyboard.press(chordToPlaywright(c));
+    let pressed = 0;
+    try {
+      for (let r = 0; r < repeat; r++) {
+        for (const c of chords) {
+          const act = chordActivation(c);
+          if (act) await this.checkKey(page, 'key', act, chordToPlaywright(c));
+          await page.keyboard.press(chordToPlaywright(c));
+          pressed++;
+        }
+      }
+    } catch (err) {
+      if (err instanceof BrowserToolError && pressed > 0) {
+        throw new BrowserToolError(`${err.message} (${pressed} key press${pressed === 1 ? ' was' : 'es were'} made before that.)`);
+      }
+      throw err;
+    }
     await this.settle(page);
     return `Pressed ${oneLine(keys, 200)}${repeat > 1 ? ` ${repeat} times` : ''}.`;
   }
@@ -1198,6 +1456,8 @@ export class BrowserToolsetExecutor {
     } catch (err) {
       throw new BrowserToolError(`hold_key: ${(err as Error).message}`);
     }
+    const act = chordActivation(chord);
+    if (act) await this.checkKey(page, 'hold_key', act, chordToPlaywright(chord));
     const sequence = [...chord.modifiers.filter((m) => m !== chord.key), chord.key];
     const down: string[] = [];
     try {
@@ -1257,6 +1517,8 @@ export class BrowserToolsetExecutor {
     const { locator, desc } = await this.resolveRef(tab, ref);
     const label = `${ref} (${describeEl(desc)})`;
     if (desc.disabled) throw new BrowserToolError(`${label} is disabled.`);
+    const g = await probeGuard(locator, { kind: 'self' });
+    this.refuse('form_input', formInputRefusal(this.policy, g.target, String(value), this.guardOpts), label);
     let result: string;
     switch (desc.control) {
       case 'checkbox':

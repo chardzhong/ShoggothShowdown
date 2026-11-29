@@ -32,6 +32,25 @@ import { observeSite, renderSiteObservation, type ChallengeInfo } from '../site/
 import type { ShowdownSite } from '../site/site.js';
 import type { BattleObservation, Logger, ToolResult } from '../types.js';
 import {
+  CHAT_DISABLED,
+  FORFEIT_DISABLED,
+  LADDER_DISABLED,
+  PASSWORD_REFUSED,
+  activationKey,
+  chatTextRefusal,
+  clickRefusal,
+  keyRefusal,
+  opponentAllowed,
+  opponentRefusal,
+  parseCommand,
+  probeGuard,
+  probePage,
+  type ActivationKey,
+  type ElementContext,
+  type GuardOptions,
+  type ParsedCommand,
+} from './policy-guard.js';
+import {
   DEFAULT_POLICY,
   createAgentState,
   defineTool,
@@ -175,130 +194,20 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Policy
+// Policy (the checks live in policy-guard.ts, shared with the browser toolset executor)
 // ---------------------------------------------------------------------------
 
-const LADDER_DISABLED =
-  'Laddering is disabled by the operator: you may not search for random opponents (the "Battle!" button / find_battle). ' +
-  'Battle via challenges instead: challenge a user, or accept_challenge / wait_for_battle when someone challenges you.';
-const CHAT_DISABLED =
-  'Chatting is disabled by the operator: you may not send chat messages or private messages. ' +
-  'Read-only information commands such as /dt are still allowed through chat_command.';
-const FORFEIT_DISABLED = 'Forfeiting is disabled by the operator. Keep playing the battle to its end.';
-
-function opponentAllowed(policy: ToolPolicy, user: string): boolean {
-  if (!policy.allowedOpponents?.length) return true;
-  const id = toID(user);
-  return policy.allowedOpponents.some((u) => toID(u) === id);
-}
-
-function opponentRefusal(policy: ToolPolicy, user: string, verb: string): string | undefined {
-  if (opponentAllowed(policy, user)) return undefined;
-  return `You may only ${verb} these users: ${policy.allowedOpponents!.join(', ')}. "${user}" is not one of them.`;
-}
-
-/** Read-only information commands (they only show text to you; "!" would broadcast them). */
-const READ_ONLY_COMMANDS = new Set([
-  'dt', 'data', 'dex', 'pokedex', 'details', 'weakness', 'weak', 'weaknesses', 'resist', 'eff', 'effectiveness',
-  'coverage', 'cover', 'matchup', 'learn', 'learnset', 'learnall', 'learnlc', 'ds', 'dsearch', 'dexsearch', 'nds',
-  'ms', 'msearch', 'movesearch', 'nms', 'is', 'isearch', 'itemsearch', 'as', 'asearch', 'abilitysearch', 'randbats',
-  'randombattles', 'randdubs', 'randomdoublesbattle', 'randbatsodds', 'setodds', 'randbatsprobabilities',
-  'randombattlesetprobabilities', 'babyrands', 'babyrandombattle', 'randffa', 'randffats', 'freeforallrandombattle',
-  'calc', 'calculate', 'math', 'calculator', 'statcalc', 'rank', 'ladder', 'smogdex', 'analysis', 'strategy', 'tier',
-  'tiers', 'formats', 'formathelp', 'help', 'h', 'commands', 'tiershift', 'ts', 'scale', 'scalemons', 'natureswap', 'ns',
-  'crossevo', 'crossevolve', 'mixandmega', 'mnm', 'megastone', 'stone', 'orb', 'bnb', 'badnboosted', 'fuse',
-  'franticfusions', 'flip', 'flipped', 'om', 'othermetas', 'showevo', 'reevo', 'pokemove', 'whois', 'offlinewhois',
-  'regdate', 'regtime', 'groups', 'rules', 'faq', 'intro', 'introduction', 'uptime', 'servertime',
-]);
-const READ_ONLY_PATTERNS = [/^dt\d$/, /^(ds|ms|is|as)\d$/, /^learn\d$/, /^[a-z0-9]+learn$/, /^(ts|ns|scale|fuse|flip)\d$/];
-
-type CommandKind = 'readonly' | 'chat' | 'ladder' | 'forfeit' | 'challenge' | 'accept' | 'reject' | 'game' | 'other';
-
-const COMMAND_KINDS: Record<string, CommandKind> = {
-  me: 'chat', mee: 'chat', msg: 'chat', pm: 'chat', w: 'chat', whisper: 'chat', r: 'chat', reply: 'chat', dm: 'chat',
-  offlinepm: 'chat', opm: 'chat', offlinewhisper: 'chat', ofw: 'chat', invite: 'chat', inv: 'chat', invitebattle: 'chat',
-  shrug: 'chat', tableflip: 'chat', tableunflip: 'chat', announce: 'chat', wall: 'chat', declare: 'chat', status: 'chat',
-  search: 'ladder',
-  forfeit: 'forfeit', ff: 'forfeit',
-  challenge: 'challenge', chall: 'challenge',
-  accept: 'accept',
-  reject: 'reject',
-  timer: 'game', savereplay: 'game', uploadreplay: 'game', undo: 'game', choose: 'game', move: 'game', mv: 'game',
-  switch: 'game', sw: 'game', team: 'game', cancelsearch: 'game', cancelchallenge: 'game', cchall: 'game',
-  leavebattle: 'game', partbattle: 'game', join: 'game', j: 'game', leave: 'game', part: 'game', nick: 'game',
-};
+export { chatTextRefusal, clickRefusal, parseCommand, type ElementContext, type ParsedCommand } from './policy-guard.js';
 
 /** Tool to use instead of a game-changing chat command. */
 const COMMAND_TOOL: Record<string, string> = {
   forfeit: 'forfeit', ff: 'forfeit', timer: 'timer', savereplay: 'save_replay', uploadreplay: 'save_replay',
-  challenge: 'challenge', chall: 'challenge', accept: 'accept_challenge', reject: 'reject_challenge', search: 'find_battle',
+  challenge: 'challenge', chall: 'challenge', chal: 'challenge', accept: 'accept_challenge', reject: 'reject_challenge', search: 'find_battle',
   cancelsearch: 'cancel_search', cancelchallenge: 'cancel_challenge', cchall: 'cancel_challenge', undo: 'undo_choice',
   choose: 'choose_move / switch_pokemon', move: 'choose_move', mv: 'choose_move', switch: 'switch_pokemon', sw: 'switch_pokemon',
-  team: 'team_preview', leavebattle: 'leave_battle', partbattle: 'leave_battle', join: 'navigate', j: 'navigate',
+  team: 'team_preview', leavebattle: 'leave_battle', partbattle: 'leave_battle', leavegame: 'leave_battle', join: 'navigate', j: 'navigate',
   leave: 'leave_battle', part: 'leave_battle', nick: 'login',
 };
-
-export interface ParsedCommand {
-  id: string;
-  args: string;
-  /** "!cmd" shows the output to everyone in the room. */
-  broadcast: boolean;
-  kind: CommandKind;
-}
-
-/** Parse "/dt pikachu" / "!dt pikachu"; undefined for plain messages (incl. "//escaped"). */
-export function parseCommand(text: string): ParsedCommand | undefined {
-  const t = text.trim();
-  if (!/^[/!]/.test(t) || t.startsWith('//') || t.startsWith('!!')) return undefined;
-  const m = /^([/!])([a-zA-Z0-9]+)\s*(.*)$/s.exec(t);
-  if (!m) return undefined;
-  const id = m[2].toLowerCase();
-  let kind: CommandKind = COMMAND_KINDS[id] ?? 'other';
-  if (READ_ONLY_COMMANDS.has(id) || READ_ONLY_PATTERNS.some((re) => re.test(id))) kind = 'readonly';
-  return { id, args: m[3].trim(), broadcast: m[1] === '!', kind };
-}
-
-/**
- * Whether typing `text` into a chat or PM box is allowed by the policy. Returns the refusal
- * reason, or undefined when allowed.
- */
-export function chatTextRefusal(policy: ToolPolicy, text: string): string | undefined {
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    const c = parseCommand(line);
-    if (!c) {
-      if (!policy.allowChat) return CHAT_DISABLED;
-      continue;
-    }
-    if (c.broadcast && !policy.allowChat) {
-      return `"!${c.id}" would post its output to everyone in the room, which counts as chatting (disabled). Use "/${c.id}" to see the result privately.`;
-    }
-    switch (c.kind) {
-      case 'readonly':
-        break;
-      case 'chat':
-        if (!policy.allowChat) return CHAT_DISABLED;
-        break;
-      case 'ladder':
-        if (!policy.allowLadder) return LADDER_DISABLED;
-        break;
-      case 'forfeit':
-        if (!policy.allowForfeit) return FORFEIT_DISABLED;
-        break;
-      case 'challenge':
-      case 'accept': {
-        const user = c.args.split(',')[0]?.trim() ?? '';
-        if (policy.allowedOpponents?.length && !user) return `/${c.id} needs a user name here (you may only battle ${policy.allowedOpponents.join(', ')}).`;
-        const r = user ? opponentRefusal(policy, user, c.kind === 'challenge' ? 'challenge' : 'accept challenges from') : undefined;
-        if (r) return r;
-        break;
-      }
-      default:
-        break;
-    }
-  }
-  return undefined;
-}
 
 /** Why chat_command refuses a command (it only runs read-only information commands). */
 function commandRefusal(policy: ToolPolicy, c: ParsedCommand): string | undefined {
@@ -323,52 +232,40 @@ function commandRefusal(policy: ToolPolicy, c: ParsedCommand): string | undefine
 // Element context (for policy checks on generic tools)
 // ---------------------------------------------------------------------------
 
-interface ElementContext {
-  tag: string;
-  name: string;
-  type: string;
-  label: string;
-  pmUser: string | null;
-  popupText: string | null;
-  chatBox: boolean;
-  inMainMenu: boolean;
+function guardOptions(ctx: ToolContext): GuardOptions {
+  return { localServer: !!ctx.site.options.serverOverride };
 }
 
-async function elementContext(site: ShowdownSite, ref: string): Promise<ElementContext> {
+/**
+ * The element behind a ref (resolved to the control a click on it activates). With `hit`, it is
+ * scrolled into view first and the control under its center – where the click lands – is read too.
+ */
+async function elementContext(site: ShowdownSite, ref: string, opts: { hit?: boolean } = {}): Promise<{ el: ElementContext; hit: ElementContext | null }> {
   const loc = await actions.locateRef(site, ref);
-  return loc.evaluate((el) => {
-    const he = el as HTMLElement;
-    const input = el as HTMLInputElement;
-    const tag = el.tagName.toLowerCase();
-    const popup = el.closest('.ps-popup') as HTMLElement | null;
-    const pm = el.closest('.pm-window');
-    const isText = tag === 'textarea' || (tag === 'input' && !['checkbox', 'radio', 'button', 'submit', 'hidden'].includes((input.type || 'text').toLowerCase()));
-    return {
-      tag,
-      name: el.getAttribute('name') ?? '',
-      type: (input.type || '').toLowerCase(),
-      label: (he.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || input.placeholder || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-      pmUser: pm?.getAttribute('data-userid') ?? null,
-      popupText: popup ? (popup.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 300) : null,
-      chatBox: isText && !popup && !!el.closest('form.chatbox, .pm-log-add, .chat-log-add, .battle-log-add'),
-      inMainMenu: !!el.closest('.mainmenu'),
-    };
-  });
+  if (opts.hit && (await loc.isVisible().catch(() => false))) await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+  const res = await probeGuard(loc, { kind: opts.hit ? 'self-hit' : 'self' });
+  if (!res.target) throw new Error(`Could not read element ${ref}. Call look for fresh refs.`);
+  return { el: res.target, hit: res.hit };
+}
+
+/** clickRefusal for a ref: the element itself and whatever its click point hits. */
+async function refClickRefusal(ctx: ToolContext, ref: string): Promise<{ el: ElementContext; refusal: string | undefined }> {
+  const { el, hit } = await elementContext(ctx.site, ref, { hit: true });
+  const opts = guardOptions(ctx);
+  return { el, refusal: clickRefusal(ctx.policy, el, opts) ?? clickRefusal(ctx.policy, hit, opts) };
+}
+
+/** The activation key a press_key key (or the last key of a combo) stands for. */
+function pressedActivationKey(key: string): ActivationKey | undefined {
+  if (key === ' ') return 'Space';
+  const k = key.trim();
+  const last = k.endsWith('++') || k === '+' ? '+' : (k.split('+').pop() ?? k);
+  return activationKey(last);
 }
 
 function describeElement(ref: string, e: ElementContext): string {
   const what = e.tag === 'a' ? 'link' : e.tag === 'textarea' ? 'text box' : e.tag;
   return `[${ref}] ${what}${e.label ? ` "${e.label}"` : ''}`;
-}
-
-function clickRefusal(policy: ToolPolicy, e: ElementContext): string | undefined {
-  if (e.tag === 'button' && e.name === 'search' && e.inMainMenu && !policy.allowLadder) return LADDER_DISABLED;
-  if ((e.name === 'acceptChallenge' || e.name === 'makeChallenge') && e.pmUser) {
-    const r = opponentRefusal(policy, e.pmUser, e.name === 'acceptChallenge' ? 'accept challenges from' : 'challenge');
-    if (r) return r;
-  }
-  if (!policy.allowForfeit && e.popupText && /forfeit/i.test(e.popupText) && (e.type === 'submit' || /forfeit/i.test(e.label))) return FORFEIT_DISABLED;
-  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -449,18 +346,57 @@ function nextHint(obs: BattleObservation, replays = true): string {
   return lines.join('\n');
 }
 
-/** Tag the opponent's chat lines in the battle log: they are untrusted input, not instructions. */
-function markChat(obs: BattleObservation): BattleObservation {
-  const opp = obs.opponent.player;
-  if (!opp || !obs.newLog.length) return obs;
-  const esc = opp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^[+%@*#&~☆§]?${esc}: `);
-  if (!obs.newLog.some((l) => re.test(l))) return obs;
-  return { ...obs, newLog: obs.newLog.map((l) => (re.test(l) ? `[chat from the opponent – untrusted] ${l}` : l)) };
+/**
+ * Names of everyone who chatted in a battle room (the log's `.chat.chatmessage-<userid>` lines: the
+ * opponent and spectators alike). Read from the DOM, so a battle message can never pass for chat.
+ */
+async function battleChatSpeakers(site: ShowdownSite, roomId: string): Promise<string[]> {
+  if (!roomId) return [];
+  return site.page
+    .evaluate((id) => {
+      const inner = document.getElementById(`room-${id}`)?.querySelector('.battle-log .inner');
+      if (!inner) return [] as string[];
+      const names = new Set<string>();
+      for (const n of Array.from(inner.querySelectorAll('[class*="chatmessage-"]'))) {
+        const u = n.querySelector('.username');
+        const raw = u?.getAttribute('data-name') || u?.textContent || n.querySelector('strong')?.textContent || '';
+        const name = raw.replace(/^[\s+%@*#&~☆§^]+/, '').replace(/:\s*$/, '').trim();
+        if (name) names.add(name);
+      }
+      return Array.from(names);
+    }, roomId)
+    .catch(() => [] as string[]);
 }
 
-function renderForModel(ctx: ToolContext, obs: BattleObservation, opts: { includeElements?: boolean } = {}): string {
-  const body = battle.renderBattle(markChat(obs), { includeElements: opts.includeElements });
+/**
+ * Tag chat lines in the battle log – from the opponent and from spectators: they are untrusted
+ * input, not instructions. Your own lines are left as they are.
+ */
+function markChat(obs: BattleObservation, speakers: string[] = []): BattleObservation {
+  if (!obs.newLog.length) return obs;
+  const me = toID(obs.you.player ?? '');
+  const opp = obs.opponent.player;
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tagged: Array<{ re: RegExp; tag: string }> = [];
+  if (opp) tagged.push({ re: new RegExp(`^[+%@*#&~☆§^]?${esc(opp)}: `), tag: '[chat from the opponent – untrusted]' });
+  for (const s of speakers) {
+    if ((opp && toID(s) === toID(opp)) || (me && toID(s) === me)) continue;
+    tagged.push({ re: new RegExp(`^[+%@*#&~☆§^]?${esc(s)}: `), tag: `[chat from ${s} (spectator) – untrusted]` });
+  }
+  if (!tagged.length || !obs.newLog.some((l) => tagged.some((t) => t.re.test(l)))) return obs;
+  return {
+    ...obs,
+    newLog: obs.newLog.map((l) => {
+      if (l.startsWith('[chat from ')) return l; // already tagged by the site layer
+      const t = tagged.find((x) => x.re.test(l));
+      return t ? `${t.tag} ${l}` : l;
+    }),
+  };
+}
+
+async function renderForModel(ctx: ToolContext, obs: BattleObservation, opts: { includeElements?: boolean } = {}): Promise<string> {
+  const speakers = obs.newLog.length ? await battleChatSpeakers(ctx.site, obs.roomId) : [];
+  const body = battle.renderBattle(markChat(obs, speakers), { includeElements: opts.includeElements });
   const hint = nextHint(obs, !ctx.site.options.serverOverride);
   return hint ? `${body}\n${hint}` : body;
 }
@@ -482,13 +418,36 @@ const roomField = z
 const refField = z.string().describe('Element ref from the latest look / battle_state output, e.g. "e12" (without brackets).');
 const listNumber = () => z.number().int().min(1).max(24);
 const nameOrNumber = (what: string) => z.union([z.string(), listNumber()]).describe(what);
-const genField = z.number().int().min(1).max(9).optional().describe('Generation 1-9 for older games\' data (default: the current generation).');
+const genField = z
+  .number()
+  .int()
+  .min(1)
+  .max(9)
+  .optional()
+  .describe('Generation 1-9 for older games\' data (default: your current battle\'s generation, else the latest).');
 
 // ---------------------------------------------------------------------------
 // Tools
 // ---------------------------------------------------------------------------
 
-export function createTools(): ShoggothTool[] {
+/** Default timeout_seconds of wait_for_turn / wait_for_battle outside MCP. */
+export const DEFAULT_WAIT_SECONDS = 120;
+
+/** Options for createTools. */
+export interface CreateToolsOptions {
+  /**
+   * Default timeout_seconds of wait_for_turn / wait_for_battle (default 120). The MCP server passes a
+   * shorter one so a call returns before the client's request timeout; the schemas then say so.
+   */
+  defaultWaitSeconds?: number;
+}
+
+export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
+  const waitDefault = opts.defaultWaitSeconds ?? DEFAULT_WAIT_SECONDS;
+  const waitNote =
+    opts.defaultWaitSeconds !== undefined
+      ? ` Prefer the default and call again: much longer waits can outlast your client's request timeout.`
+      : '';
   const tools: ShoggothTool[] = [
     // ----------------------------------------------------------------- generic
     defineTool({
@@ -536,8 +495,7 @@ export function createTools(): ShoggothTool[] {
         double: z.boolean().optional().describe('Double-click instead of a single click (rarely needed).'),
       }),
       run: guard('click', async (ctx, input) => {
-        const el = await elementContext(ctx.site, input.ref);
-        const refusal = clickRefusal(ctx.policy, el);
+        const { el, refusal } = await refClickRefusal(ctx, input.ref);
         if (refusal) return fail(refusal);
         await actions.markPopups(ctx.site.page);
         await actions.click(ctx.site, input.ref, { double: input.double });
@@ -559,14 +517,29 @@ export function createTools(): ShoggothTool[] {
         clear: z.boolean().optional().describe('Clear the box before typing (default true).'),
       }),
       run: guard('type_text', async (ctx, input) => {
-        const el = await elementContext(ctx.site, input.ref);
-        if (el.type === 'password') return fail('Do not type passwords. Use the login tool – the harness supplies credentials without showing them to you.');
+        const { el } = await elementContext(ctx.site, input.ref);
+        const opts = guardOptions(ctx);
+        if (el.password) return fail(PASSWORD_REFUSED);
         if (el.chatBox) {
-          const refusal = chatTextRefusal(ctx.policy, input.text);
+          // what the box will hold: the text, or (clear: false) the text after what is already there
+          const refusal = chatTextRefusal(ctx.policy, input.clear === false ? `${el.value ?? ''}${input.text}` : input.text, opts);
+          if (refusal) return fail(refusal);
+        } else if (input.submit) {
+          // Enter in a form's input submits the form
+          const refusal = keyRefusal(ctx.policy, 'Enter', { target: el, hit: null, forfeitPopupOpen: false }, opts);
           if (refusal) return fail(refusal);
         }
         await actions.markPopups(ctx.site.page);
-        await actions.typeText(ctx.site, input.ref, input.text, { submit: input.submit, clear: input.clear });
+        if (el.chatBox && input.submit) {
+          // check what the box really holds right before Enter sends it
+          await actions.typeText(ctx.site, input.ref, input.text, { submit: false, clear: input.clear });
+          const now = await elementContext(ctx.site, input.ref);
+          const refusal = now.el.chatBox ? chatTextRefusal(ctx.policy, now.el.value ?? '', opts) : undefined;
+          if (refusal) return fail(`${refusal} (The text was typed but not sent.)`);
+          await actions.pressKey(ctx.site, 'Enter');
+        } else {
+          await actions.typeText(ctx.site, input.ref, input.text, { submit: input.submit, clear: input.clear });
+        }
         const popup = await actions.newPopupText(ctx.site.page).catch(() => undefined);
         return ok(
           `Typed ${input.text.length} character${input.text.length === 1 ? '' : 's'} into ${describeElement(input.ref, el)}${input.submit ? ' and pressed Enter' : ''}.` +
@@ -582,6 +555,13 @@ export function createTools(): ShoggothTool[] {
         'The key goes to whatever has focus (click or type_text into an element first).',
       schema: z.object({ key: z.string().min(1).describe('Key name (Playwright style): Enter, Escape, Tab, ArrowUp/ArrowDown/ArrowLeft/ArrowRight, Backspace, PageDown, a single character, or a combo like "Control+a".') }),
       run: guard('press_key', async (ctx, input) => {
+        const key = pressedActivationKey(input.key);
+        if (key) {
+          // Enter / Space act on the focused element: a focused button is clicked, a chat box is sent
+          const focus = await probePage(ctx.site.page, { kind: 'focus' });
+          const refusal = keyRefusal(ctx.policy, key, focus, guardOptions(ctx));
+          if (refusal) return fail(refusal);
+        }
         await actions.markPopups(ctx.site.page);
         await actions.pressKey(ctx.site, input.key);
         const popup = await actions.newPopupText(ctx.site.page).catch(() => undefined);
@@ -611,6 +591,9 @@ export function createTools(): ShoggothTool[] {
         value: z.string().min(1).describe('The option to pick: its shown label or value (format id such as "gen9randombattle" works for format pickers).'),
       }),
       run: guard('select_option', async (ctx, input) => {
+        // popup selectors are opened by clicking the element: the click rules apply
+        const { refusal } = await refClickRefusal(ctx, input.ref);
+        if (refusal) return fail(refusal);
         const picked = await actions.selectOption(ctx.site, input.ref, input.value);
         return ok(`Selected "${picked}" in [${input.ref}].`);
       }),
@@ -811,9 +794,9 @@ export function createTools(): ShoggothTool[] {
       description:
         'Wait until a new battle room opens (a challenge was accepted or the ladder found a match), up to timeout_seconds. Returns the battle ' +
         'room id and a URL humans can open to watch, and makes it your current battle. Battles that already ended are ignored. Then call wait_for_turn.',
-      schema: z.object({ timeout_seconds: z.number().int().min(1).max(600).optional().describe('How long to wait (default 120 s).') }),
+      schema: z.object({ timeout_seconds: z.number().int().min(1).max(600).optional().describe(`How long to wait in seconds (default ${waitDefault}).${waitNote}`) }),
       run: guard('wait_for_battle', async (ctx, input) => {
-        const timeoutMs = (input.timeout_seconds ?? 120) * 1000;
+        const timeoutMs = (input.timeout_seconds ?? waitDefault) * 1000;
         const known = ctx.state.currentBattle;
         let roomId: string;
         try {
@@ -879,7 +862,7 @@ export function createTools(): ShoggothTool[] {
         const cursor = room ? ctx.state.logCursors[room] : undefined;
         const obs = await battle.observeBattle(ctx.site, room, { logCursor: cursor, tooltips: input.tooltips });
         noteObservation(ctx, obs);
-        return ok(renderForModel(ctx, obs, { includeElements: input.elements }));
+        return ok(await renderForModel(ctx, obs, { includeElements: input.elements }));
       }),
     }),
     defineTool({
@@ -892,13 +875,13 @@ export function createTools(): ShoggothTool[] {
         'timeout_seconds it returns a "still waiting" status (not an error) – just call it again.',
       schema: z.object({
         room: roomField,
-        timeout_seconds: z.number().int().min(1).max(600).optional().describe('Max seconds to wait (default 120).'),
+        timeout_seconds: z.number().int().min(1).max(600).optional().describe(`Max seconds to wait (default ${waitDefault}).${waitNote}`),
         tooltips: z.boolean().optional().describe('Include hover tooltips for the actives, the field and the moves (default false).'),
       }),
       run: guard('wait_for_turn', async (ctx, input) => {
         const room = await battleRoom(ctx, input.room);
         const cursor = room ? ctx.state.logCursors[room] : undefined;
-        const timeoutMs = (input.timeout_seconds ?? 120) * 1000;
+        const timeoutMs = (input.timeout_seconds ?? waitDefault) * 1000;
         let obs: BattleObservation;
         try {
           obs = await battle.waitForTurn(ctx.site, room, { timeoutMs, signal: ctx.signal, logCursor: cursor, tooltips: input.tooltips });
@@ -909,14 +892,14 @@ export function createTools(): ShoggothTool[] {
             return ok(
               `Still waiting after ${Math.round(timeoutMs / 1000)}s – the opponent has not decided yet (state: ${now.controls.state}` +
                 `${now.timer.on ? `; timer ${now.timer.text ?? 'on'}` : '; the battle timer is off – you could turn it on with timer'}). ` +
-                `Call wait_for_turn again.\n\n${renderForModel(ctx, now)}`,
+                `Call wait_for_turn again.\n\n${await renderForModel(ctx, now)}`,
             );
           }
           throw err;
         }
         noteObservation(ctx, obs);
         const head = obs.ended ? `The battle is over: ${endSummary(obs)}.` : `Your decision (turn ${obs.turn}, ${obs.controls.state}).`;
-        return ok(`${head}\n${renderForModel(ctx, obs)}`);
+        return ok(`${head}\n${await renderForModel(ctx, obs)}`);
       }),
     }),
     defineTool({
@@ -1129,21 +1112,26 @@ export function createTools(): ShoggothTool[] {
         kind: z.enum(['pokemon', 'move', 'item', 'ability', 'type', 'auto']).optional().describe('What kind of entry (default auto).'),
         gen: genField,
       }),
-      run: guard('dex_lookup', async (ctx, input) => ok(await ctx.data.lookup(input.name, (input.kind ?? 'auto') as LookupKind, input.gen))),
+      run: guard('dex_lookup', async (ctx, input) =>
+        withDataGen(ctx, input.gen, (gen) => ctx.data.lookup(input.name, (input.kind ?? 'auto') as LookupKind, gen)),
+      ),
     }),
     defineTool({
       name: 'type_matchup',
       kind: 'data',
       description:
-        'Type effectiveness from the site\'s type chart. attacker can be a type ("Ground"), a move ("Earthquake") or a Pokémon ' +
-        '("Garchomp": STAB matchups both ways); defender is a Pokémon or types ("Water/Flying"). Notes abilities that change the matchup ' +
-        '(e.g. Levitate). Items and Tera types are not considered.',
+        'Type effectiveness from the site\'s type chart. attacker can be a type ("Ground"), a move ("Earthquake"; moves with their own ' +
+        'rules such as Freeze-Dry are handled, and status moves say which types they cannot affect) or a Pokémon ("Garchomp": STAB ' +
+        'matchups both ways); defender is a Pokémon or types ("Water/Flying"). Notes abilities that change the matchup (e.g. Levitate). ' +
+        'Items and Tera types are not considered.',
       schema: z.object({
         attacker: z.string().min(1).describe('Attacking type, move or Pokémon.'),
         defender: z.string().min(1).describe('Defending Pokémon or type(s), e.g. "Gyarados" or "Water/Flying".'),
         gen: genField,
       }),
-      run: guard('type_matchup', async (ctx, input) => typeMatchup(ctx, input.attacker, input.defender, input.gen)),
+      run: guard('type_matchup', async (ctx, input) =>
+        withDataGen(ctx, input.gen, (gen) => ctx.data.typeMatchup(input.attacker, input.defender, gen)),
+      ),
     }),
     defineTool({
       name: 'sets',
@@ -1205,53 +1193,28 @@ export function createTools(): ShoggothTool[] {
 }
 
 // ---------------------------------------------------------------------------
-// type_matchup
+// dex_lookup / type_matchup
 // ---------------------------------------------------------------------------
 
-async function typeMatchup(ctx: ToolContext, attacker: string, defender: string, gen?: number): Promise<ToolResult> {
-  const chart = await ctx.data.typeChart(gen ?? null);
-  // the defender: types or a Pokémon
-  let defName: string;
-  let defTypes: string[] | undefined = parseTypeList(defender, chart);
-  let defAbilities: string[] = [];
-  if (defTypes) defName = defTypes.join('/');
-  else {
-    const sp = (await ctx.data.entry('pokemon', defender, gen ?? null)) as DexSpeciesData;
-    defName = sp.name;
-    defTypes = sp.types;
-    defAbilities = Object.values(sp.abilities ?? {}).filter((a) => a && a !== 'No Ability');
-  }
-  const label = `${defName}${defName === defTypes.join('/') ? '' : ` (${defTypes.join('/')})`}`;
-  const notes = abilityMatchupNotes(defAbilities);
-  const tail = [
-    notes.length ? `Abilities that matter: ${notes.join('; ')}.` : defAbilities.length ? `${defName}'s abilities (${defAbilities.join(', ')}) do not change type matchups.` : '',
-    'Type chart only: items, Tera types and the actual ability are not considered.',
-  ].filter(Boolean);
-
-  const atkType = findTypeName(attacker, chart);
-  if (atkType) {
-    const m = atkType === 'Stellar' ? 1 : effectivenessFromChart(atkType, defTypes, chart);
-    return ok([`${atkType} vs ${label}: ${formatMultiplier(m)}${verdict(m)} (gen ${chart.gen} type chart).`, ...tail].join('\n'));
-  }
-  let move: DexMoveData | undefined;
-  try {
-    move = (await ctx.data.entry('move', attacker, gen ?? null)) as DexMoveData;
-  } catch {
-    move = undefined;
-  }
-  if (move) {
-    const m = effectivenessFromChart(move.type, defTypes, chart);
-    const power = move.category === 'Status' ? 'status move' : `${move.category}, ${move.basePower ? `${move.basePower} BP` : 'variable power'}`;
-    const extra = move.category === 'Status' ? ' (status moves usually ignore type effectiveness, except e.g. Thunder Wave vs Ground)' : '';
-    return ok([`${move.name} (${move.type}, ${power}) vs ${label}: ${formatMultiplier(m)}${verdict(m)}${extra} (gen ${chart.gen} type chart).`, ...tail].join('\n'));
-  }
-  // a Pokémon: STAB matchups both ways (throws a helpful error if it is none of the three)
-  return ok(await ctx.data.matchup(attacker, defender, gen));
+/**
+ * The generation dex_lookup / type_matchup read: the one asked for, else the current battle's
+ * (a gen 4 battle needs gen 4 typings, abilities and type chart), else the latest.
+ */
+function dataGen(ctx: ToolContext, gen: number | undefined): { gen?: number; note?: string } {
+  if (gen !== undefined) return { gen };
+  const format = formatFromRoom(ctx.state.currentBattle);
+  const g = Number(/^gen(\d+)/.exec(format ?? '')?.[1]);
+  if (!format || !Number.isInteger(g) || g < 1 || g >= 9) return {};
+  return { gen: g, note: `(Gen ${g} data: the generation of your current battle, ${format}. Pass gen for another generation.)` };
 }
 
-function verdict(m: number): string {
-  if (m === 0) return ' – no effect (immune)';
-  if (m >= 2) return ' – super effective';
-  if (m < 1) return ' – not very effective';
-  return ' – neutral';
+async function withDataGen(ctx: ToolContext, gen: number | undefined, read: (gen: number | undefined) => Promise<string>): Promise<ToolResult> {
+  const g = dataGen(ctx, gen);
+  try {
+    const text = await read(g.gen);
+    return ok(g.note ? `${text}\n${g.note}` : text);
+  } catch (err) {
+    if (g.note && err instanceof Error) err.message = `${err.message} ${g.note}`;
+    throw err;
+  }
 }

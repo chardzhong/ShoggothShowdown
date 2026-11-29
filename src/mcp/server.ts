@@ -10,10 +10,13 @@
  * - Tools never throw: failures and policy refusals come back as `isError` results.
  * - Passwords stay in `credentials` (used by the login tool); they never appear in tool output.
  * - stdout belongs to the MCP transport: everything else logs to stderr.
+ * - The session launches its own browser, so close() ends at once even while the client is still
+ *   loading; runMcpStdio owns SIGINT/SIGTERM/SIGHUP (Playwright's own signal handlers are off).
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult, ServerNotification, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
+import type { Browser, LaunchOptions } from 'playwright';
 import { z } from 'zod';
 import { SITE } from '../config.js';
 import { SiteData } from '../data/site-data.js';
@@ -28,7 +31,7 @@ import {
   type ToolPolicy,
 } from '../llm/tool-types.js';
 import { activeBattles, observeBattle } from '../site/battle.js';
-import { ShowdownSite, type ResolvedSiteOptions } from '../site/site.js';
+import { ShowdownSite, launchBrowser, type ResolvedSiteOptions } from '../site/site.js';
 import type { Logger, SiteOptions, ToolResult } from '../types.js';
 import { createLogger } from '../util/logger.js';
 
@@ -52,7 +55,19 @@ export interface ShoggothMcpOptions {
   waitTimeoutSeconds?: number;
   /** Interval of MCP progress notifications during long tool calls, when the client asked for progress (default 10 s). */
   progressIntervalMs?: number;
+  /**
+   * Playwright's signal handlers for the browsers the server launches (default: Playwright's defaults).
+   * A program that handles SIGINT/SIGTERM/SIGHUP itself (runMcpStdio does) turns them off, so that
+   * Playwright does not close the browser or exit the process behind its back.
+   */
+  browserSignals?: BrowserSignals;
 }
+
+/** Playwright's launch options for its own signal handlers. */
+export type BrowserSignals = Pick<LaunchOptions, 'handleSIGINT' | 'handleSIGTERM' | 'handleSIGHUP'>;
+
+/** No Playwright signal handlers: the program stops the browser itself. */
+export const NO_BROWSER_SIGNALS: Readonly<Required<BrowserSignals>> = Object.freeze({ handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false });
 
 export interface ShoggothMcp {
   server: McpServer;
@@ -154,6 +169,8 @@ class SiteSession {
   owned = false;
   calls = 0;
   private opening?: Promise<ShowdownSite>;
+  /** Browsers this session launched that are still open (the current site's, and one being opened). */
+  private readonly browsers = new Set<Browser>();
   private headless: boolean;
   private closed = false;
 
@@ -161,6 +178,7 @@ class SiteSession {
     private readonly siteOptions: SiteOptions,
     private readonly logger: Logger,
     external?: ShowdownSite,
+    private readonly browserSignals: BrowserSignals = {},
   ) {
     this.headless = siteOptions.headless ?? external?.options.headless ?? true;
     if (external) {
@@ -218,20 +236,44 @@ class SiteSession {
     if (this.closed) return Promise.reject(new Error('The MCP server is shutting down.'));
     const opts = this.openOptions();
     this.logger.info(`opening ${describeServer(opts)}${opts.headless === false ? ' (headed)' : ''}`);
-    const p = ShowdownSite.open(opts)
-      .then(async (site) => {
-        if (this.closed) {
-          await site.close().catch(() => {});
-          throw new Error('The MCP server is shutting down.');
-        }
-        this.adopt(site, true);
-        return site;
-      })
-      .finally(() => {
-        this.opening = undefined;
-      });
+    const p = this.launchAndOpen(opts).finally(() => {
+      this.opening = undefined;
+    });
     this.opening = p;
     return p;
+  }
+
+  /**
+   * Launch a browser for the site (so that close() can close it at once, even while the client is
+   * still loading or connecting) and open the client in it; closing the site closes the browser.
+   */
+  private async launchAndOpen(opts: SiteOptions): Promise<ShowdownSite> {
+    const browser = await launchBrowser(opts, this.browserSignals);
+    this.browsers.add(browser);
+    browser.once('disconnected', () => this.browsers.delete(browser));
+    const closeBrowser = () => browser.close().catch(() => {});
+    if (this.closed) {
+      await closeBrowser();
+      throw new Error('The MCP server is shutting down.');
+    }
+    let site: ShowdownSite;
+    try {
+      site = await ShowdownSite.open(opts, browser);
+    } catch (err) {
+      await closeBrowser();
+      throw this.closed ? new Error('The MCP server is shutting down.') : err;
+    }
+    const closeSite = site.close.bind(site);
+    site.close = async () => {
+      await closeSite().catch(() => {});
+      await closeBrowser();
+    };
+    if (this.closed) {
+      await site.close();
+      throw new Error('The MCP server is shutting down.');
+    }
+    this.adopt(site, true);
+    return site;
   }
 
   async reopen(opts: { headed?: boolean }): Promise<ShowdownSite> {
@@ -252,10 +294,15 @@ class SiteSession {
 
   async close(): Promise<void> {
     this.closed = true;
-    if (this.opening) await this.opening.catch(() => {});
+    // never wait for a site that is still opening (loading the client can take a minute): closing its
+    // browser makes the open fail at once
+    const opening = this.opening;
     const site = this.site;
+    const owned = this.owned;
     this.site = undefined;
-    if (site && this.owned) await site.close().catch(() => {});
+    await Promise.all([...this.browsers].map((b) => b.close().catch(() => {})));
+    if (site && owned) await site.close().catch(() => {});
+    if (opening) await opening.catch(() => {});
   }
 }
 
@@ -303,7 +350,7 @@ export async function createMcpServer(opts: ShoggothMcpOptions = {}): Promise<Sh
   const siteOptions: SiteOptions = { ...(opts.siteOptions ?? {}) };
   const waitSeconds = opts.waitTimeoutSeconds ?? DEFAULT_MCP_WAIT_SECONDS;
   const progressMs = opts.progressIntervalMs ?? 10_000;
-  const session = new SiteSession(siteOptions, logger, opts.site);
+  const session = new SiteSession(siteOptions, logger, opts.site, opts.browserSignals);
   const queue = new SerialQueue();
   const lifetime = new AbortController();
   const tools = opts.tools ?? createTools();
@@ -514,26 +561,30 @@ export async function createMcpServer(opts: ShoggothMcpOptions = {}): Promise<Sh
 export interface RunMcpStdioOptions extends ShoggothMcpOptions {
   /** Called once the server is connected (e.g. to print a ready line to stderr). */
   onReady?: () => void;
+  /** Called once when the shutdown starts (before the browser is closed). */
+  onShutdown?: () => void;
   /** Resolve (and shut down) when this signal aborts. */
   signal?: AbortSignal;
 }
 
+const STDIO_STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
 /**
- * Serve over stdio until the client disconnects (stdin closes), SIGINT/SIGTERM, or `signal`
- * aborts; then close the browser. Nothing but the MCP transport writes to stdout: stray
- * console.log/info/debug calls are redirected to stderr while the server runs.
+ * Serve over stdio until the client disconnects (stdin closes), SIGINT/SIGTERM/SIGHUP, or `signal`
+ * aborts; then close the browser. Playwright's own signal handlers are off (unless `browserSignals`
+ * says otherwise): this function owns the shutdown. Nothing but the MCP transport writes to stdout:
+ * stray console.log/info/debug calls are redirected to stderr while the server runs.
  */
 export async function runMcpStdio(opts: RunMcpStdioOptions = {}): Promise<void> {
   const logger = opts.logger ?? createLogger(undefined, 'mcp');
   const restoreConsole = redirectConsoleToStderr();
-  const mcp = await createMcpServer({ ...opts, logger });
+  const mcp = await createMcpServer({ ...opts, logger, browserSignals: opts.browserSignals ?? NO_BROWSER_SIGNALS });
   const transport = new StdioServerTransport();
   let finish!: () => void;
   const done = new Promise<void>((resolve) => (finish = resolve));
   const onSignal = () => finish();
   const onStdinEnd = () => finish();
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  for (const s of STDIO_STOP_SIGNALS) process.once(s, onSignal);
   process.stdin.once('end', onStdinEnd);
   process.stdin.once('close', onStdinEnd);
   opts.signal?.addEventListener('abort', onSignal, { once: true });
@@ -544,12 +595,16 @@ export async function runMcpStdio(opts: RunMcpStdioOptions = {}): Promise<void> 
     opts.onReady?.();
     await done;
   } finally {
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    for (const s of STDIO_STOP_SIGNALS) process.removeListener(s, onSignal);
     process.stdin.removeListener('end', onStdinEnd);
     process.stdin.removeListener('close', onStdinEnd);
     opts.signal?.removeEventListener('abort', onSignal);
     logger.info('MCP server shutting down');
+    try {
+      opts.onShutdown?.();
+    } catch {
+      /* a failing callback must not stop the shutdown */
+    }
     await mcp.close();
     restoreConsole();
   }

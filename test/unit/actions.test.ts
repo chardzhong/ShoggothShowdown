@@ -5,6 +5,8 @@ import type { Browser, Page } from 'playwright';
 import {
   SiteActionError,
   click,
+  connectionState,
+  dismissBlockingPopups,
   ensurePageHelpers,
   hover,
   matchOption,
@@ -14,6 +16,7 @@ import {
   parseClientTarget,
   pressKey,
   readTooltip,
+  reconnect,
   screenshot,
   scroll,
   selectOption,
@@ -309,5 +312,43 @@ describe('actions: in the browser', () => {
     await navigate(site, 'https://play.pokemonshowdown.com/');
     assert.equal(await page.isVisible('[id="room-"]'), true);
     await assert.rejects(navigate(site, 'https://smogon.com/forums'), (e: unknown) => e instanceof SiteActionError && /smogon\.com/.test(e.message));
+  });
+
+  it('ui-2: the "You have been disconnected" popup is never Escaped away; Reconnect is the way back', async () => {
+    const page2 = `
+      <div class="tabbar maintabbar"><div class="inner"><ul>
+        <li><a class="roomtab button cur" href="/">Home</a></li>
+        <li><a class="roomtab button" href="/lobby"><span>Lobby</span></a></li>
+      </ul></div></div>
+      <div class="ps-room" id="room-">home <button id="under">Battle!</button></div>
+      <div class="ps-room" id="room-lobby" style="display:none">lobby</div>
+      ${fixture('lobby/reconnect-popup.html')}
+      <script>
+        // like the client: Escape closes the topmost popup, "Reconnect" reloads the page
+        window.__escapes = 0;
+        document.addEventListener('keydown', (e) => {
+          if (e.key !== 'Escape') return;
+          window.__escapes++;
+          const o = document.querySelectorAll('.ps-overlay');
+          if (o.length) o[o.length - 1].remove();
+        });
+        document.querySelector('.ps-popup form').addEventListener('submit', (e) => { e.preventDefault(); location.reload(); });
+      </script>`;
+    await page.setContent(page2);
+    const conn = await connectionState(page);
+    assert.equal(conn.disconnected, true);
+    assert.match(conn.popup?.text ?? '', /You have been disconnected.*\[Reconnect\] \[Work offline\]/);
+    const isDisconnectedError = (e: unknown) => e instanceof SiteActionError && /disconnected from the game server.*Reconnect.*\(ref e\d+/.test(e.message);
+    await assert.rejects(dismissBlockingPopups(page), isDisconnectedError);
+    await assert.rejects(navigate(site, '/lobby'), isDisconnectedError);
+    await assert.rejects(pressKey(site, 'Escape'), isDisconnectedError);
+    await assert.rejects(click(site, await refOf(page, '#under')), isDisconnectedError);
+    assert.equal(await page.evaluate(() => (window as unknown as { __escapes: number }).__escapes), 0, 'Escape was never pressed');
+    assert.equal(await page.locator('.ps-popup').count(), 1, 'the popup is still there');
+    // the human way back: click "Reconnect" (the client reloads the page)
+    assert.match(await reconnect(site, { timeoutMs: 10_000 }), /^Clicked "Reconnect" \(the page reloaded\); connected again/);
+    assert.equal(await page.locator('.ps-popup').count(), 0);
+    assert.equal((await connectionState(page)).disconnected, false);
+    assert.match(await reconnect(site), /connected; nothing to do/);
   });
 });

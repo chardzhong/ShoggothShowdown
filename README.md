@@ -59,7 +59,7 @@ on a local server, so you can watch the whole stack work without an API key.
 
 ## Quick start
 
-Requirements: Node.js ≥ 20 (22 recommended) and a Chromium that Playwright can drive
+Requirements: Node.js 22 or newer and a Chromium that Playwright can drive
 (`npx playwright install chromium` if you have none, or set `SHOGGOTH_CHROMIUM` to a Chromium binary).
 
 ```bash
@@ -94,6 +94,7 @@ Result: end_turn – 41 API calls, ~$1.2345
 ```
 
 You can put the variables in a `.env` file in the directory you run `shoggoth` from (see `.env.example`).
+`shoggoth mcp` is the exception: it only reads the `.env` in the ShoggothShowdown directory (see [MCP server](#mcp-server)).
 After `npm run build`, the compiled CLI is `node dist/cli.js` (the package's `shoggoth` bin; `npm link`
 puts it on your PATH).
 
@@ -127,7 +128,7 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 | `--accept [USER]` | Accept the next challenge(s), only from USER if given. |
 | `--ladder` | Play ladder games. Implies `--allow-ladder` and prints a notice about bot identification. |
 | `--games N`, `--format F` | Number of battles (default 1), format id (default `gen9randombattle`). |
-| `--username U`, `--password P` | Account (default `$PS_USERNAME` / `$PS_PASSWORD`). Prefer the environment: arguments are visible in process lists. |
+| `--username U`, `--password P` | Account (default `$PS_USERNAME` / `$PS_PASSWORD`). Prefer the environment: arguments are visible in process lists. `$PS_PASSWORD` is used for `--username` too, unless `$PS_USERNAME` names a different account (a notice says so). |
 | `--model M`, `--effort E` | Model (default `claude-opus-5-5`), effort `low`/`medium`/`high`/`xhigh`/`max` (default `medium`). |
 | `--max-cost USD`, `--max-steps N` | Stop when the estimated spend reaches USD / after N API calls (default 400). |
 | `--headed`, `--slow-mo MS` | Show the browser; slow every browser action down. |
@@ -137,7 +138,9 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 | `--show-thinking`, `--json`, `-v` | Print summarized thinking; print the result as JSON on stdout; verbose output (full tool results, token usage). |
 
 Exit codes: `0` goal done, `1` failure/refusal, `2` usage error, `3` `--max-cost`/`--max-steps` reached,
-`130` interrupted. Ctrl-C stops gracefully (the browser is closed); press it twice to quit immediately.
+`130` interrupted. Ctrl-C stops gracefully (the browser is closed and a local server stopped); press it twice to
+quit immediately. SIGTERM and SIGHUP (the terminal was closed) stop it the same way, so to keep a run going
+after you log out, start it in `tmux`/`screen` or with `setsid` rather than `nohup`.
 
 While Claude is thinking, a **timer safety net** watches open battles: if the battle timer is on and about
 to run out on our decision, a heuristic move is made through the UI and Claude is told about it.
@@ -217,8 +220,13 @@ claude mcp add shoggoth -- node /path/to/ShoggothShowdown/dist/cli.js mcp
 ```
 
 Options: `--headed`, `--slow-mo MS`, `--local [PORT]` / `--server-port PORT`, `--allow-ladder`,
-`--allow-chat`, `--username U` (password from `$PS_PASSWORD`), `-v`. Logs go to stderr; stdout carries
-only the MCP protocol.
+`--allow-chat`, `--username U` (password from `$PS_PASSWORD`, unless `$PS_USERNAME` names a different
+account), `-v`. Logs go to stderr; stdout carries only the MCP protocol, so start the server with `node` /
+`npx tsx` as above, not through `npm run` (npm prints a banner on stdout).
+
+Give the account and other settings in the client's `env` settings, as above. The MCP client chooses the
+server's working directory (your current project, or `/`), so `shoggoth mcp` never reads a `.env` from it;
+it only reads the `.env` in the ShoggothShowdown directory.
 
 Then ask your client something like *"Log in to Pokémon Showdown and challenge SomeFriend to a random
 battle, then play it."*
@@ -260,7 +268,11 @@ Nothing in the tests or the demos battles, challenges or chats on the official s
 * `shoggoth local-server [PORT]` / `npm run local-server -- [PORT]` runs one in the foreground.
 
 Local servers come from the `pokemon-showdown` devDependency (`npm install` without `--omit=dev`), or from
-a checkout given by `SHOGGOTH_PS_DIR`. The web client itself is still loaded from play.pokemonshowdown.com.
+a built checkout given by `SHOGGOTH_PS_DIR` (run `npm install && node build` in it first). The local-test
+settings (127.0.0.1 only, no login server, no throttling) are applied in memory when ShoggothShowdown starts
+the server: an existing `config/config.js` is never modified, and one is only created (from
+`config-example.js`) when the checkout has none. A local server stops when the process that started it
+exits, even if that process is killed. The web client itself is still loaded from play.pokemonshowdown.com.
 It is only pointed at your local server.
 
 One local-only compatibility shim: the official client attaches an interaction-telemetry token to every
@@ -298,9 +310,10 @@ on the way to the local server. Traffic to the official server is never modified
 | `SHOGGOTH_LOG` | Log level for stderr logs: `debug`, `info`, `warn`, `error`, `silent`. |
 | `HTTPS_PROXY` / `https_proxy` | Proxy for the browser and the site-data requests (localhost bypasses it). |
 | `SHOGGOTH_CHROMIUM` | Path to a Chromium binary instead of Playwright's. |
-| `SHOGGOTH_PS_DIR` | A pokemon-showdown checkout to use for local servers. |
+| `SHOGGOTH_PS_DIR` | A built pokemon-showdown checkout to use for local servers (its `config/config.js` is left unchanged). |
 
-A `.env` file in the current directory is loaded by the CLI. It never overrides variables that are already set.
+A `.env` file in the current directory is loaded by the CLI (for `shoggoth mcp`: only the one in the
+ShoggothShowdown directory). It never overrides variables that are already set.
 
 Programmatic use (TypeScript, ESM):
 

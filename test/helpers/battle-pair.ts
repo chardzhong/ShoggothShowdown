@@ -6,7 +6,7 @@
  * Deliberately independent of src/site/lobby.ts.
  */
 import type { ShowdownSite } from '../../src/site/site.js';
-import { stripChoiceToken } from '../../src/site/site.js';
+import { isReplayUpload, stripChoiceToken } from '../../src/site/site.js';
 import type { SiteOptions } from '../../src/types.js';
 import { toID } from '../../src/config.js';
 import { quickLogin, type LocalSiteEnv } from './local-site.js';
@@ -55,7 +55,7 @@ export async function installLocalChoiceShim(site: ShowdownSite, _port?: number)
   // (letNextChoicesThrough / fakeSaveReplayReply) through its wire filter.
   site.localWireFilter = (msg: string) => {
     const reply = replayReplies.get(site);
-    if (/^[^|]*\|\/savereplay\b/.test(msg)) {
+    if (isReplayUpload(msg)) {
       return { reply: reply ?? '|popup|Replays cannot be uploaded from a local test server.' };
     }
     const left = passthrough.get(site) ?? 0;
@@ -63,12 +63,37 @@ export async function installLocalChoiceShim(site: ShowdownSite, _port?: number)
       passthrough.set(site, left - 1);
       return msg;
     }
+    const drop = swallowed.get(site) ?? 0;
+    if (drop > 0 && /\|\/choose /.test(msg)) {
+      swallowed.set(site, drop - 1);
+      return null;
+    }
     return stripChoiceToken(msg);
   };
 }
 
 const passthrough = new WeakMap<ShowdownSite, number>();
+const swallowed = new WeakMap<ShowdownSite, number>();
 const replayReplies = new WeakMap<ShowdownSite, string>();
+
+/**
+ * Test aid: drop the next `count` /choose messages of this site on the wire (the client shows
+ * "Waiting for opponent..." while the server still waits for a choice) – e.g. to deliver a late
+ * server answer with {@link injectServerMessage}.
+ */
+export function swallowNextChoices(site: ShowdownSite, count = 1): void {
+  swallowed.set(site, count);
+}
+
+/**
+ * Test aid: hand the page a message as if the LOCAL server had sent it (the client's own
+ * `app.receive`), e.g. a chat line from a user who could not chat in a battle on this server,
+ * or a delayed `|error|`. Simulates server traffic only; never used to play.
+ */
+export async function injectServerMessage(site: ShowdownSite, roomId: string, lines: string[]): Promise<void> {
+  if (!site.options.serverOverride) throw new Error('injectServerMessage is for local test servers only');
+  await site.page.evaluate((data) => (window as unknown as { app: { receive(d: string): void } }).app.receive(data), `>${roomId}\n${lines.join('\n')}`);
+}
 
 /**
  * Test aid: answer this site's `/savereplay` with `reply` (a server message such as

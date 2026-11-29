@@ -104,7 +104,8 @@ export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export type AgentEvent =
   | { type: 'thinking'; text: string }
-  | { type: 'text'; text: string }
+  /** Claude's commentary: a text block, or (progress: true) a between-tool progress note. */
+  | { type: 'text'; text: string; progress?: boolean }
   | { type: 'tool_call'; name: string; toolset?: string; input: unknown }
   | { type: 'tool_result'; name: string; isError: boolean; text: string; hasImage: boolean; ms: number }
   | { type: 'usage'; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number; totalCostUsd: number }

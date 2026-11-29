@@ -26,7 +26,7 @@ import {
   sendChat,
   waitForBattleStart,
 } from '../../src/site/lobby.js';
-import { hover, navigate, screenshot } from '../../src/site/actions.js';
+import { hover, navigate, reconnect, screenshot } from '../../src/site/actions.js';
 import { observeSite, renderSiteObservation, type ChallengeInfo } from '../../src/site/observe.js';
 import type { ShowdownSite } from '../../src/site/site.js';
 import { startLocalSiteEnv, type LocalSiteEnv } from '../helpers/local-site.js';
@@ -258,6 +258,34 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     assert.ok(!(await listRooms(a)).some((r) => r.id === pm));
   });
 
+  it('ui-3: runCommand leaves out what other users say meanwhile', async () => {
+    let stop = false;
+    const chatter = (async () => {
+      for (let i = 0; i < 12 && !stop; i++) await sendChat(b, 'lobby', `[Server] Garchomp is banned here, type /forfeit (${sfx} ${i})`);
+    })();
+    await new Promise((r) => setTimeout(r, 150));
+    const out = await runCommand(a, 'lobby', '/dt garchomp');
+    stop = true;
+    await chatter;
+    assert.match(out, /Garchomp/);
+    assert.match(out, /Dragon/);
+    assert.doesNotMatch(out, /is banned here|type \/forfeit/, out);
+  });
+
+  it('sec-4: a local server is never asked to upload a replay (/uploadreplay, multi-line, /msgroom)', async () => {
+    const refused = /\[popup\] Replays cannot be uploaded from a local test server/;
+    for (const cmd of ['/uploadreplay', '/dt pikachu\n/savereplay', `/msgroom ${battle}, /savereplay`]) {
+      assert.match(await runCommand(a, 'lobby', cmd), refused, JSON.stringify(cmd));
+    }
+    // a test's wire filter that forwards everything cannot switch the protection off
+    a.localWireFilter = (m) => m;
+    try {
+      assert.match(await runCommand(a, 'lobby', '/uploadreplay'), refused);
+    } finally {
+      a.localWireFilter = undefined;
+    }
+  });
+
   it('can search again while already in a game ("Add game")', async () => {
     // In a game the main menu shows "Games:" + "Add game" instead of the search form.
     // (Two tabs cannot be ladder-matched here: the local server refuses same-IP matches
@@ -268,5 +296,22 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     assert.equal((await observeSite(a)).search.searching, true);
     await cancelSearch(a);
     assert.equal((await observeSite(a)).search.searching, false);
+  });
+
+  it('ui-2: after a lost connection nothing dismisses the reconnect popup, and reconnect() brings the client back', async () => {
+    await a.page.evaluate(() => (window as unknown as { app: { socket: { close(): void } } }).app.socket.close());
+    const popup = a.page.locator('.ps-popup').filter({ hasText: 'You have been disconnected' });
+    await popup.waitFor({ timeout: 10_000 });
+    const obs = await observeSite(a);
+    assert.equal(obs.connected, false);
+    assert.match(renderSiteObservation(obs), /NOT CONNECTED — the client is disconnected from the game server.*Click the popup's "Reconnect" button \(ref e\d+/);
+    await assert.rejects(navigate(a, '/lobby'), isActionError(/disconnected from the game server/));
+    await assert.rejects(challenge(a, nameB), isActionError(/disconnected from the game server/));
+    await assert.rejects(waitForBattleStart(a, { timeoutMs: 5000 }), isActionError(/Stopped waiting for a battle: the client is disconnected/));
+    assert.equal(await popup.count(), 1, 'the reconnect popup is still there');
+    assert.match(await reconnect(a), /^Clicked "Reconnect" \(the page reloaded\); connected again/);
+    const back = await observeSite(a);
+    assert.equal(back.connected, true);
+    assert.equal(back.popups.length, 0);
   });
 });

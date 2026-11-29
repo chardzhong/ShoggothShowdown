@@ -88,6 +88,29 @@ export function stripChoiceToken(msg: string): string {
   return msg.replace(/^([^|\n]*\|\/choose [^\n]*\|\d+)\.[0-9a-f]+$/, '$1');
 }
 
+/**
+ * Would this client→server message make a (local) server upload a replay? `/savereplay` and its
+ * alias `/uploadreplay` (with "/" or "!"), on any line of a multi-line message (the client sends
+ * those as one frame and the server runs every line), also wrapped in `/msgroom <room>, …`
+ * (or anywhere after a comma/space, e.g. inside `/pm user, …`). Conservative on purpose: a
+ * chat line merely quoting "/savereplay" counts too.
+ */
+export function isReplayUpload(msg: string): boolean {
+  const bar = msg.indexOf('|');
+  if (bar < 0) return false;
+  return msg
+    .slice(bar + 1)
+    .split('\n')
+    .some((line) => /(?:^|[\s,|])[/!](?:savereplay|uploadreplay)\b/i.test(line));
+}
+
+const LOCAL_REPLAY_REFUSAL = '|popup|Replays cannot be uploaded from a local test server.';
+
+/** Hosts the local-server compatibility shim may ever apply to (never the official server). */
+export function isLocalHost(h: string): boolean {
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+}
+
 export class ShowdownSite {
   readonly logger: Logger;
   /** Recent console output of the client (it logs protocol traffic as `<<`/`>>`). */
@@ -167,10 +190,11 @@ export class ShowdownSite {
 
   /**
    * Optional hook (tests) to inspect/alter what the page sends to a *local override server*.
-   * Return a string to forward (possibly modified), or `{ reply }` to answer the page
-   * locally instead of forwarding. Never used for the official server.
+   * Return a string to forward (possibly modified), `{ reply }` to answer the page locally
+   * instead of forwarding, or null to drop the message (a lost message). Never used for the
+   * official server (the route only exists for localhost override servers).
    */
-  localWireFilter?: (msg: string) => string | { reply: string };
+  localWireFilter?: (msg: string) => string | { reply: string } | null;
 
   /**
    * LOCAL-SERVER COMPATIBILITY (only when `serverOverride` points at a local server).
@@ -179,12 +203,13 @@ export class ShowdownSite {
    *    `/choose …|<rqid>` (`|<rqid>.<hex>`). The open-source server compares the rqid
    *    literally and rejects every choice, so we strip the token on the wire to the LOCAL
    *    server. Nothing is changed for the official server, and the page is not modified.
-   * 2. `/savereplay` on a local server makes that server upload to the official replay
-   *    service; we answer it locally instead.
+   * 2. `/savereplay` (`/uploadreplay`, in multi-line messages, via `/msgroom`) on a local server
+   *    makes that server POST the battle log to the official login server; we answer it locally
+   *    instead – always, even when a test installs `localWireFilter` (which may only choose the
+   *    local reply).
    */
   private async installLocalServerCompat(o: ServerOverride): Promise<void> {
     const port = String(o.port);
-    const isLocalHost = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
     if (!isLocalHost(o.host)) return;
     await this.context.routeWebSocket(
       (url) => isLocalHost(url.hostname) && url.port === port,
@@ -192,13 +217,14 @@ export class ShowdownSite {
         const server = ws.connectToServer();
         ws.onMessage((msg) => {
           if (typeof msg !== 'string') return server.send(msg);
-          let out: string | { reply: string } = msg;
-          if (this.localWireFilter) out = this.localWireFilter(msg);
-          else if (/^[^|\n]*\|\/savereplay\b/.test(msg)) {
-            out = { reply: '|popup|Replays cannot be uploaded from a local test server.' };
-          } else out = stripChoiceToken(msg);
+          if (isReplayUpload(msg)) {
+            const r = this.localWireFilter?.(msg);
+            ws.send(r && typeof r === 'object' ? r.reply : LOCAL_REPLAY_REFUSAL);
+            return;
+          }
+          const out = this.localWireFilter ? this.localWireFilter(msg) : stripChoiceToken(msg);
           if (typeof out === 'string') server.send(out);
-          else ws.send(out.reply);
+          else if (out) ws.send(out.reply);
         });
       },
     );
@@ -222,14 +248,17 @@ export class ShowdownSite {
     );
   }
 
-  /** Whether the client currently reports a live connection. */
+  /**
+   * Whether the client currently reports a live connection. (After a lost connection the
+   * classic client keeps the name but sets `app.isDisconnected`; it never reconnects by itself.)
+   */
   async isConnected(): Promise<boolean> {
     return this.page
       .evaluate(() => {
-        const app = (window as unknown as { app?: { socket?: { readyState?: number } | null; user?: { get(k: string): unknown } } }).app;
+        const app = (window as unknown as { app?: { socket?: { readyState?: number } | null; user?: { get(k: string): unknown }; isDisconnected?: boolean } }).app;
         const name = app?.user?.get('name');
         const rs = app?.socket?.readyState;
-        return typeof name === 'string' && name.length > 0 && (rs === undefined || rs === 1);
+        return typeof name === 'string' && name.length > 0 && !app?.isDisconnected && (rs === undefined || rs === 1);
       })
       .catch(() => false);
   }

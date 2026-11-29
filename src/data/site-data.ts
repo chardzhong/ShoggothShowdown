@@ -39,11 +39,27 @@ export class NetworkError extends SiteDataError {
   override name = 'NetworkError';
 }
 
+/**
+ * The client's dex has no entry of that kind and name (a definitive answer, unlike a dex that
+ * is not loaded or a page that is navigating, which may succeed when retried).
+ */
+export class DexNotFoundError extends SiteDataError {
+  override name = 'DexNotFoundError';
+}
+
 export interface SiteDataOptions {
   /** Per-request HTTP timeout (default 20 s). */
   requestTimeoutMs?: number;
-  /** How long ladder / user / replay-search responses are reused (default 2 min). Static files are kept for the instance's lifetime. */
+  /**
+   * How long ladder / user / replay-search responses are reused (default 2 min). Static data
+   * files (sample sets, random-battle data) are kept for the instance's lifetime.
+   */
   dynamicCacheTtlMs?: number;
+  /**
+   * How many ladder / user / replay-search / replay responses are kept at most (default 48; the
+   * least recently used are dropped first). Static data files do not count.
+   */
+  maxCachedResponses?: number;
   /** Max lines of the condensed replay log (default 80). */
   maxReplayLines?: number;
   logger?: Logger;
@@ -127,6 +143,8 @@ export interface DexMoveData {
   isMax: boolean | string;
   zMovePower: number;
   maxMovePower: number;
+  /** Major status the move inflicts on its target ("par", "brn", "slp", "psn", "tox", "frz"; "" for none). */
+  status?: string;
   shortDesc: string;
   desc: string;
 }
@@ -412,6 +430,7 @@ function pageDexEntry(arg: { kind: 'pokemon' | 'move' | 'item' | 'ability'; name
           isMax: m.isMax || false,
           zMovePower: Number((m.zMove && m.zMove.basePower) || 0),
           maxMovePower: Number((m.maxMove && m.maxMove.basePower) || 0),
+          status: String(m.status || ''),
           ...text(m),
         },
       };
@@ -730,6 +749,137 @@ export function formatTypeEntry(typeName: string, chart: TypeChartData): string 
     if (special.length) lines.push(`Also immune to: ${special.join(', ')}`);
   }
   return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Moves against types (special type rules, status immunities)
+// ---------------------------------------------------------------------------
+
+/**
+ * Type effectiveness of a move against defending types, with the moves whose type rules differ
+ * from the plain chart: Freeze-Dry (super effective on Water), Flying Press (Fighting and
+ * Flying at once), Thousand Arrows (hits Flying types). `moveType` overrides the move's type
+ * (e.g. the type shown on a move button). Empty `defenderTypes` → 1.
+ */
+export function moveEffectiveness(
+  move: { name: string; type?: string },
+  defenderTypes: readonly string[],
+  chart: TypeChartData,
+  moveType: string = move.type ?? 'Normal',
+): number {
+  const id = toID(move.name);
+  if (!defenderTypes.length) return 1;
+  if (id === 'flyingpress') return effectivenessFromChart('Fighting', defenderTypes, chart) * effectivenessFromChart('Flying', defenderTypes, chart);
+  if (id === 'thousandarrows' && defenderTypes.includes('Flying')) {
+    return effectivenessFromChart(moveType, defenderTypes.filter((t) => t !== 'Flying'), chart);
+  }
+  let eff = effectivenessFromChart(moveType, defenderTypes, chart);
+  if (id === 'freezedry' && defenderTypes.includes('Water')) eff *= 4;
+  return eff;
+}
+
+const MOVE_TYPE_RULES: Record<string, string> = {
+  freezedry: 'Freeze-Dry is super effective against Water types',
+  flyingpress: 'Flying Press counts as Fighting and Flying at once',
+  thousandarrows: 'Thousand Arrows also hits Flying types and Levitate users',
+  weatherball: 'its type follows the weather: Fire in sun, Water in rain, Rock in sand, Ice in snow',
+  terablast: "it takes the user's Tera type once Terastallized",
+  judgment: "its type is the user's Plate",
+  multiattack: "its type is the user's Memory",
+  technoblast: "its type is the user's Drive",
+  revelationdance: "its type is the user's primary type",
+  naturalgift: "its type depends on the user's Berry",
+  ivycudgel: "its type follows Ogerpon's mask",
+  ragingbull: "its type follows the user's Tauros form",
+};
+
+export type MajorStatus = 'brn' | 'par' | 'psn' | 'tox' | 'slp' | 'frz';
+const MAJOR_STATUSES = new Set<string>(['brn', 'par', 'psn', 'tox', 'slp', 'frz']);
+const STATUS_PARTICIPLE: Record<MajorStatus, string> = {
+  brn: 'burned',
+  par: 'paralyzed',
+  psn: 'poisoned',
+  tox: 'poisoned',
+  slp: 'put to sleep',
+  frz: 'frozen',
+};
+
+/** Move targets that reach the opposing Pokémon (as opposed to the user, its side or the field). */
+export const FOE_TARGETS = new Set(['normal', 'any', 'adjacentFoe', 'allAdjacentFoes', 'allAdjacent', 'randomNormal']);
+
+/** The major status a status move inflicts on its target (dex `status`, else from its description, e.g. Yawn → slp). */
+export function statusKindOf(move: Pick<DexMoveData, 'category' | 'shortDesc' | 'desc'> & { status?: string }): MajorStatus | undefined {
+  const s = toID(move.status ?? '');
+  if (MAJOR_STATUSES.has(s)) return s as MajorStatus;
+  if (move.category !== 'Status') return undefined;
+  const desc = `${move.shortDesc ?? ''} ${move.desc ?? ''}`;
+  if (/badly poisons|\btoxic\b/i.test(desc)) return 'tox';
+  if (/\bburns?\b/i.test(desc)) return 'brn';
+  if (/paralyz/i.test(desc)) return 'par';
+  if (/\bpoisons\b/i.test(desc)) return 'psn';
+  if (/sleep|drowsy/i.test(desc)) return 'slp';
+  return undefined;
+}
+
+const specialImmune = (chart: TypeChartData, type: string, what: string) => !!chart.special[type]?.[what];
+
+/**
+ * Why a status move cannot affect a Pokémon of these types (undefined when its types do not stop
+ * it): Thunder Wave vs Ground, powder moves vs Grass, and the types that cannot get a status
+ * (Fire: burn, Electric: paralysis, Poison/Steel: poison, Ice: freeze) – per the gen's chart.
+ */
+export function statusMoveImmunity(
+  move: Pick<DexMoveData, 'name' | 'category' | 'flags' | 'shortDesc' | 'desc'> & { status?: string },
+  defenderTypes: readonly string[],
+  chart: TypeChartData,
+): string | undefined {
+  if (toID(move.name) === 'thunderwave') {
+    const t = defenderTypes.find((x) => chart.chart[x]?.Electric === 3);
+    if (t) return `${t} types are immune to Thunder Wave`;
+  }
+  if (move.flags?.powder) {
+    const t = defenderTypes.find((x) => specialImmune(chart, x, 'powder'));
+    if (t) return `${t} types are immune to powder and spore moves`;
+  }
+  const kind = statusKindOf(move);
+  if (kind) {
+    const t = defenderTypes.find((x) => specialImmune(chart, x, kind) || (kind === 'tox' && specialImmune(chart, x, 'psn')));
+    if (t) return `${t} types cannot be ${STATUS_PARTICIPLE[kind]}${kind === 'psn' || kind === 'tox' ? ' (unless the user has Corrosion)' : ''}`;
+  }
+  return undefined;
+}
+
+export function effectivenessVerdict(m: number): string {
+  if (m === 0) return 'no effect (immune)';
+  if (m >= 2) return 'super effective';
+  if (m < 1) return 'not very effective';
+  return 'neutral';
+}
+
+/** One line: how a move fares against a defender (`label` e.g. "Gyarados (Water/Flying)"). */
+export function describeMoveMatchup(move: DexMoveData, label: string, defenderTypes: readonly string[], chart: TypeChartData): string {
+  const id = toID(move.name);
+  const tag = ` (gen ${chart.gen} type chart)`;
+  if (move.category === 'Status') {
+    const head = `${move.name} (${move.type}, status move) vs ${label}`;
+    if (id === 'stealthrock') {
+      const m = effectivenessFromChart('Rock', defenderTypes, chart);
+      return `${head}: deals ${12.5 * m}% of max HP on each switch-in (Rock is ${formatMultiplier(m)} against it)${tag}.`;
+    }
+    if (!FOE_TARGETS.has(move.target) && move.target !== 'foeSide') {
+      return `${head}: it targets ${move.target === 'self' ? 'the user' : move.target === 'all' ? 'the whole field' : "the user's side"}, so type matchups do not apply${tag}.`;
+    }
+    const immune = statusMoveImmunity(move, defenderTypes, chart);
+    if (immune) return `${head}: no effect – ${immune}${tag}.`;
+    const prankster = defenderTypes.some((t) => specialImmune(chart, t, 'prankster'))
+      ? '; it fails if the user has Prankster (Dark types are immune to Prankster-boosted status moves)'
+      : '';
+    return `${head}: status move – the type chart does not apply (its type does not stop it)${prankster}${tag}.`;
+  }
+  const power = `${move.category}, ${move.basePower ? `${move.basePower} BP` : 'variable power'}`;
+  const m = moveEffectiveness(move, defenderTypes, chart);
+  const rule = MOVE_TYPE_RULES[id];
+  return `${move.name} (${move.type}, ${power}) vs ${label}: ${formatMultiplier(m)} – ${effectivenessVerdict(m)}${rule ? ` (${rule})` : ''}${tag}.`;
 }
 
 /** Low Kick / Grass Knot power from the target's weight. */
@@ -1579,6 +1729,8 @@ const KIND_LABEL: Record<DexKind, string> = { pokemon: 'Pokémon', move: 'move',
 interface CacheEntry {
   at: number;
   ttl: number;
+  /** Static data file: kept for the instance's lifetime, not counted against maxCachedResponses. */
+  pinned: boolean;
   value: Promise<unknown>;
 }
 
@@ -1586,6 +1738,7 @@ export class SiteData {
   readonly logger?: Logger;
   private readonly timeoutMs: number;
   private readonly dynamicTtl: number;
+  private readonly maxResponses: number;
   private readonly maxReplayLines: number;
   private readonly urls: { client: string; main: string; replays: string; randbats: string; pkmnRandbats: string | null };
   private readonly http = new Map<string, CacheEntry>();
@@ -1601,6 +1754,8 @@ export class SiteData {
     this.logger = opts.logger ?? site.logger;
     this.timeoutMs = opts.requestTimeoutMs ?? 20_000;
     this.dynamicTtl = opts.dynamicCacheTtlMs ?? 120_000;
+    const maxResponses = Math.floor(Number(opts.maxCachedResponses ?? 48));
+    this.maxResponses = Number.isFinite(maxResponses) && maxResponses >= 1 ? maxResponses : 48;
     this.maxReplayLines = opts.maxReplayLines ?? 80;
     const slash = (u: string) => (u.endsWith('/') ? u : `${u}/`);
     this.urls = {
@@ -1701,6 +1856,49 @@ export class SiteData {
     const a = await this.resolveDefender(attacker, chart);
     const b = await this.resolveDefender(defender, chart);
     return formatMatchup(a, b, chart);
+  }
+
+  /**
+   * The type_matchup tool: `attacker` is a type ("Ground"), a move ("Freeze-Dry", with its own
+   * type rules and, for status moves, the types that ignore them) or a Pokémon (STAB both ways);
+   * `defender` is a Pokémon or types ("Water/Flying"). Notes abilities that change the matchup.
+   */
+  async typeMatchup(attacker: string, defender: string, gen?: number): Promise<string> {
+    const g = this.checkGen(gen);
+    const chart = await this.typeChart(g);
+    let defName: string;
+    let defTypes: string[] | undefined = parseTypeList(defender, chart);
+    let defAbilities: string[] = [];
+    if (defTypes) defName = defTypes.join('/');
+    else {
+      const sp = (await this.entry('pokemon', defender, g)) as DexSpeciesData;
+      defName = sp.name;
+      defTypes = sp.types;
+      defAbilities = Object.values(sp.abilities ?? {}).filter((a) => a && a !== 'No Ability');
+    }
+    const label = `${defName}${defName === defTypes.join('/') ? '' : ` (${defTypes.join('/')})`}`;
+    const tail = (ignore?: string) => {
+      const notes = abilityMatchupNotes(defAbilities.filter((a) => toID(a) !== ignore));
+      return [
+        notes.length ? `Abilities that matter: ${notes.join('; ')}.` : defAbilities.length ? `${defName}'s abilities (${defAbilities.join(', ')}) do not change type matchups.` : '',
+        'Type chart only: items, Tera types and the actual ability are not considered.',
+      ].filter(Boolean);
+    };
+    const atkType = findTypeName(attacker, chart);
+    if (atkType) {
+      const m = atkType === 'Stellar' ? 1 : effectivenessFromChart(atkType, defTypes, chart);
+      return [`${atkType} vs ${label}: ${formatMultiplier(m)} – ${effectivenessVerdict(m)} (gen ${chart.gen} type chart).`, ...tail()].join('\n');
+    }
+    let move: DexMoveData | undefined;
+    try {
+      move = (await this.entry('move', attacker, g)) as DexMoveData;
+    } catch (err) {
+      if (!(err instanceof DexNotFoundError)) throw err;
+    }
+    // (Thousand Arrows hits Levitate users)
+    if (move) return [describeMoveMatchup(move, label, defTypes, chart), ...tail(toID(move.name) === 'thousandarrows' ? 'levitate' : undefined)].join('\n');
+    // a Pokémon: STAB matchups both ways (throws a helpful error if it is none of the three)
+    return this.matchup(attacker, defender, gen);
   }
 
   // ----- sets ------------------------------------------------------------
@@ -1883,7 +2081,8 @@ export class SiteData {
     const url = `${this.urls.replays}/${rid}.json`;
     let json: ReplayJson;
     try {
-      json = (await this.getJson(url, { static: true })) as ReplayJson;
+      // replays never change, but there are millions: kept until crowded out (maxCachedResponses)
+      json = (await this.getJson(url, { ttlMs: Number.POSITIVE_INFINITY })) as ReplayJson;
     } catch (err) {
       if (err instanceof HttpStatusError && err.status === 404) {
         throw new SiteDataError(`Replay '${rid}' not found (HTTP 404 from ${url}). Check the id, or find one with search_replays (user/format).`);
@@ -1896,7 +2095,7 @@ export class SiteData {
 
   // ----- raw access (for other modules / tools) ---------------------------
 
-  /** Raw dex data for an entry (throws with suggestions if unknown). */
+  /** Raw dex data for an entry (throws DexNotFoundError with suggestions if unknown, SiteDataError if the dex cannot be read). */
   async entry(kind: 'pokemon' | 'move' | 'item' | 'ability', name: string, gen: number | null | undefined): Promise<DexEntryData> {
     if (!toID(name)) throw new SiteDataError(`Please give a ${KIND_LABEL[kind]} name.`);
     const r = await this.rawEntry(kind, name, gen ?? null);
@@ -1911,7 +2110,7 @@ export class SiteData {
       const exact = index[k].find((n) => toID(n) === toID(name));
       if (exact) others.push(`'${exact}' is a ${KIND_LABEL[k]}`);
     }
-    throw new SiteDataError(
+    throw new DexNotFoundError(
       `Unknown ${KIND_LABEL[kind]} '${name}'.` +
         (others.length ? ` Note: ${others.join('; ')} – use dex_lookup with that kind (or kind auto).` : '') +
         (sugg.length ? ` Did you mean: ${sugg.join(', ')}?` : ' Check the spelling (English names).'),
@@ -2045,11 +2244,25 @@ export class SiteData {
     return body;
   }
 
-  /** GET JSON through the browser context (cached: static for the instance lifetime, otherwise dynamicTtl). */
-  private async getJson(url: string, opts: { static?: boolean; allowStatus?: number[]; timeoutMs?: number } = {}): Promise<unknown> {
+  /**
+   * GET JSON through the browser context. Cached: `static` data files for the instance's
+   * lifetime; everything else for `ttlMs` (default dynamicTtl), at most maxCachedResponses of
+   * them (least recently used dropped first; expired ones are dropped when seen).
+   */
+  private async getJson(url: string, opts: { static?: boolean; ttlMs?: number; allowStatus?: number[]; timeoutMs?: number } = {}): Promise<unknown> {
     const now = Date.now();
     const hit = this.http.get(url);
-    if (hit && now - hit.at < hit.ttl) return hit.value;
+    if (hit) {
+      if (now - hit.at < hit.ttl) {
+        if (!hit.pinned) {
+          // most recently used last (Map keeps insertion order)
+          this.http.delete(url);
+          this.http.set(url, hit);
+        }
+        return hit.value;
+      }
+      this.http.delete(url);
+    }
     const value = (async () => {
       const res = await this.request(url, opts.timeoutMs, 'application/json');
       const status = res.status();
@@ -2061,12 +2274,34 @@ export class SiteData {
         throw new SiteDataError(`Expected JSON from ${url} but got ${body.trimStart().startsWith('<') ? 'an HTML page' : 'invalid JSON'} (HTTP ${status}). The endpoint may have changed.`);
       }
     })();
-    const entry: CacheEntry = { at: now, ttl: opts.static ? Number.POSITIVE_INFINITY : this.dynamicTtl, value };
+    const entry: CacheEntry = {
+      at: now,
+      ttl: opts.static ? Number.POSITIVE_INFINITY : (opts.ttlMs ?? this.dynamicTtl),
+      pinned: !!opts.static,
+      value,
+    };
     this.http.set(url, entry);
+    this.evictResponses(now);
     value.catch(() => {
       if (this.http.get(url) === entry) this.http.delete(url);
     });
     return value;
+  }
+
+  /** Drop expired responses, then the least recently used ones beyond maxCachedResponses. */
+  private evictResponses(now: number): void {
+    let count = 0;
+    for (const [url, e] of this.http) {
+      if (e.pinned) continue;
+      if (now - e.at >= e.ttl) this.http.delete(url);
+      else count++;
+    }
+    if (count <= this.maxResponses) return;
+    for (const [url, e] of this.http) {
+      if (e.pinned) continue;
+      this.http.delete(url);
+      if (--count <= this.maxResponses) break;
+    }
   }
 
   private async request(url: string, timeoutMs = this.timeoutMs, accept = 'application/json') {

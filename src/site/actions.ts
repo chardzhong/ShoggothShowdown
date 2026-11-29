@@ -36,6 +36,41 @@ export interface PageHelpers {
   ref(el: Element): string;
   /** Number the children of a log container and return the entries after `cursor`. */
   logEntries(inner: Element, cursor: number, opts?: { exclude?: string }): { entries: Array<{ seq: number; lines: string[] }>; max: number; reset: boolean };
+  /**
+   * Author of a chat line written by a user – the client renders those as
+   * `.chat.chatmessage-<userid>` in chat rooms, battle logs and PM windows – or null for
+   * server lines (including `chatmessage-` with an empty id, the server's own `~`).
+   */
+  chatAuthor(el: Element): ChatAuthor | null;
+  /** Whether the client lost its connection, and its "You have been disconnected" popup if shown. */
+  connection(): ConnectionState;
+}
+
+/** Who wrote a chat line (see {@link PageHelpers.chatAuthor}). */
+export interface ChatAuthor {
+  userid: string;
+  /** Display name without the rank symbol. */
+  name: string;
+  /** Written by the logged-in user (this tab). */
+  mine: boolean;
+}
+
+/**
+ * Connection state of the client. The classic client never reconnects by itself: on a lost
+ * connection it sets `app.isDisconnected` and shows a modal popup ("You have been disconnected –
+ * … [Reconnect] [Work offline]", or "Couldn't connect to server! [Retry] [Work offline]").
+ * "Reconnect"/"Retry" reloads the page; Escape or "Work offline" removes the popup for good.
+ */
+export interface ConnectionState {
+  disconnected: boolean;
+  /** The reconnect popup, if it is shown. */
+  popup?: {
+    text: string;
+    /** CSS selector of the popup. */
+    selector: string;
+    /** Ref of its "Reconnect" / "Retry" button. */
+    reconnectRef?: string;
+  };
 }
 
 /**
@@ -43,7 +78,7 @@ export interface PageHelpers {
  */
 function installShoggothHelpers(refAttr: string): void {
   const w = window as unknown as Record<string, unknown>;
-  const VERSION = 5;
+  const VERSION = 6;
   const existing = w.__shoggoth as { version?: number } | undefined;
   if (existing && existing.version === VERSION) return;
 
@@ -171,6 +206,61 @@ function installShoggothHelpers(refAttr: string): void {
     return { entries, max: Math.max(max, cursor), reset };
   };
 
+  const myUserid = (): string => {
+    try {
+      const app = (w as { app?: { user?: { get(k: string): unknown } } }).app;
+      return String(app?.user?.get('userid') ?? '');
+    } catch {
+      return '';
+    }
+  };
+
+  const chatAuthor = (el: Element) => {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const m = /(?:^|\s)chatmessage-([a-z0-9]+)(?=\s|$)/.exec(cls);
+    if (!m) return null;
+    const userid = m[1]!;
+    const u = el.querySelector('.username');
+    let name = (u?.getAttribute('data-name') || u?.textContent || el.querySelector('strong')?.textContent || '').replace(/[\s ]+/g, ' ').trim();
+    name = name.replace(/:$/, '').replace(/^[+%@*#&~☆★§^‽\s]+/, '').trim();
+    const me = myUserid();
+    return { userid, name: name || userid, mine: (!!me && me === userid) || el.classList.contains('mine') };
+  };
+
+  /** The client's ReconnectPopup: the only popup with a "Work offline" button. */
+  const reconnectPopup = (): Element | null => {
+    const pops = Array.from(document.querySelectorAll('.ps-popup'));
+    for (let i = pops.length - 1; i >= 0; i--) {
+      const p = pops[i]!;
+      if (Array.from(p.querySelectorAll('button[name=close]')).some((b) => /work offline/i.test(b.textContent ?? ''))) return p;
+    }
+    return null;
+  };
+
+  const counter = w as { __shoggothPopupCounter?: number };
+  const connection = () => {
+    const app = (w as { app?: { isDisconnected?: boolean; socket?: { readyState?: number } | null } }).app;
+    const p = reconnectPopup();
+    const rs = app?.socket?.readyState;
+    const disconnected = !!p || !!app?.isDisconnected || (typeof rs === 'number' && rs > 1);
+    if (!p) return { disconnected };
+    let pid = p.getAttribute('data-shoggoth-popup');
+    if (!pid) {
+      counter.__shoggothPopupCounter = (counter.__shoggothPopupCounter ?? 0) + 1;
+      pid = String(counter.__shoggothPopupCounter);
+      p.setAttribute('data-shoggoth-popup', pid);
+    }
+    const btn = p.querySelector('button[type=submit]');
+    return {
+      disconnected,
+      popup: {
+        text: lines(p, { buttons: true }).join(' '),
+        selector: `.ps-popup[data-shoggoth-popup="${pid}"]`,
+        reconnectRef: btn ? ref(btn) : undefined,
+      },
+    };
+  };
+
   w.__shoggoth = {
     version: VERSION,
     lines,
@@ -178,6 +268,8 @@ function installShoggothHelpers(refAttr: string): void {
     visible,
     ref,
     logEntries,
+    chatAuthor,
+    connection,
   };
 }
 
@@ -195,6 +287,73 @@ export async function ensurePageHelpers(page: Page): Promise<void> {
     await page.addInitScript(PAGE_HELPERS_SCRIPT);
   }
   await page.evaluate(PAGE_HELPERS_SCRIPT);
+}
+
+// ---------------------------------------------------------------------------
+// Connection (the client's "You have been disconnected" popup)
+// ---------------------------------------------------------------------------
+
+/** Is the client connected? (`app.isDisconnected` / the socket state / the reconnect popup.) */
+export async function connectionState(page: Page): Promise<ConnectionState> {
+  await ensurePageHelpers(page);
+  return page.evaluate(() => (window as unknown as { __shoggoth: PageHelpers }).__shoggoth.connection());
+}
+
+/** What to tell an LLM when the client is disconnected (and how to get back). */
+export function disconnectedMessage(state: Pick<ConnectionState, 'popup'>, what = ''): string {
+  const popup = state.popup;
+  const shown = popup ? ` The client shows: "${popup.text.slice(0, 160)}".` : '';
+  const fix = popup?.reconnectRef
+    ? `Click the popup's "${/retry/i.test(popup.text) ? 'Retry' : 'Reconnect'}" button (ref ${popup.reconnectRef}; it reloads the page and reconnects), or reload the page`
+    : 'Reload the page to reconnect';
+  return (
+    `${what ? `${what}: ` : ''}the client is disconnected from the game server, so nothing you do in it reaches the server.${shown} ` +
+    `${fix}, then take a fresh observation. Do not press Escape or "Work offline" – that removes the only reconnect prompt. ` +
+    'In a battle with the timer on you have only about a minute to come back before you lose.'
+  );
+}
+
+/**
+ * Reconnect the way a human does: click "Reconnect" (or "Retry") in the client's disconnected
+ * popup – which reloads the page – or, if that popup is gone, reload the page. Waits until the
+ * client is connected again. Returns a short description of what was done.
+ */
+export async function reconnect(site: ShowdownSite, opts: { timeoutMs?: number; force?: boolean } = {}): Promise<string> {
+  const { page } = site;
+  const before = await connectionState(page);
+  if (!before.disconnected && !opts.force) return 'The client is connected; nothing to do.';
+  const timeout = opts.timeoutMs ?? 45_000;
+  const btn = before.popup?.reconnectRef ? page.locator(refSelector(before.popup.reconnectRef)).first() : undefined;
+  let how: string;
+  if (btn && (await btn.isVisible().catch(() => false))) {
+    const loaded = page.waitForEvent('load', { timeout }).catch(() => undefined);
+    await btn.click({ timeout: 5000 });
+    await loaded;
+    how = `Clicked "${/\bRetry\b/.test(before.popup!.text) ? 'Retry' : 'Reconnect'}" (the page reloaded)`;
+  } else {
+    await page.reload({ waitUntil: 'load', timeout });
+    how = 'Reloaded the page';
+  }
+  if (typeof site.waitConnected === 'function') {
+    try {
+      await site.waitConnected(timeout);
+    } catch {
+      throw new SiteActionError(`${how}, but the client did not connect to the server within ${Math.round(timeout / 1000)}s. Wait a little and try again.`);
+    }
+  }
+  const after = await connectionState(page).catch(() => ({ disconnected: true }) as ConnectionState);
+  if (after.disconnected) throw new SiteActionError(`${how}, but the client is still disconnected${after.popup ? ` ("${after.popup.text.slice(0, 120)}")` : ''}. Try again in a moment.`);
+  const user = typeof site.currentUser === 'function' ? await site.currentUser().catch(() => undefined) : undefined;
+  return (
+    `${how}; connected again${user?.name ? ` as ${user.name}${user.named ? '' : ' (a guest – log in again if you had chosen a name)'}` : ''}. ` +
+    'Take a fresh observation; if your battle is not open any more, go back to it (navigate to its room id).'
+  );
+}
+
+/** Throws a SiteActionError if the reconnect popup is shown (so callers never dismiss it). */
+export async function assertNoReconnectPopup(page: Page, what: string): Promise<void> {
+  const st = await connectionState(page);
+  if (st.popup) throw new SiteActionError(disconnectedMessage(st, what));
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +438,19 @@ async function topPopupText(page: Page): Promise<string | undefined> {
  * return an explanation right away instead of letting Playwright wait for it.
  */
 async function coveredByPopup(site: ShowdownSite, ref: string, loc: Locator, verb: string): Promise<SiteActionError | undefined> {
+  const covering = await popupCovering(site.page, loc);
+  if (!covering) return undefined;
+  const info = await refInfo(loc).catch(() => undefined);
+  const what = `Cannot ${verb} ${info ? describe(ref, info) : ref}`;
+  if (covering.reconnect) return new SiteActionError(disconnectedMessage(await connectionState(site.page), what));
+  return new SiteActionError(`${what}: a popup is covering the page ("${covering.text}"). Use the popup's buttons, or press Escape to close it, then try again.`);
+}
+
+/**
+ * If a popup overlay covers the element (a real click would land on the overlay), the text of
+ * the topmost popup and whether it is the client's "You have been disconnected" popup.
+ */
+export async function popupCovering(page: Page, loc: Locator): Promise<{ text: string; reconnect: boolean } | undefined> {
   const covered = await loc
     .evaluate((el) => {
       if (el.closest('.ps-popup') || !document.querySelector('.ps-overlay')) return false;
@@ -291,11 +463,9 @@ async function coveredByPopup(site: ShowdownSite, ref: string, loc: Locator, ver
     })
     .catch(() => false);
   if (!covered) return undefined;
-  const info = await refInfo(loc).catch(() => undefined);
-  const popup = await topPopupText(site.page);
-  return new SiteActionError(
-    `Cannot ${verb} ${info ? describe(ref, info) : ref}: a popup is covering the page ("${popup ?? ''}"). Use the popup's buttons, or press Escape to close it, then try again.`,
-  );
+  const conn = await connectionState(page).catch(() => undefined);
+  if (conn?.popup) return { text: conn.popup.text, reconnect: true };
+  return { text: (await topPopupText(page)) ?? '', reconnect: false };
 }
 
 async function explainActionFailure(site: ShowdownSite, ref: string, loc: Locator, verb: string, err: unknown): Promise<SiteActionError> {
@@ -406,6 +576,9 @@ export function normalizeKey(key: string): string {
 export async function pressKey(site: ShowdownSite, key: string): Promise<void> {
   const k = normalizeKey(key);
   if (!k) throw new SiteActionError('pressKey needs a key name such as "Enter", "Escape", "Tab", "ArrowDown" or "Control+a".');
+  // Escape closes the topmost popup – for the "You have been disconnected" popup that is the same
+  // as "Work offline": the client would never offer to reconnect again.
+  if (k === 'Escape') await assertNoReconnectPopup(site.page, 'Not pressing Escape');
   try {
     await site.page.keyboard.press(k);
   } catch (err) {
@@ -784,10 +957,13 @@ async function openRoomIds(page: Page): Promise<string[]> {
 /**
  * Close popups that grey out the page (semimodal/modal overlays) with Escape, the
  * way a human dismisses them before doing something else. Returns their texts.
+ * Never closes the client's "You have been disconnected" popup: throws a SiteActionError
+ * that names it instead (the next step could not work while disconnected anyway).
  */
 export async function dismissBlockingPopups(page: Page, max = 4): Promise<string[]> {
   const texts: string[] = [];
   for (let i = 0; i < max; i++) {
+    await assertNoReconnectPopup(page, texts.length ? `Closed ${texts.length} popup(s), then stopped` : 'Stopped');
     const top = await page.evaluate(() => {
       const overlays = Array.from(document.querySelectorAll('.ps-overlay')) as HTMLElement[];
       const last = overlays[overlays.length - 1];

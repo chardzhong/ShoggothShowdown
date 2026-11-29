@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  DexNotFoundError,
   HttpStatusError,
   NetworkError,
   SiteData,
@@ -9,6 +10,7 @@ import {
   calcStats,
   defensiveProfile,
   describeEvolution,
+  describeMoveMatchup,
   detailsLine,
   effectivenessFromChart,
   findRandbatsKey,
@@ -26,6 +28,7 @@ import {
   formatTypeEntry,
   formatUser,
   levenshtein,
+  moveEffectiveness,
   normalizeFormatId,
   normalizeReplayId,
   parseBattleLog,
@@ -33,6 +36,8 @@ import {
   parsePkmnRandbatsEntry,
   parseTypeList,
   randbatsSource,
+  statusKindOf,
+  statusMoveImmunity,
   suggestNames,
   summarizeReplay,
   weightBasePower,
@@ -43,6 +48,8 @@ import {
   type NameIndex,
   type TypeChartData,
 } from '../../src/data/site-data.js';
+import { runTool } from '../../src/llm/tool-types.js';
+import { createToolContext, createTools, toolByName } from '../../src/llm/tools.js';
 import type { ShowdownSite } from '../../src/site/site.js';
 import { silentLogger } from '../../src/util/logger.js';
 
@@ -312,7 +319,7 @@ describe('site-data: ladder, users, replays', () => {
 
 type Route = { status: number; body: string } | Error;
 
-function stubSite(routes: Record<string, Route>) {
+function stubSite(routes: Record<string, Route>, extraEntries: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const request = {
     async get(url: string) {
@@ -323,7 +330,13 @@ function stubSite(routes: Record<string, Route>) {
     },
   };
   const names = json<NameIndex>('names-excerpt.json');
-  const entries: Record<string, any> = { garchomp: dex.garchomp, thunderbolt: dex.thunderbolt, rotomwash: dex.rotomwash, charizard: { ...dex.garchomp, name: 'Charizard', types: ['Fire', 'Flying'] } };
+  const entries: Record<string, any> = {
+    garchomp: dex.garchomp,
+    thunderbolt: dex.thunderbolt,
+    rotomwash: dex.rotomwash,
+    charizard: { ...dex.garchomp, name: 'Charizard', types: ['Fire', 'Flying'] },
+    ...extraEntries,
+  };
   const page = {
     async evaluate(fn: (arg: any) => unknown, arg: any) {
       switch (fn.name) {
@@ -460,3 +473,192 @@ describe('site-data: SiteData (stubbed site)', () => {
 });
 
 void silentLogger;
+
+// ---------------------------------------------------------------------------
+// Review regressions
+// ---------------------------------------------------------------------------
+
+const moveData = (name: string, type: string, category: string, extra: Partial<DexMoveData> = {}): DexMoveData => ({
+  ...(dex.thunderbolt as DexMoveData),
+  name,
+  type,
+  category,
+  basePower: category === 'Status' ? 0 : 70,
+  status: '',
+  flags: {},
+  shortDesc: '',
+  desc: '',
+  ...extra,
+});
+const species = (name: string, types: string[], abilities: string[] = []): DexSpeciesData => ({
+  ...(dex.garchomp as DexSpeciesData),
+  name,
+  types,
+  abilities: Object.fromEntries(abilities.map((a, i) => [String(i), a])),
+});
+
+const FREEZE_DRY = moveData('Freeze-Dry', 'Ice', 'Special');
+const THOUSAND_ARROWS = moveData('Thousand Arrows', 'Ground', 'Physical', { basePower: 90, target: 'allAdjacentFoes' });
+const FLYING_PRESS = moveData('Flying Press', 'Fighting', 'Physical', { basePower: 100 });
+const WILL_O_WISP = moveData('Will-O-Wisp', 'Fire', 'Status', { status: 'brn', shortDesc: 'Burns the target.' });
+const SPORE = moveData('Spore', 'Grass', 'Status', { status: 'slp', flags: { powder: 1 }, shortDesc: 'Causes the target to fall asleep.' });
+const THUNDER_WAVE = moveData('Thunder Wave', 'Electric', 'Status', { status: 'par', shortDesc: 'Paralyzes the target.' });
+const TOXIC = moveData('Toxic', 'Poison', 'Status', { shortDesc: 'Badly poisons the target. Poison types can\'t miss.' });
+const SWORDS_DANCE = moveData('Swords Dance', 'Normal', 'Status', { target: 'self', shortDesc: "Raises the user's Attack by 2." });
+
+describe('site-data: moves with their own type rules and status immunities (tools-1)', () => {
+  it('moveEffectiveness: Freeze-Dry, Thousand Arrows, Flying Press', () => {
+    assert.equal(moveEffectiveness(FREEZE_DRY, ['Water', 'Flying'], chart9), 4);
+    assert.equal(moveEffectiveness(FREEZE_DRY, ['Water'], chart9), 2);
+    assert.equal(moveEffectiveness(THOUSAND_ARROWS, ['Electric', 'Flying'], chart9), 2);
+    assert.equal(moveEffectiveness(THOUSAND_ARROWS, ['Flying'], chart9), 1);
+    assert.equal(moveEffectiveness(FLYING_PRESS, ['Normal'], chart9), 2);
+    assert.equal(moveEffectiveness(FLYING_PRESS, ['Grass', 'Fighting'], chart9), 4);
+    assert.equal(moveEffectiveness(FLYING_PRESS, ['Ghost'], chart9), 0);
+    assert.equal(moveEffectiveness(dex.earthquake as DexMoveData, ['Electric', 'Flying'], chart9), 0);
+    assert.equal(moveEffectiveness(FREEZE_DRY, [], chart9), 1);
+  });
+
+  it('statusMoveImmunity / statusKindOf, per generation', () => {
+    assert.equal(statusKindOf(WILL_O_WISP), 'brn');
+    assert.equal(statusKindOf(TOXIC), 'tox');
+    assert.equal(statusKindOf(dex.thunderbolt as DexMoveData), undefined);
+    assert.match(statusMoveImmunity(WILL_O_WISP, ['Fire'], chart9) ?? '', /Fire types cannot be burned/);
+    assert.match(statusMoveImmunity(SPORE, ['Grass', 'Poison'], chart9) ?? '', /Grass types are immune to powder/);
+    assert.match(statusMoveImmunity(THUNDER_WAVE, ['Electric'], chart9) ?? '', /Electric types cannot be paralyzed/);
+    assert.match(statusMoveImmunity(THUNDER_WAVE, ['Dragon', 'Ground'], chart9) ?? '', /Ground types are immune to Thunder Wave/);
+    assert.match(statusMoveImmunity(TOXIC, ['Steel', 'Flying'], chart9) ?? '', /Steel types cannot be poisoned \(unless the user has Corrosion\)/);
+    assert.equal(statusMoveImmunity(THUNDER_WAVE, ['Water', 'Flying'], chart9), undefined);
+    assert.equal(statusMoveImmunity(THUNDER_WAVE, ['Electric'], chart1), undefined, 'gen 1 Electric types can be paralyzed');
+  });
+
+  it('describeMoveMatchup: no chart multiplier for status moves', () => {
+    const wisp = describeMoveMatchup(WILL_O_WISP, 'Rapidash (Fire)', ['Fire'], chart9);
+    assert.match(wisp, /^Will-O-Wisp \(Fire, status move\) vs Rapidash \(Fire\): no effect – Fire types cannot be burned/);
+    assert.doesNotMatch(wisp, /½x/);
+    const twave = describeMoveMatchup(THUNDER_WAVE, 'Gyarados (Water/Flying)', ['Water', 'Flying'], chart9);
+    assert.match(twave, /status move – the type chart does not apply/);
+    assert.doesNotMatch(twave, /\dx/);
+    assert.match(describeMoveMatchup(SWORDS_DANCE, 'Gyarados', ['Water', 'Flying'], chart9), /targets the user, so type matchups do not apply/);
+    assert.match(describeMoveMatchup(THUNDER_WAVE, 'Umbreon (Dark)', ['Dark'], chart9), /fails if the user has Prankster/);
+    const rocks = moveData('Stealth Rock', 'Rock', 'Status', { target: 'foeSide' });
+    assert.match(describeMoveMatchup(rocks, 'Charizard (Fire/Flying)', ['Fire', 'Flying'], chart9), /deals 50% of max HP on each switch-in \(Rock is 4x/);
+  });
+
+  it('SiteData.typeMatchup (the type_matchup tool) uses them', async () => {
+    const extra = {
+      freezedry: FREEZE_DRY,
+      thousandarrows: THOUSAND_ARROWS,
+      willowisp: WILL_O_WISP,
+      spore: SPORE,
+      thunderwave: THUNDER_WAVE,
+      earthquake: dex.earthquake,
+      gyarados: species('Gyarados', ['Water', 'Flying'], ['Intimidate', 'Moxie']),
+      zapdos: species('Zapdos', ['Electric', 'Flying'], ['Pressure', 'Static']),
+      rapidash: species('Rapidash', ['Fire'], ['Run Away', 'Flash Fire']),
+      venusaur: species('Venusaur', ['Grass', 'Poison'], ['Overgrow', 'Chlorophyll']),
+      pikachu: species('Pikachu', ['Electric'], ['Static', 'Lightning Rod']),
+    };
+    const data = new SiteData(stubSite({}, extra).site, { urls: { pkmnRandbats: null } });
+    assert.match(await data.typeMatchup('Freeze-Dry', 'Gyarados'), /^Freeze-Dry \(Ice, Special, 70 BP\) vs Gyarados \(Water\/Flying\): 4x – super effective/);
+    assert.match(await data.typeMatchup('Thousand Arrows', 'Zapdos'), /vs Zapdos \(Electric\/Flying\): 2x – super effective/);
+    assert.match(await data.typeMatchup('Will-O-Wisp', 'Rapidash'), /no effect – Fire types cannot be burned/);
+    assert.match(await data.typeMatchup('Spore', 'Venusaur'), /no effect – Grass types are immune to powder/);
+    assert.match(await data.typeMatchup('Thunder Wave', 'Pikachu'), /no effect – Electric types cannot be paralyzed/);
+    assert.match(await data.typeMatchup('Ground', 'Water/Flying'), /^Ground vs Water\/Flying: 0x – no effect \(immune\)/);
+    assert.match(await data.typeMatchup('Earthquake', 'Rotom-Wash'), /Abilities that matter: Levitate: immune to Ground/);
+    const arrows = await data.typeMatchup('Thousand Arrows', 'Rotom-Wash');
+    assert.match(arrows, /2x – super effective \(Thousand Arrows also hits Flying types and Levitate users\)/);
+    assert.doesNotMatch(arrows, /Levitate: immune/);
+    assert.match(await data.typeMatchup('Garchomp', 'Rotom-Wash'), /^Matchup \(gen 9 type chart\)/);
+    await assert.rejects(data.typeMatchup('Fire', 'Garchmp'), (e: unknown) => e instanceof DexNotFoundError && /Unknown Pokémon 'Garchmp'/.test((e as Error).message));
+  });
+});
+
+describe('site-data: dex_lookup / type_matchup default to the current battle\'s generation (tools-2)', () => {
+  const tools = createTools();
+  function ctxWith(currentBattle: string | undefined) {
+    const calls: Array<[string, unknown]> = [];
+    const data = {
+      async lookup(_name: string, _kind: string, gen?: number) {
+        calls.push(['lookup', gen]);
+        return 'entry';
+      },
+      async typeMatchup(_a: string, _d: string, gen?: number) {
+        calls.push(['typeMatchup', gen]);
+        if (_a === 'bad') throw new SiteDataError("Unknown type 'Fairy'.");
+        return 'matchup';
+      },
+    } as unknown as SiteData;
+    const ctx = createToolContext({ site: { logger: silentLogger } as unknown as ShowdownSite, data });
+    ctx.state.currentBattle = currentBattle;
+    return { ctx, calls };
+  }
+  const call = (ctx: ReturnType<typeof ctxWith>['ctx'], name: string, input: unknown) => runTool(toolByName(tools, name)!, ctx, input);
+
+  it('uses the battle\'s gen when none is given, and says so', async () => {
+    const { ctx, calls } = ctxWith('battle-gen4randombattle-123');
+    const dexRes = await call(ctx, 'dex_lookup', { name: 'Gengar' });
+    const tm = await call(ctx, 'type_matchup', { attacker: 'Dragon', defender: 'Togekiss' });
+    assert.deepEqual(calls, [['lookup', 4], ['typeMatchup', 4]]);
+    assert.match(dexRes.text, /^entry\n\(Gen 4 data: the generation of your current battle, gen4randombattle\. Pass gen for another generation\.\)$/);
+    assert.match(tm.text, /Gen 4 data/);
+    const err = await call(ctx, 'type_matchup', { attacker: 'bad', defender: 'Togekiss' });
+    assert.equal(err.isError, true);
+    assert.match(err.text, /Unknown type 'Fairy'\. \(Gen 4 data: the generation of your current battle/);
+  });
+
+  it('an explicit gen wins; gen 9 battles and no battle use the latest data', async () => {
+    const a = ctxWith('battle-gen4randombattle-123');
+    await call(a.ctx, 'dex_lookup', { name: 'Gengar', gen: 7 });
+    assert.deepEqual(a.calls, [['lookup', 7]]);
+    const b = ctxWith('battle-gen9randombattle-5');
+    const r = await call(b.ctx, 'type_matchup', { attacker: 'Dragon', defender: 'Togekiss' });
+    assert.equal(r.text, 'matchup');
+    const c = ctxWith(undefined);
+    await call(c.ctx, 'dex_lookup', { name: 'Gengar' });
+    assert.deepEqual([...b.calls, ...c.calls], [['typeMatchup', undefined], ['lookup', undefined]]);
+  });
+});
+
+describe('site-data: HTTP cache is bounded (data-1)', () => {
+  const RP = 'https://replay.pokemonshowdown.com/';
+  const replayJson = json('replay-gen9randombattle.json');
+  const routes = (): Record<string, Route> => ({
+    [`${RP}gen9randombattle-1.json`]: ok(replayJson),
+    [`${RP}gen9randombattle-2.json`]: ok(replayJson),
+    [`${RP}gen9randombattle-3.json`]: ok(replayJson),
+    'https://pokemonshowdown.com/users/player1.json': ok(json('user.json')),
+    'https://pokemonshowdown.com/users/player2.json': ok(json('user.json')),
+    'https://play.pokemonshowdown.com/data/sets/gen9ou.json': ok(json('sets-gen9ou.json')),
+  });
+  const cacheOf = (d: SiteData) => (d as unknown as { http: Map<string, unknown> }).http;
+
+  it('keeps at most maxCachedResponses replays / dynamic responses (least recently used dropped); static files stay', async () => {
+    const { site, calls } = stubSite(routes());
+    const data = new SiteData(site, { urls: { pkmnRandbats: null }, maxCachedResponses: 2 });
+    await data.sets('Garchomp', 'gen9ou');
+    await data.replay('gen9randombattle-1');
+    await data.replay('gen9randombattle-2');
+    await data.replay('gen9randombattle-1'); // cached, and now the most recently used
+    assert.equal(calls.filter((c) => c.endsWith('gen9randombattle-1.json')).length, 1);
+    await data.replay('gen9randombattle-3'); // drops replay 2
+    await data.user('Player1'); // drops replay 1
+    assert.equal(cacheOf(data).size, 3, 'two responses + the static sets file');
+    await data.replay('gen9randombattle-2');
+    assert.equal(calls.filter((c) => c.endsWith('gen9randombattle-2.json')).length, 2, 'evicted replay fetched again');
+    await data.sets('Garchomp', 'gen9ou');
+    assert.equal(calls.filter((c) => c.endsWith('sets/gen9ou.json')).length, 1, 'static data file kept');
+  });
+
+  it('expired dynamic responses are dropped, not kept until the same URL is fetched again', async (t) => {
+    const { site } = stubSite(routes());
+    let now = 1_000_000;
+    t.mock.method(Date, 'now', () => now);
+    const data = new SiteData(site, { urls: { pkmnRandbats: null }, dynamicCacheTtlMs: 1000 });
+    await data.user('Player1');
+    now += 5000;
+    await data.user('Player2');
+    assert.deepEqual([...cacheOf(data).keys()], ['https://pokemonshowdown.com/users/player2.json']);
+  });
+});

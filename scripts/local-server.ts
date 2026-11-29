@@ -6,5 +6,4 @@ const server = await startLocalServer({ port, log: (l) => process.stderr.write(l
 process.stderr.write(`Local Showdown server ready: ${server.url}\n`);
 process.stderr.write(`Use it with: npm run shoggoth -- play --server-port ${server.port} … (or selfplay --port ${server.port})\n`);
 const shutdown = () => void server.stop().then(() => process.exit(0));
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, shutdown);
