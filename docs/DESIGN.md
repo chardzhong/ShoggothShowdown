@@ -24,7 +24,8 @@ src/
     site.ts           ShowdownSite: launch Chromium (proxy-aware), open the client, optional
                       serverOverride (rewrites config.js to use a local server + local-server
                       compatibility shim), waitConnected (a name from the server, then up to 10 s
-                      for app.user.loaded), disable animations via Options, close
+                      for app.user.loaded), disable animations via Options, close; a headed
+                      launch without a display fails with one line (NO_DISPLAY_MESSAGE)
     refs.ts           element refs (data-shoggoth-ref="e12"), collectElements(), formatElements()
     actions.ts        human primitives: click, typeText, pressKey, hover(+tooltip), selectOption,
                       scroll, navigate, wait, screenshot (JPEG); connectionState / reconnect (the
@@ -68,7 +69,7 @@ src/
   dev/local-server.ts runs a local Showdown server (pokemon-showdown devDependency or SHOGGOTH_PS_DIR),
                       local-test settings applied in memory by a preload
   cli.ts              `shoggoth play | mcp | observe | selfplay | local-server`
-scripts/local-server.ts  `npm run local-server -- [PORT]`
+scripts/local-server.ts  `npm run local-server -- [PORT]` (runs cli.ts local-server)
 test/
   helpers/          local-server (re-export), local-site (local server + real client tabs),
                     battle-pair (two logged-in tabs in a battle), fake-anthropic
@@ -89,7 +90,7 @@ to the official server are never modified. The only wire changes are for *local*
 `/msgroom ROOM, …` (or after a comma, e.g. inside `/pm USER, …`) – so a local server never uploads to
 the official replay service. On top of that, a local server started by `dev/local-server.ts` has its
 `loginserver` pointed at an unroutable local URL. Laddering is off by default (Showdown lets players
-opt out of being matched with bots); the CLI prints a notice when it is enabled.
+opt out of being matched with bots); the CLI prints a notice when it is enabled for the official server.
 
 ## Ground rules for all code
 
@@ -127,8 +128,8 @@ Facts verified against the live client (see `test/fixtures/dom-probe/*.html`). T
 is at https://github.com/smogon/pokemon-showdown-client (`play.pokemonshowdown.com/src/oldclient/*.js`
 is what play.pokemonshowdown.com serves; `client-battle.js` builds the battle controls,
 `client-topbar.js` the popups/options, `client-mainmenu.js` the main menu & challenges,
-`battle-tooltips.ts` the tooltips). A clone may exist at
-`/tmp/claude-0/-home-user-ShoggothShowdown/9f3018aa-cc5b-5733-91db-35a4fc382952/scratchpad/psclient`.
+`battle-tooltips.ts` the tooltips). To read the source locally, clone that repo
+(`git clone --depth 1 https://github.com/smogon/pokemon-showdown-client`) somewhere outside this checkout.
 
 * Rooms are `div.ps-room` with `id="room-<roomid>"`; hidden rooms have `display:none`. Tabs:
   `.tabbar a.roomtab[href="/<roomid>"]` (`.cur` = focused). Close: `button[name=closeRoom][value=<roomid>]`.
@@ -211,9 +212,12 @@ disconnected (`connectionState().disconnected`), popup shown or not.
 ### `site/observe.ts`
 ```ts
 export async function observeSite(site: ShowdownSite, opts?: { maxElements?: number; maxTextChars?: number }): Promise<SiteObservationEx>;
-// SiteObservationEx = SiteObservation + { challenges, popups, search, sideRoomId?, disconnected?: ConnectionState }
+// SiteObservationEx = SiteObservation + { challenges, popups, search, sideRoomId?, disconnected?: ConnectionState,
+//   server?: { host, port } (set from the site's serverOverride: a test server) }
 export function renderSiteObservation(obs: SiteObservation): string; // compact text incl. element list
 ```
+On a test server the header names it ("…, on the test server localhost:8000, not the official server"):
+the page itself is always the official client.
 Untrusted text is tagged by who wrote it (`PageHelpers.authorOf` / `untrustedTag`), never by its text:
 * other users' lines are prefixed `[chat from NAME – untrusted]`, also lines the client shows without
   the name (battle-log `/raw` boxes, a PM partner's `/invite`);
@@ -278,6 +282,11 @@ never read as the rejection of a later choice. A click on a ref that is gone (th
 fails at once with "observe the battle again". The result (`ended`) is read only from the
 server's `.battle-history` lines, never from chat; chat lines are tagged as untrusted. While the
 client is disconnected, `BattleObservationDetail.disconnected` says what is wrong and how to reconnect.
+`BattleObservationDetail.spectator` is true when this browser is not a player in the battle (the
+client set no `room.side`, and the logged-in name is neither player's): `you` / `opponent` are then
+the near (bottom) and far (top) sides, `renderBattle` labels them "Near side (bottom)" / "Far side
+(top)" with no "(you won)" / "(you lost)", and both players' chat is tagged "(player)". A player's
+observation is unchanged (the name check covers the moment before the client sets `room.side`).
 
 ### `data/site-data.ts`
 ```ts
@@ -305,8 +314,9 @@ The dex and type chart come from the client loaded in the tab (`Dex.forGen(n)` f
 Sample sets come from `play.pokemonshowdown.com/data/sets/`; random-battle sets from the Showdown
 server's own generator data (github.com/smogon/pokemon-showdown `data/random-battles/`), optionally
 with item lists from pkmn.github.io/randbats. HTTP requests use `site.context.request` (same proxy as
-the browser). Ladder, user and replay responses are cached for `dynamicCacheTtlMs`, at most
-`maxCachedResponses` of them (least recently used dropped first); static data files are kept.
+the browser). Ladder, user and replay-search responses are cached for `dynamicCacheTtlMs`, and single
+replays (which never change) until evicted; at most `maxCachedResponses` of these in all (least
+recently used dropped first). Static data files are kept and do not count.
 `replay()` keeps only battle events from the uploaded log: chat and HTML lines are dropped, `-message`
 only for the server's "NAME forfeited." / "NAME lost due to inactivity." about a player, a move name
 only when it is shaped like one, a winner only when it is one of the players; the summary says that
@@ -503,17 +513,30 @@ Appends `response.content` unchanged; handles `refusal`, `max_tokens`, `pause_tu
 
 ### `mcp/server.ts` and `cli.ts`
 `createMcpServer(opts)` / `runMcpStdio(opts)` register every registry tool plus `status` and
-`open_site`; page tools run one at a time; the browser opens on the first call and is reopened if it
-crashed. `open_site` refuses while a battle is running unless `force` is set, and `force` is refused
-too unless `allowForfeit` (abandoning a battle to the timer is forfeiting it).
+`open_site`; every registry tool call (data tools and `wait` included) and `open_site` run one at a
+time through a single queue, so a lookup sent in parallel waits behind a running `wait_for_turn`;
+only `status` never waits. The browser opens on the first registry call (a data tool's too) and is
+reopened if it crashed. A failed browser launch comes back as a short error (no ANSI codes, no
+Playwright call log); a headed one without a display says so and suggests `open_site` with
+`headed: false`. `open_site` refuses while a battle is running unless `force` is set, and `force` is
+refused too unless `allowForfeit` (abandoning a battle to the timer is forfeiting it).
 `waitTimeoutSeconds` (default 45) is the `timeout_seconds` default of `wait_for_turn` /
 `wait_for_battle`: it is passed to `createTools({ defaultWaitSeconds })`, named in the server
 instructions and filled in when a call omits it.
 
 `cli.ts`: `main(argv, deps?)` returns the exit code; `parseCli(argv, env?)` parses without side
-effects. After the agent stops, `play` looks at every battle it started that has no result: one that
-ended meanwhile gets its result, one only spectated is left alone, and one still in progress is
-played to the end by the heuristic player (never after Ctrl-C); such a run exits 1.
+effects; `runAsProgram(argv)` is what running the file does (Node.js version warning, `loadDotEnv`,
+`main`, exit) – `scripts/local-server.ts` calls it with `local-server`, and importing `cli.ts` never
+runs anything (`isEntryPoint`). `loadDotEnv` fills unset (or blank) variables from `.env` one at a
+time, but never pairs a password with another account (with a notice): it drops the file's
+`PS_PASSWORD` when `PS_USERNAME` was set outside the file and the file names another account, and the
+outside `PS_PASSWORD` when `PS_USERNAME` comes from the file and the file has a different password of
+its own. It reads the file's pair with `util.parseEnv` through a namespace import, so an old Node.js
+still reaches the version warning. `observe --battle` exits 1 when the room still shows no battle
+(no players, turn 0, empty log) after waiting up to 15 s for the server: a wrong or expired id. After the agent stops, `play` looks at every battle it
+started that has no result: one that ended meanwhile gets its result, one only spectated is left
+alone, and one still in progress is played to the end by the heuristic player (never after Ctrl-C);
+such a run exits 1.
 
 ### `dev/local-server.ts`
 `startLocalServer({ port?, log?, timeoutMs?, root? })` → `{ port, url, process, stop() }`. The server
@@ -535,5 +558,6 @@ SIGKILL.
   by clicking. The client itself loads from play.pokemonshowdown.com; site-data tests read the public
   JSON read-only and skip checks whose host is unreachable.
 * Unit tests for scrapers can load `test/fixtures/dom-probe/*.html` (or freshly captured fixtures)
-  into a page with `page.setContent()`.
+  into a page with `page.setContent()`. Unit tests launch headless Chromium too (no Showdown server);
+  without it, their browser suites are cancelled.
 * Claude is never called in tests: inject a fake `AnthropicLike` (`test/helpers/fake-anthropic.ts`).

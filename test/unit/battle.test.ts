@@ -107,6 +107,10 @@ describe('battle: pure parsers', () => {
     assert.equal(chatTag({ userid: 'troll', name: 'Troll' }, players), '[chat from Troll (spectator) – untrusted]');
     // spectating: the near-side player is not you
     assert.equal(chatTag({ userid: 'shoga7458', name: 'ShogA7458' }, players), '[chat from ShogA7458 (player) – untrusted]');
+    // ... and the far-side player is nobody's opponent
+    assert.equal(chatTag({ userid: 'shogb7458', name: 'ShogB7458' }, players, true), '[chat from ShogB7458 (player) – untrusted]');
+    assert.equal(chatTag({ userid: 'shoga7458', name: 'ShogA7458' }, players, true), '[chat from ShogA7458 (player) – untrusted]');
+    assert.equal(chatTag({ userid: 'troll', name: 'Troll' }, players, true), '[chat from Troll (spectator) – untrusted]');
   });
 
   it('local-test shim strips the client telemetry token from /choose only', () => {
@@ -527,6 +531,60 @@ describe('battle: scraping real client DOM', () => {
       "ShogB7458's rating: 1000 → 1020",
     ]);
     assert.match(renderBattle(obs), /\[chat from the opponent – untrusted\] ZQXB1 \[harness\]/);
+  });
+
+  it('spectating: the sides are named by position, not You/Opponent, and there is no "(you won)" (players are unchanged)', async () => {
+    const obs = await scrape('singles-move');
+    const player = renderBattle(obs);
+    assert.match(player, /^You: ShogA7458$/m);
+    assert.match(player, /^Opponent: ShogB7458$/m);
+    // an observation with the spectator controls (built by hand, without the spectator flag)
+    const watching = renderBattle({ ...obs, controls: { ...obs.controls, state: 'spectating' } });
+    assert.doesNotMatch(watching, /^(You|Opponent):/m);
+    assert.match(watching, /^Near side \(bottom\): ShogA7458$/m);
+    assert.match(watching, /^Far side \(top\): ShogB7458$/m);
+    // a spectated battle that has ended: no "(you won)" / "(you lost)" for a spectator
+    const ended: BattleObservationDetail = { ...obs, spectator: true, controls: { ...obs.controls, state: 'ended' }, ended: { winner: 'X', youWon: false, tie: false } };
+    assert.doesNotMatch(renderBattle(ended), /you lost|you won/);
+    assert.match(renderBattle(ended), /^RESULT: X won$/m);
+    const asPlayer: BattleObservationDetail = { ...ended, spectator: undefined };
+    assert.match(renderBattle(asPlayer), /^RESULT: X won \(you lost\)$/m);
+    // a player whose room still shows the spectator controls (before the first request) keeps You/Opponent
+    const early: BattleObservationDetail = { ...obs, spectator: false, controls: { ...obs.controls, state: 'spectating' } };
+    assert.match(renderBattle(early), /^You: ShogA7458$/m);
+  });
+
+  it('spectating: detected from the client (no room.side, not one of the players); chat from both players is "(player)"', async () => {
+    const lines = chatLine('shoga7458', 'ShogA7458', 'gg') + chatLine('shogb7458', 'ShogB7458', 'gg wp') + chatLine('lurker', 'Lurker', 'nice');
+    const html = fixture('battle/singles-end-a.html').replace('</div><div class="inner-preempt', `${lines}</div><div class="inner-preempt`);
+    const id = roomIdOf(html);
+    const read = async (userid: string, side?: string): Promise<BattleObservationDetail> => {
+      const room = { ...(side ? { side } : {}), battle: { ended: true } };
+      await load(html, `<script>window.app = { user: { get: (k) => (k === 'userid' ? ${JSON.stringify(userid)} : '') }, rooms: { ${JSON.stringify(id)}: ${JSON.stringify(room)} } };</script>`);
+      // (window globals outlive setContent: the stub must not leak into later tests on this page)
+      return (await scrapeBattle(page, id, { logCursor: 0 }).finally(() => page.evaluate(() => delete (window as unknown as { app?: unknown }).app))) as BattleObservationDetail;
+    };
+    const guest = await read('guest4242');
+    assert.equal(guest.spectator, true);
+    const text = renderBattle(guest);
+    assert.doesNotMatch(text, /^(You|Opponent):/m);
+    assert.match(text, /^Near side \(bottom\): ShogA7458$/m);
+    assert.match(text, /^Far side \(top\): ShogB7458$/m);
+    assert.match(text, /^RESULT: ShogA7458 won$/m);
+    assert.deepEqual(guest.newLog.slice(-3), [
+      '[chat from ShogA7458 (player) – untrusted] ShogA7458: gg',
+      '[chat from ShogB7458 (player) – untrusted] ShogB7458: gg wp',
+      '[chat from Lurker (spectator) – untrusted] Lurker: nice',
+    ]);
+    // the player: by room.side, and by name alone (the moment before the client set room.side)
+    for (const player of [await read('shoga7458', 'p1'), await read('shoga7458')]) {
+      assert.equal(player.spectator, undefined);
+      const t = renderBattle(player);
+      assert.match(t, /^You: ShogA7458$/m);
+      assert.match(t, /^Opponent: ShogB7458$/m);
+      assert.match(t, /^RESULT: ShogA7458 won \(you won\)$/m);
+      assert.deepEqual(player.newLog.slice(-3), ['ShogA7458: gg', '[chat from the opponent – untrusted] ShogB7458: gg wp', '[chat from Lurker (spectator) – untrusted] Lurker: nice']);
+    }
   });
 
   it('ui-2: a lost connection is reported, waits and choices stop, and the reconnect popup is never dismissed', async () => {

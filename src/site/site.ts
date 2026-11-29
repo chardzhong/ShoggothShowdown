@@ -48,13 +48,33 @@ export async function launchBrowser(
   signals: Pick<LaunchOptions, 'handleSIGINT' | 'handleSIGTERM' | 'handleSIGHUP'> = {},
 ): Promise<Browser> {
   const o = resolveSiteOptions(opts);
-  return chromium.launch({
-    headless: o.headless,
-    slowMo: o.slowMo || undefined,
-    executablePath: o.executablePath,
-    proxy: o.proxy ? { server: o.proxy, bypass: 'localhost,127.0.0.1,::1' } : undefined,
-    ...signals,
-  });
+  try {
+    return await chromium.launch({
+      headless: o.headless,
+      slowMo: o.slowMo || undefined,
+      executablePath: o.executablePath,
+      proxy: o.proxy ? { server: o.proxy, bypass: 'localhost,127.0.0.1,::1' } : undefined,
+      ...signals,
+    });
+  } catch (err) {
+    const clear = noDisplayLaunchMessage(err instanceof Error ? err.message : String(err), o.headless);
+    if (clear) throw new Error(clear, { cause: err });
+    throw err;
+  }
+}
+
+/** What a headed launch without a display fails with, instead of Playwright's ~30-line dump. */
+export const NO_DISPLAY_MESSAGE = '--headed needs a display (no $DISPLAY / X server found): leave out --headed or run under xvfb-run.';
+
+/**
+ * The one-line message for a browser launch that failed because a headed browser found no display
+ * (Playwright's "launched a headed browser without having a XServer running", Chromium's "Missing X
+ * server or $DISPLAY"), else undefined. Decided from the error message alone: checking $DISPLAY
+ * first would refuse setups that work (Wayland, macOS).
+ */
+export function noDisplayLaunchMessage(launchError: string, headless: boolean): string | undefined {
+  if (headless) return undefined;
+  return /XServer|X server|\$DISPLAY|cannot open display/i.test(launchError) ? NO_DISPLAY_MESSAGE : undefined;
 }
 
 /** The config.js addition that points the real client at another game server. */

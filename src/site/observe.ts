@@ -4,7 +4,7 @@
  * a compact text rendering of the focused room, and the interactive elements
  * (with refs for actions.ts).
  */
-import type { ChallengeObservation, InteractiveElement, PopupObservation, RoomTab, SiteObservation } from '../types.js';
+import type { ChallengeObservation, InteractiveElement, PopupObservation, RoomTab, ServerOverride, SiteObservation } from '../types.js';
 import { collectElements, formatElements } from './refs.js';
 import type { ShowdownSite } from './site.js';
 import { disconnectedMessage, ensurePageHelpers, type ConnectionState, type PageHelpers } from './actions.js';
@@ -56,6 +56,8 @@ export interface SiteObservationEx extends SiteObservation {
   search: SearchState;
   /** Set when the client lost its connection: its "You have been disconnected" popup, if shown. */
   disconnected?: ConnectionState;
+  /** Set when the client plays on a test server instead of the official one (the site's serverOverride). */
+  server?: Pick<ServerOverride, 'host' | 'port'>;
 }
 
 /** One block of visibleText (popup, current room, side room). */
@@ -459,6 +461,9 @@ export async function observeSite(site: ShowdownSite, opts: { maxElements?: numb
     visibleText: composeVisibleText(st.sections, opts.maxTextChars ?? 2500),
   };
   if (st.conn.disconnected) out.disconnected = st.conn;
+  // the page is always the official client's: only its WebSocket goes to a test server
+  const so = site.options?.serverOverride;
+  if (so) out.server = { host: so.host, port: so.port };
   return out;
 }
 
@@ -472,7 +477,7 @@ export function renderSiteObservation(obs: SiteObservation): string {
   const out: string[] = [];
   const dc = ex.disconnected;
   out.push(
-    `Pokémon Showdown client (${obs.url}) — ${
+    `Pokémon Showdown client (${obs.url}${ex.server ? `, on the test server ${ex.server.host}:${ex.server.port}, not the official server` : ''}) — ${
       obs.connected
         ? 'connected'
         : dc

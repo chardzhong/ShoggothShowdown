@@ -152,6 +152,19 @@ describe('observe', () => {
     assert.match(text, /name=acceptChallenge/);
   });
 
+  it('the header names the test server when the client plays on one (and only then)', async () => {
+    await page.setContent(homePage(''));
+    const official = await observeSite(site);
+    assert.equal(official.server, undefined);
+    const header = (t: string) => t.split('\n')[0]!;
+    assert.equal(header(renderSiteObservation(official)), `Pokémon Showdown client (${official.url}) — connected`);
+    assert.doesNotMatch(renderSiteObservation(official), /test server/);
+    const local = { ...site, options: { serverOverride: { host: 'localhost', port: 8000 } } } as unknown as ShowdownSite;
+    const obs = await observeSite(local);
+    assert.deepEqual(obs.server, { host: 'localhost', port: 8000 });
+    assert.equal(header(renderSiteObservation(obs)), `Pokémon Showdown client (${obs.url}, on the test server localhost:8000, not the official server) — connected`);
+  });
+
   it('observeSite: popups come first, with their error text and inputs', async () => {
     const popup = `<div class="ps-overlay" style="position:fixed;inset:0"><div class="ps-popup" style="position:absolute;top:100px;left:400px;background:#fff"><form><p class="error">Someone is already using the name "ProbeAlpha".</p><p><label class="label">Username: <input class="textbox autofocus" type="text" name="username" value="ProbeAlpha"></label></p><p class="buttonbar"><button type="submit" class="button"><strong>Choose name</strong></button> <button type="button" name="close" class="button">Cancel</button></p></form></div></div>`;
     await page.setContent(homePage('', { extra: popup }));

@@ -8,7 +8,8 @@
  *  - `play --server-port … --json` with a fake model (logs in, runs a tool, prints JSON);
  *  - `play --challenge …` with a fake model that stops mid-battle: the harness plays the battle to
  *    its end with the heuristic player, says so, and exits 1;
- *  - `observe --server-port … --screenshot`;
+ *  - `observe --server-port … --screenshot` (the header names the test server), and `observe --battle`
+ *    with a room id that has no battle (exit 1);
  *  - `npx tsx src/cli.ts --help` and, after `npm run build`, `node dist/cli.js --help`.
  */
 import { after, before, describe, it } from 'node:test';
@@ -227,12 +228,18 @@ describe('CLI (local servers only)', { timeout: 1_500_000 }, () => {
       const out = io.stdout.join('\n');
       assert.match(out, new RegExp(name));
       assert.match(out, /Interactive elements/);
+      assert.match(out.split('\n')[0]!, new RegExp(`on the test server localhost:${server.port}, not the official server`));
       assert.ok(existsSync(file));
       assert.equal(readFileSync(file).subarray(1, 4).toString('latin1'), 'PNG');
       // an unused port is reported clearly
       const io2 = capture();
       assert.equal(await main(['observe', '--server-port', '1'], deps(io2)), 1);
       assert.match(io2.stderr.join('\n'), /No server is listening on 127\.0\.0\.1:1/);
+      // a room id with no battle behind it (a typo, or a battle that has expired) is an error, not an empty battle
+      const io3 = capture();
+      assert.equal(await main(['observe', '--server-port', String(server.port), '--battle', 'battle-gen9randombattle-999999'], deps(io3)), 1, io3.all());
+      assert.match(io3.stderr.join('\n'), /No battle in room battle-gen9randombattle-999999|"battle-gen9randombattle-999999" does not exist/, io3.all());
+      assert.deepEqual(io3.stdout, [], 'no empty battle is printed');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

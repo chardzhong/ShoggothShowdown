@@ -6,7 +6,8 @@
  * - The browser opens lazily on the first tool call (from `siteOptions`) and is reused; it is
  *   reopened automatically if it was closed or crashed. `open_site` (re)opens it on request
  *   (e.g. headed), `status` reports the session without touching the page.
- * - Tool calls that operate the page run one at a time (one browser tab = one pair of hands).
+ * - Registry tool calls (data tools and `wait` included) and open_site run one at a time through
+ *   one queue (one browser tab = one pair of hands); only `status` bypasses it.
  * - Tools never throw: failures and policy refusals come back as `isError` results.
  * - Passwords stay in `credentials` (used by the login tool); they never appear in tool output.
  * - stdout belongs to the MCP transport: everything else logs to stderr.
@@ -327,7 +328,7 @@ function alive(site: ShowdownSite): boolean {
   }
 }
 
-/** Runs page-operating tool calls one at a time. */
+/** Runs every registry tool call and open_site one at a time (status bypasses it). */
 class SerialQueue {
   private tail: Promise<unknown> = Promise.resolve();
   pending = 0;
@@ -344,6 +345,39 @@ class SerialQueue {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message || err.name : String(err);
+}
+
+/** What launchErrorText says for a headed browser that found no display. */
+export const NO_DISPLAY_TEXT = 'a headed browser needs a display, and none is available (no X server)';
+
+/** Terminal colour codes (Playwright's call logs carry them). */
+function stripAnsi(s: string): string {
+  return s.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+}
+
+/**
+ * A browser-launch failure (or another error that may carry one) as a short tool message: no ANSI
+ * codes and no Playwright "Browser logs:" / "Call log:" dump, which would hand the client's model
+ * kilobytes of terminal noise. The browser's own error lines ("[pid=…][err] …", e.g. a missing shared
+ * library) are kept, briefly, since they name the cause. A headed launch without a display becomes
+ * NO_DISPLAY_TEXT. No final period: the callers end the sentence.
+ */
+export function launchErrorText(err: unknown): string {
+  const raw = stripAnsi(errorText(err));
+  if (isNoDisplayText(raw)) return NO_DISPLAY_TEXT;
+  const head = raw.split(/\n\s*(?:Browser logs|Call log):/)[0]!.trim().replace(/[\s.]+$/, '') || 'unknown error';
+  const said = [...new Set([...raw.matchAll(/^\s*\[pid=\d+\]\[err\]\s*(.+?)\s*$/gm)].map((m) => m[1]!.slice(0, 200)))].slice(-3);
+  return said.length ? `${head} (the browser reported: ${said.join(' | ')})` : head;
+}
+
+/** Whether an error text is Playwright's / Chromium's "no display" failure. */
+function isNoDisplayText(text: string): boolean {
+  return /XServer|X server|\$DISPLAY|cannot open display/i.test(text);
+}
+
+/** The hint after a failed open: headless only helps when the display was the problem. */
+export function openHint(err: unknown, headed: boolean, fallback: string): string {
+  return headed && launchErrorText(err) === NO_DISPLAY_TEXT ? ' Call open_site with {"headed": false} to run headless, or restart the server without --headed.' : fallback;
 }
 
 function abortError(): Error {
@@ -413,10 +447,11 @@ export async function createMcpServer(opts: ShoggothMcpOptions = {}): Promise<Sh
         try {
           site = await session.get();
         } catch (err) {
-          logger.error('could not open the site:', errorText(err));
+          // the log keeps the whole error (colour codes removed); the model gets the short form
+          logger.error('could not open the site:', stripAnsi(errorText(err)));
           return toCallToolResult({
             isError: true,
-            text: `Could not open the Pokémon Showdown website: ${errorText(err)}. Try open_site again (if headed, the machine needs a display).`,
+            text: `Could not open the Pokémon Showdown website: ${launchErrorText(err)}.${openHint(err, session.headed, ' Try open_site again.')}`,
           });
         }
         session.calls++;
@@ -428,7 +463,10 @@ export async function createMcpServer(opts: ShoggothMcpOptions = {}): Promise<Sh
         logger.debug(`${tool.name} → ${res.isError ? 'error' : 'ok'} in ${Date.now() - started}ms`);
         return toCallToolResult(res);
       }),
-    ).catch((err) => toCallToolResult({ isError: true, text: `${tool.name} failed: ${errorText(err)}` }));
+    ).catch((err) => {
+      logger.error(`${tool.name} failed:`, stripAnsi(errorText(err)));
+      return toCallToolResult({ isError: true, text: `${tool.name} failed: ${launchErrorText(err)}` });
+    });
   }
 
   const names = new Set<string>();
@@ -553,15 +591,20 @@ export async function createMcpServer(opts: ShoggothMcpOptions = {}): Promise<Sh
           try {
             await session.reopen({ headed: args.headed });
           } catch (err) {
+            logger.error('could not open the site:', stripAnsi(errorText(err)));
+            // session.headed: a headed setting carried over from --headed gets the hint too
             return toCallToolResult({
               isError: true,
-              text: `Could not open the site: ${errorText(err)}${args.headed ? ' (a headed browser needs a display – try headed: false)' : ''}.`,
+              text: `Could not open the site: ${launchErrorText(err)}.${openHint(err, session.headed, '')}`,
             });
           }
           session.calls++;
           return toCallToolResult({ text: `Opened the web client.\n${await statusText()}` });
         }),
-      ).catch((err) => toCallToolResult({ isError: true, text: `open_site failed: ${errorText(err)}` })),
+      ).catch((err) => {
+        logger.error('open_site failed:', stripAnsi(errorText(err)));
+        return toCallToolResult({ isError: true, text: `open_site failed: ${launchErrorText(err)}` });
+      }),
   );
 
   let closed = false;

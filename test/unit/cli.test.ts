@@ -25,6 +25,7 @@ import {
   exitCodeFor,
   loadDotEnv,
   main,
+  missingBattleMessage,
   nodeVersionWarning,
   normalizeOptionalValues,
   parseCli,
@@ -50,9 +51,9 @@ import {
   startLocalServer,
 } from '../../src/dev/local-server.js';
 import type { ClaudeAgentOptions, RunExtra } from '../../src/llm/agent.js';
-import { DEFAULT_MCP_WAIT_SECONDS, createMcpServer, describePolicy, mcpInstructions } from '../../src/mcp/server.js';
+import { DEFAULT_MCP_WAIT_SECONDS, NO_DISPLAY_TEXT, createMcpServer, describePolicy, launchErrorText, mcpInstructions, openHint } from '../../src/mcp/server.js';
 import { DEFAULT_POLICY, type AgentRunResult } from '../../src/llm/tool-types.js';
-import { installEvalShim, launchBrowser, resolveSiteOptions, type ShowdownSite } from '../../src/site/site.js';
+import { NO_DISPLAY_MESSAGE, installEvalShim, launchBrowser, noDisplayLaunchMessage, resolveSiteOptions, type ShowdownSite } from '../../src/site/site.js';
 import type { BattleObservation } from '../../src/types.js';
 import { silentLogger } from '../../src/util/logger.js';
 
@@ -525,6 +526,93 @@ describe('main (no browser)', () => {
   });
 });
 
+describe('observe --battle: a room without a battle', () => {
+  it('is reported (no players, turn 0, no log), a real battle is not', () => {
+    const empty = { you: { player: '' }, opponent: { player: '' }, turn: 0, newLog: [] as string[] } as unknown as BattleObservation;
+    assert.match(missingBattleMessage('battle-gen9randombattle-1', empty) ?? '', /^No battle in room battle-gen9randombattle-1: it may not exist or may have expired.*selfplay prints it/);
+    assert.equal(missingBattleMessage('battle-x-1', { ...empty, you: { ...empty.you, player: 'A' } }), undefined);
+    assert.equal(missingBattleMessage('battle-x-1', { ...empty, turn: 3 }), undefined);
+    assert.equal(missingBattleMessage('battle-x-1', { ...empty, newLog: ['Battle started between A and B!'] }), undefined);
+  });
+});
+
+/** What Playwright's chromium.launch() throws for a headed browser without an X server (abridged, ANSI codes included). */
+const NO_XSERVER_LAUNCH_ERROR =
+  'browserType.launch: Target page, context or browser has been closed\nBrowser logs:\n\n' +
+  '╔════════════════════════════════════════════════════════════════════════════════════════════════╗\n' +
+  '║ Looks like you launched a headed browser without having a XServer running.                     ║\n' +
+  "║ Set either 'headless: true' or use 'xvfb-run <your-playwright-app>' before running Playwright. ║\n" +
+  '╚════════════════════════════════════════════════════════════════════════════════════════════════╝\n' +
+  'Call log:\n\u001b[2m  - <launching> /opt/chromium/chrome --disable-field-trial-config --no-sandbox --remote-debugging-pipe\u001b[22m\n' +
+  '\u001b[2m  - [pid=3405][err] [3405:3405:1129/163133.308664:ERROR:ui/ozone/platform/x11/ozone_platform_x11.cc:259] Missing X server or $DISPLAY\u001b[22m\n' +
+  '\u001b[2m  - [pid=3405] <process did exit: exitCode=1, signal=null>\u001b[22m\n';
+
+describe('a headed browser without a display', () => {
+  it('launchBrowser maps the launch failure to one clear line (headed only, by the message alone)', () => {
+    assert.equal(noDisplayLaunchMessage(NO_XSERVER_LAUNCH_ERROR, false), NO_DISPLAY_MESSAGE);
+    assert.match(NO_DISPLAY_MESSAGE, /^--headed needs a display .*leave out --headed or run under xvfb-run\.$/);
+    assert.equal(noDisplayLaunchMessage('[err] Missing X server or $DISPLAY', false), NO_DISPLAY_MESSAGE);
+    assert.equal(noDisplayLaunchMessage('Error: cannot open display: :0', false), NO_DISPLAY_MESSAGE);
+    assert.equal(noDisplayLaunchMessage(NO_XSERVER_LAUNCH_ERROR, true), undefined, 'a headless launch is never blamed on the display');
+    assert.equal(noDisplayLaunchMessage("browserType.launch: Executable doesn't exist at /nope/chrome", false), undefined);
+  });
+
+  it('a real headed launch with no display fails with that line', { timeout: 60_000 }, async (t) => {
+    if (process.platform !== 'linux' || process.env.DISPLAY || process.env.WAYLAND_DISPLAY) return t.skip('this machine has a display');
+    await assert.rejects(launchBrowser({ headless: false, proxy: null }), (err: unknown) => err instanceof Error && err.message === NO_DISPLAY_MESSAGE);
+  });
+
+  it('MCP: the first tool call and open_site say so in one sentence, with what to do (real launch, no display)', { timeout: 60_000 }, async (t) => {
+    if (process.platform !== 'linux' || process.env.DISPLAY || process.env.WAYLAND_DISPLAY) return t.skip('this machine has a display');
+    const mcp = await createMcpServer({ logger: silentLogger, siteOptions: { headless: false, proxy: null } });
+    const client = new Client({ name: 'shoggoth-unit', version: '0.0.0' });
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    const textOf = (r: Awaited<ReturnType<Client['callTool']>>) => (r.content as Array<{ type: string; text?: string }>).map((c) => c.text ?? '').join('');
+    try {
+      await mcp.server.connect(serverT);
+      await client.connect(clientT);
+      const look = await client.callTool({ name: 'look', arguments: {} });
+      assert.equal(look.isError, true);
+      assert.equal(
+        textOf(look),
+        `Could not open the Pokémon Showdown website: ${NO_DISPLAY_TEXT}. Call open_site with {"headed": false} to run headless, or restart the server without --headed.`,
+      );
+      // open_site without "headed" keeps the headed setting from the server's options: the same hint
+      const again = await client.callTool({ name: 'open_site', arguments: {} });
+      assert.equal(again.isError, true);
+      assert.equal(textOf(again), `Could not open the site: ${NO_DISPLAY_TEXT}. Call open_site with {"headed": false} to run headless, or restart the server without --headed.`);
+    } finally {
+      await client.close().catch(() => {});
+      await mcp.close();
+    }
+  });
+
+  it('MCP tool results get a short text: no ANSI codes, no "Browser logs" / "Call log" dump', () => {
+    assert.equal(launchErrorText(new Error(NO_XSERVER_LAUNCH_ERROR)), NO_DISPLAY_TEXT);
+    assert.equal(launchErrorText(new Error(NO_DISPLAY_MESSAGE)), NO_DISPLAY_TEXT);
+    const other = launchErrorText(new Error("browserType.launch: Executable doesn't exist at /nope/chrome\nCall log:\n\u001b[2m  - <launching> /nope/chrome --no-sandbox\u001b[22m\n"));
+    assert.equal(other, "browserType.launch: Executable doesn't exist at /nope/chrome");
+    assert.equal(launchErrorText(new Error('\u001b[31mboom\u001b[39m.')), 'boom');
+    assert.equal(launchErrorText('plain text'), 'plain text');
+    // the browser's own error lines name the cause (a missing library): they are kept, briefly
+    const lib = launchErrorText(
+      new Error(
+        'browserType.launch: Target page, context or browser has been closed\nBrowser logs:\n\n' +
+          '[pid=11729][err] /opt/chromium/chrome: error while loading shared libraries: libnss3.so: cannot open shared object file\n' +
+          'Call log:\n\u001b[2m  - <launching> /opt/chromium/chrome --headless\u001b[22m\n',
+      ),
+    );
+    assert.equal(
+      lib,
+      'browserType.launch: Target page, context or browser has been closed (the browser reported: /opt/chromium/chrome: error while loading shared libraries: libnss3.so: cannot open shared object file)',
+    );
+    // running headless only helps when the display was the problem
+    assert.match(openHint(new Error(NO_XSERVER_LAUNCH_ERROR), true, ' Try open_site again.'), /"headed": false/);
+    assert.equal(openHint(new Error('page.goto: net::ERR_CONNECTION_REFUSED'), true, ' Try open_site again.'), ' Try open_site again.');
+    assert.equal(openHint(new Error(NO_XSERVER_LAUNCH_ERROR), false, ''), '');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // play, with a stand-in site, agent and heuristic player injected through main(argv, deps)
 // ---------------------------------------------------------------------------
@@ -786,6 +874,57 @@ describe('.env, Node.js version and package.json', () => {
       });
       assert.match(bad ?? '', /could not read .*\.env: boom/);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a PS_PASSWORD from .env is not paired with another account's PS_USERNAME from the environment", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'shoggoth-dotenv-'));
+    const saved = { PS_USERNAME: process.env.PS_USERNAME, PS_PASSWORD: process.env.PS_PASSWORD };
+    const restore = () => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    };
+    const run = (env: { PS_USERNAME?: string; PS_PASSWORD?: string }, dotEnv: string) => {
+      delete process.env.PS_USERNAME;
+      delete process.env.PS_PASSWORD;
+      Object.assign(process.env, env);
+      writeFileSync(path.join(dir, '.env'), dotEnv);
+      const notice = loadDotEnv(['play'], { cwd: dir }); // the real loader (process.loadEnvFile)
+      return { notice, username: process.env.PS_USERNAME, password: process.env.PS_PASSWORD };
+    };
+    try {
+      // a different account in the file: its password is dropped, and a notice says so
+      const other = run({ PS_USERNAME: 'Other' }, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n');
+      assert.equal(other.username, 'Other');
+      assert.equal(other.password, undefined);
+      assert.match(other.notice ?? '', /^Note: PS_PASSWORD in .*\.env belongs to PS_USERNAME=FileAccount there, not to PS_USERNAME=Other from your environment, so it is not used\./);
+      assert.ok(!(other.notice ?? '').includes('file-secret'), 'the notice never shows the password');
+      // the same account (compared as Showdown ids): the password is used
+      assert.deepEqual(run({ PS_USERNAME: 'File Account' }, 'PS_USERNAME=fileaccount\nPS_PASSWORD=file-secret\n'), { notice: undefined, username: 'File Account', password: 'file-secret' });
+      // a file without PS_USERNAME: as before, its password goes with the account set outside it
+      assert.deepEqual(run({ PS_USERNAME: 'Other' }, 'PS_PASSWORD=file-secret\n'), { notice: undefined, username: 'Other', password: 'file-secret' });
+      // nothing set outside the file: both come from it
+      assert.deepEqual(run({}, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n'), { notice: undefined, username: 'FileAccount', password: 'file-secret' });
+      // a password set outside the file always wins (the file's is never loaded)
+      assert.deepEqual(run({ PS_USERNAME: 'Other', PS_PASSWORD: 'shell-secret' }, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n'), { notice: undefined, username: 'Other', password: 'shell-secret' });
+      // the mirror case: the account comes from the file, which has its own password, while another
+      // password is set outside it – that one would go to the file's account, so neither is used
+      const mirror = run({ PS_PASSWORD: 'shell-secret' }, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n');
+      assert.equal(mirror.username, 'FileAccount');
+      assert.equal(mirror.password, undefined);
+      assert.match(mirror.notice ?? '', /^Note: PS_USERNAME=FileAccount comes from .*\.env, which has its own PS_PASSWORD, but PS_PASSWORD is also set in your environment, so neither password is used\./);
+      assert.ok(!/secret/.test(mirror.notice ?? ''), 'the notice never shows a password');
+      // the same password in both places is no conflict; a file without a password takes the outside one
+      assert.deepEqual(run({ PS_PASSWORD: 'file-secret' }, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n'), { notice: undefined, username: 'FileAccount', password: 'file-secret' });
+      assert.deepEqual(run({ PS_PASSWORD: 'shell-secret' }, 'PS_USERNAME=FileAccount\n'), { notice: undefined, username: 'FileAccount', password: 'shell-secret' });
+      // a blank value set outside the file counts as not set: the file's pair is used together
+      assert.deepEqual(run({ PS_USERNAME: '' }, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n'), { notice: undefined, username: 'FileAccount', password: 'file-secret' });
+      assert.deepEqual(run({ PS_USERNAME: '  ', PS_PASSWORD: '' }, 'PS_USERNAME=FileAccount\nPS_PASSWORD=file-secret\n'), { notice: undefined, username: 'FileAccount', password: 'file-secret' });
+    } finally {
+      restore();
       rmSync(dir, { recursive: true, force: true });
     }
   });

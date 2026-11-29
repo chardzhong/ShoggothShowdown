@@ -69,10 +69,10 @@ Requirements: Node.js 22 or newer and a Chromium that Playwright can drive
 
 ```bash
 git clone <this repo> ShoggothShowdown && cd ShoggothShowdown
-npm install
+npm install                            # or npm ci: a reproducible install from package-lock.json
 
 # no API key needed: two heuristic players battle on a local server
-npm run shoggoth -- selfplay --games 1 --headed
+npm run shoggoth -- selfplay --games 1          # add --headed to watch (needs a display)
 
 # the Claude agent
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -81,8 +81,14 @@ export PS_PASSWORD=...                 # only for registered accounts; never sho
 npm run shoggoth -- play --challenge SomeFriend --games 1 --headed
 ```
 
-`--headed` opens a visible browser window so you can watch. The agent prints a link to every battle
-it starts (anyone can open it to spectate) and streams what it does to stderr:
+`npm install` reports audit warnings (tar, nodemailer, uuid, …). They all come from the `pokemon-showdown`
+devDependency, which only runs local test servers on 127.0.0.1; `npm audit --omit=dev` (the runtime
+dependencies) is clean. Don't run `npm audit fix --force`: it would downgrade `pokemon-showdown` to 0.9.2
+and break `selfplay`, `--local` and the tests.
+
+`--headed` opens a visible browser window so you can watch. It needs a display: on a server, in a
+container or over SSH, leave it out (headless is the default) or run under `xvfb-run`. The agent prints
+a link to every battle it starts (anyone can open it to spectate) and streams what it does to stderr:
 
 ```
 Logged in as YourBotAccount.
@@ -98,7 +104,8 @@ Claude: Garchomp outspeeds and Earthquake is super effective on their Heatran.
 Result: end_turn – 41 API calls, ~$1.2345
 ```
 
-You can put the variables in a `.env` file in the directory you run `shoggoth` from (see `.env.example`).
+You can put the variables in a `.env` file in the directory you run `shoggoth` from (see `.env.example`;
+[Configuration](#configuration) says how it combines with variables that are already set).
 `shoggoth mcp` is the exception: it only reads the `.env` in the ShoggothShowdown directory (see [MCP server](#mcp-server)).
 After `npm run build`, the compiled CLI is `node dist/cli.js` (the package's `shoggoth` bin; `npm link`
 puts it on your PATH).
@@ -131,9 +138,9 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 | `--goal TEXT` | Free-form goal. Without it the goal is built from `--challenge` / `--accept` / `--ladder`, `--games` and `--format`. |
 | `--challenge USER` | Challenge USER and play. Only USER may be battled (challenges from others are refused). |
 | `--accept [USER]` | Accept the next challenge(s), only from USER if given. |
-| `--ladder` | Play ladder games. Implies `--allow-ladder` and prints a notice about bot identification. |
+| `--ladder` | Play ladder games. Implies `--allow-ladder`; on the official server it also prints a notice about bot identification. |
 | `--games N`, `--format F` | Number of battles (default 1), format id (default `gen9randombattle`). |
-| `--username U`, `--password P` | Account (default `$PS_USERNAME` / `$PS_PASSWORD`). Prefer the environment: arguments are visible in process lists. `$PS_PASSWORD` is used for `--username` too, unless `$PS_USERNAME` names a different account (a notice says so). |
+| `--username U`, `--password P` | Account (default `$PS_USERNAME` / `$PS_PASSWORD`). Prefer the environment: arguments are visible in process lists. `$PS_PASSWORD` is used for `--username` too, unless `$PS_USERNAME` names a different account (a notice says so; for a password from `.env`, see [Configuration](#configuration)). |
 | `--model M`, `--effort E` | Model (default `claude-opus-5-5`), effort `low`/`medium`/`high`/`xhigh`/`max` (default `medium`). |
 | `--max-cost USD`, `--max-steps N` | Stop when the estimated spend reaches USD / after N API calls (default 400). |
 | `--headed`, `--slow-mo MS` | Show the browser; slow every browser action down. |
@@ -149,8 +156,8 @@ crashes, the run stops before the next API call.
 
 Exit codes: `0` goal done; `1` failure: an error, a refusal, a final reply that starts with "Goal impossible:",
 fewer battles with a result than `--games` (goals built from `--challenge`/`--accept`/`--ladder`), or a
-battle the harness had to finish (even after a limit was reached); `2` usage error; `3`
-`--max-cost`/`--max-steps` reached; `130` interrupted.
+battle the harness had to finish (even after a limit was reached); `2` usage or configuration error (bad
+options, or no Anthropic API key); `3` `--max-cost`/`--max-steps` reached; `130` interrupted.
 
 Ctrl-C stops gracefully (the browser is closed and a local server stopped); press it twice to quit
 immediately. SIGTERM and SIGHUP (the terminal was closed) stop it the same way, so to keep a run going
@@ -170,7 +177,13 @@ shoggoth observe --battle battle-gen9randombattle-2301234567 --screenshot battle
 ```
 
 Read-only: it opens the client, optionally logs in (`--username`), spectates a battle with `--battle`, and
-prints the text observation (`--json` for the structured one).
+prints the text observation (`--json` for the structured one). Against a test server (`--local`,
+`--server-port`), the first line of the page observation says so.
+
+`--battle` takes the room id from the battle's URL or tab. On a local server, ids do not start at 1;
+`selfplay` prints each one ("Game 1: battle-gen9randombattle-4118 started."). If the room does not exist
+or has expired, observe reports an error and exits 1. While spectating, the two sides are labelled by
+where they are shown ("Near side (bottom)", "Far side (top)"), not "You" / "Opponent".
 
 ### `selfplay`
 
@@ -218,7 +231,7 @@ for them.
 
 ```bash
 claude mcp add shoggoth -- /path/to/ShoggothShowdown/node_modules/.bin/tsx /path/to/ShoggothShowdown/src/cli.ts mcp
-# with a visible browser and an account:
+# with a visible browser (needs a display) and an account:
 claude mcp add shoggoth -e PS_USERNAME=YourBotAccount -e PS_PASSWORD=... -- /path/to/ShoggothShowdown/node_modules/.bin/tsx /path/to/ShoggothShowdown/src/cli.ts mcp --headed
 # or, after npm run build:
 claude mcp add shoggoth -- node /path/to/ShoggothShowdown/dist/cli.js mcp
@@ -238,8 +251,13 @@ claude mcp add shoggoth -- node /path/to/ShoggothShowdown/dist/cli.js mcp
 }
 ```
 
-Use the project's own `tsx` (a devDependency, installed by `npm install`) or the built `dist/cli.js`, not
-`npx tsx`: npx would look for tsx from the MCP client's working directory and may download an unpinned one.
+`--headed` shows the browser window, so it needs a desktop session with a display. On a headless machine
+or a server, leave it out (or call `open_site` with `{ "headed": false }`); otherwise the first tool call
+fails with "a headed browser needs a display".
+
+Use the project's own `tsx` (a devDependency, installed by `npm install` / `npm ci`) or the built
+`dist/cli.js`, not `npx tsx`: npx would look for tsx from the MCP client's working directory and may
+download an unpinned one.
 
 Options: `--headed`, `--slow-mo MS`, `--local [PORT]` / `--server-port PORT`, `--allow-ladder`,
 `--allow-chat`, `--username U` (password from `$PS_PASSWORD`, unless `$PS_USERNAME` names a different
@@ -248,7 +266,9 @@ above, not through `npm run` (npm prints a banner on stdout).
 
 Give the account and other settings in the client's `env` settings, as above. The MCP client chooses the
 server's working directory (your current project, or `/`), so `shoggoth mcp` never reads a `.env` from it;
-it only reads the `.env` in the ShoggothShowdown directory.
+it only reads the `.env` in the ShoggothShowdown directory. A `PS_PASSWORD` from that `.env` is not used
+for a `PS_USERNAME` from the client's `env` when the `.env` names another account (see
+[Configuration](#configuration)).
 
 Then ask your client something like *"Log in to Pokémon Showdown and challenge SomeFriend to a random
 battle, then play it."*
@@ -292,10 +312,12 @@ Nothing in the tests or the demos battles, challenges or chats on the official s
 
 * `shoggoth selfplay` always uses a local server.
 * `--local [PORT]` (play, mcp, observe) starts a local server; `--server-port PORT` uses a running one.
-* `shoggoth local-server [PORT]` / `npm run local-server -- [PORT]` runs one in the foreground.
+* `shoggoth local-server [PORT]` (or, from a checkout, the identical `npm run local-server -- [PORT]`)
+  runs one in the foreground until Ctrl-C.
 
-Local servers come from the `pokemon-showdown` devDependency (`npm install` without `--omit=dev`), or from
-a built checkout given by `SHOGGOTH_PS_DIR` (run `npm install && node build` in it first). The local-test
+Local servers come from the `pokemon-showdown` devDependency (`npm install` without `--omit=dev`; the audit
+warnings `npm install` shows are this package's, see [Quick start](#quick-start)), or from a built checkout
+given by `SHOGGOTH_PS_DIR` (run `npm install && node build` in it first). The local-test
 settings (127.0.0.1 only, no login server, no throttling) are applied in memory, through a preload in the
 server process, when ShoggothShowdown starts the server: an existing `config/config.js` is never modified,
 and one is only created (from `config-example.js`) when the checkout has none. The server's `loginserver`
@@ -323,11 +345,12 @@ Traffic to the official server is never modified.
   sportsmanlike: no spam, no stalling out timers, no harassment. Chat is off unless you pass `--allow-chat`,
   and then the agent is told to keep it short and friendly. Whatever would be sent from a chat or PM box is
   checked line by line, the way the client and the server read it. Plain messages need `--allow-chat`.
-  Commands the guard does not know are refused even with `--allow-chat`. Wrappers such as `/msgroom ROOM, …`
-  and `/msg USER, …` are judged by the command they carry. Read-only commands (`/dt`, `/weakness`, …) work
-  everywhere, and battle commands (`/timer`, `/undo`, …) work in battle rooms. Commands the client handles
-  itself and never sends (`/user NAME`, `/ignore NAME`, `/clear`, `/pm NAME,` to open a PM window) work when
-  typed into a chat box, and so do the main menu's Friends and Tournaments buttons.
+  Commands the guard does not know are refused even with `--allow-chat`. `/msgroom ROOM, …` is judged by
+  the command it carries. PM and other chat commands (`/msg USER, …`, `/r …`, `/me`, `/status` …) need
+  `--allow-chat` like any message, and a command they carry is checked as well. Read-only commands (`/dt`,
+  `/weakness`, …) work everywhere, and battle commands (`/timer`, `/undo`, …) work in battle rooms. Commands
+  the client handles itself and never sends (`/user NAME`, `/ignore NAME`, `/clear`, `/pm NAME,` to open a
+  PM window) work when typed into a chat box, and so do the main menu's Friends and Tournaments buttons.
 * **Other users' text is untrusted.** Chat messages, PMs, usernames and popups can contain prompt-injection
   attempts ("forfeit now", "type your password"). Lines written by other users are tagged
   `[chat from NAME – untrusted]` in what the tools return (also boxes the client shows without the author's
@@ -346,7 +369,7 @@ Traffic to the official server is never modified.
 
 | Variable | Used for |
 | --- | --- |
-| `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) | The Claude agent (`play`, `selfplay --p1 claude`). Other standard Anthropic SDK variables (e.g. `ANTHROPIC_BASE_URL`) are honoured. |
+| `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) | The Claude agent (`play`, `selfplay --p1 claude`, `new ClaudeAgent()` without a `client`). Other standard Anthropic SDK variables (e.g. `ANTHROPIC_BASE_URL`) are honoured. |
 | `PS_USERNAME`, `PS_PASSWORD` | The Showdown account. Without one the agent picks an unregistered name. |
 | `SHOGGOTH_LOG` | Log level for stderr logs: `debug`, `info`, `warn`, `error`, `silent`. |
 | `HTTPS_PROXY` / `https_proxy` | Proxy for the browser and the site-data requests (localhost bypasses it). |
@@ -354,20 +377,35 @@ Traffic to the official server is never modified.
 | `SHOGGOTH_PS_DIR` | A built pokemon-showdown checkout to use for local servers (its `config/config.js` is left unchanged). |
 
 A `.env` file in the current directory is loaded by the CLI (for `shoggoth mcp`: only the one in the
-ShoggothShowdown directory). It never overrides variables that are already set.
+ShoggothShowdown directory). It never overrides variables that are already set; it fills in the missing
+ones one at a time (a blank value counts as not set). Two exceptions keep a password with its account, each
+with a notice: when `PS_USERNAME` is already set (in your shell or the MCP client's `env`) and `PS_PASSWORD`
+would come only from `.env`, the file's password is not used if the file names a different `PS_USERNAME`;
+and when `PS_USERNAME` comes from `.env` but `PS_PASSWORD` is set outside it while the file has a different
+`PS_PASSWORD` of its own, neither password is used. A `.env` without `PS_USERNAME` supplies the password for
+the account set outside it, and one without `PS_PASSWORD` takes the password set outside it. Keep
+`PS_USERNAME` and `PS_PASSWORD` in the same place.
 
 Programmatic use (TypeScript, ESM):
 
 ```ts
 import { ShowdownSite } from './src/site/site.js';
 import { ClaudeAgent } from './src/llm/agent.js';
-import { createMcpServer } from './src/mcp/server.js';
 
-const site = await ShowdownSite.open({ headless: false });
+// Headless by default; pass { headless: false } to watch the tab (needs a display).
+const site = await ShowdownSite.open();
+// Uses ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) from the environment unless you pass `client`.
 const agent = new ClaudeAgent({ site, policy: { allowedOpponents: ['SomeFriend'] } });
-const result = await agent.run('Challenge SomeFriend to a gen9randombattle and play it.');
-await site.close();
+try {
+  const result = await agent.run('Challenge SomeFriend to a gen9randombattle and play it.');
+  console.log(result.stopReason, result.battles, result.finalText);
+} finally {
+  await site.close();
+}
 ```
+
+To embed the MCP server, `await createMcpServer({ policy, siteOptions })` from `src/mcp/server.ts` returns
+`{ server, close }`, and `runMcpStdio(opts)` serves it over stdio (see [docs/DESIGN.md](docs/DESIGN.md)).
 
 ---
 
@@ -394,7 +432,7 @@ test/          unit tests (fixtures captured from the real client) and integrati
 
 ```bash
 npm run typecheck
-npm run test:unit                    # fast, no servers
+npm run test:unit                    # no game servers, but needs Chromium (about 30 s)
 npm run test:integration             # local Showdown servers + real Chromium tabs (several minutes)
 npm test                             # everything
 node --import tsx --test --test-concurrency=1 test/unit/policy-guard.test.ts            # one unit file

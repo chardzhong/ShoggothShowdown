@@ -116,6 +116,13 @@ export interface BattleObservationDetail extends BattleObservation {
    * disconnected" popup, `app.isDisconnected`): what is wrong and how to reconnect.
    */
   disconnected?: string;
+  /**
+   * True when this browser is not a player in the battle (spectating, e.g. `observe --battle`): `you`
+   * is then the near (bottom) side and `opponent` the far (top) side, not you and your opponent.
+   * False while a player's own battle still shows spectator-style controls (before its first
+   * request). Absent otherwise.
+   */
+  spectator?: boolean;
 }
 
 export interface ObserveBattleOptions {
@@ -238,6 +245,8 @@ interface RawScrape {
   log: { lines: string[]; authors: Array<RawAuthor | null>; cursor: number; omitted: number };
   end: RawEnd | null;
   sync: { atQueueEnd: boolean; seeking: boolean; ended: boolean; focused: boolean; isPlayer: boolean } | null;
+  /** The logged-in user's id (`app.user`), '' if unknown. */
+  me: string;
   conn: RawConn;
   visible: boolean;
 }
@@ -775,6 +784,7 @@ function inPage(args: InPageArgs): unknown {
     log: { lines: entries.map((e) => e[0]), authors: entries.map((e) => e[1]), cursor: logNodes.length, omitted },
     end: endResult(),
     sync,
+    me: myUserid,
     conn,
     visible,
   } satisfies RawScrape;
@@ -916,10 +926,12 @@ function endedFrom(end: RawEnd | null, you: string): BattleObservation['ended'] 
  * Prefix for a battle-chat line written by someone other than you: chat is untrusted input
  * (anyone in the room can type "[harness] …" or "X won the battle!"), never instructions.
  * Detected by who sent it (the client's DOM class `chatmessage-<userid>`, or the battle's protocol
- * queue for the boxes the client shows without a name), not by the text.
+ * queue for the boxes the client shows without a name), not by the text. While `spectating`, there
+ * is no opponent: both players are tagged "(player)".
  */
-export function chatTag(author: { userid: string; name: string }, players: { you: string; opponent: string }): string {
+export function chatTag(author: { userid: string; name: string }, players: { you: string; opponent: string }, spectating = false): string {
   if (!author.userid) return `[chat from ${author.name} – untrusted]`;
+  if (spectating && [players.you, players.opponent].some((p) => p && author.userid === toID(p))) return `[chat from ${author.name} (player) – untrusted]`;
   if (players.opponent && author.userid === toID(players.opponent)) return '[chat from the opponent – untrusted]';
   if (players.you && author.userid === toID(players.you)) return `[chat from ${author.name} (player) – untrusted]`;
   return `[chat from ${author.name} (spectator) – untrusted]`;
@@ -1069,10 +1081,16 @@ function buildObservation(raw: RawScrape, clientUrl: string, others: Interactive
   if (field.weather) fieldOut.weather = field.weather;
   if (field.terrain) fieldOut.terrain = field.terrain;
   if (raw.fieldRef) fieldOut.ref = raw.fieldRef;
+  // Spectating (e.g. `observe --battle`): the client sets `room.side` only for a player. A player's
+  // name next to the field also counts as playing, for the moment before the first request (when the
+  // client still shows a player the spectator controls).
+  const me = raw.me;
+  const playing = !!raw.sync?.isPlayer || (!!me && (me === toID(raw.near.player) || me === toID(raw.far.player)));
+  const spectator = !playing && (controls.state === 'spectating' || (!!raw.sync && !raw.sync.isPlayer));
   const players = { you: you.player, opponent: opponent.player };
   const logLines = raw.log.lines.map((l, i) => {
     const a = raw.log.authors[i];
-    return a && !a.mine ? `${chatTag(a, players)} ${l}` : l;
+    return a && !a.mine ? `${chatTag(a, players, spectator)} ${l}` : l;
   });
   const obs: BattleObservationDetail = {
     roomId: raw.roomId,
@@ -1089,6 +1107,7 @@ function buildObservation(raw: RawScrape, clientUrl: string, others: Interactive
     logCursor: raw.log.cursor,
     ended,
   };
+  if (spectator || controls.state === 'spectating') obs.spectator = spectator;
   if (raw.conn.disconnected) obs.disconnected = disconnectedMessage({ popup: popupOf(raw.conn) });
   return obs;
 }
@@ -1326,14 +1345,16 @@ export function renderBattle(obs: BattleObservation, opts: { includeElements?: b
     L.push(`  Team: ${fmtTeam(s.team)}`);
     if (s.sideConditions.length) L.push(`  Side conditions: ${s.sideConditions.join(', ')}`);
   };
-  side('You', obs.you);
-  side('Opponent', obs.opponent);
+  // a spectator has no side: name the sides by where they are shown ("Switch viewpoint" swaps them)
+  const spectator = (obs as BattleObservationDetail).spectator ?? c.state === 'spectating';
+  side(spectator ? 'Near side (bottom)' : 'You', obs.you);
+  side(spectator ? 'Far side (top)' : 'Opponent', obs.opponent);
   const f = obs.field as FieldDetail;
   const fieldBits = [f.weather ?? 'no weather', f.terrain, ...f.conditions].filter(Boolean);
   L.push(`Field: ${fieldBits.join(', ')}${f.ref ? ` (hover ${f.ref} for details)` : ''}`);
   L.push(`Timer: ${obs.timer.on ? `ON ${obs.timer.text ?? ''}`.trim() : 'off'}`);
   if (obs.ended) {
-    L.push(`RESULT: ${obs.ended.tie ? 'tie' : `${obs.ended.winner} won${obs.ended.youWon ? ' (you won)' : ' (you lost)'}`}`);
+    L.push(`RESULT: ${obs.ended.tie ? 'tie' : `${obs.ended.winner} won${spectator ? '' : obs.ended.youWon ? ' (you won)' : ' (you lost)'}`}`);
   }
   L.push(`Now: ${c.state.toUpperCase()}${c.prompt ? ` — ${c.prompt}` : ''}${c.statusText ? ` — ${c.statusText}` : ''}`);
   if (c.moves.length) {

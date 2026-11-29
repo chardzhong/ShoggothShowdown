@@ -12,10 +12,11 @@
  * validates flags without side effects. Human-readable progress goes to stderr; results go to
  * stdout (except for `mcp`, where stdout is the MCP channel).
  */
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as nodeUtil from 'node:util';
 import { parseArgs } from 'node:util';
 import { DEFAULT_FORMAT, DEFAULT_MODEL, toID } from './config.js';
 import { SiteData } from './data/site-data.js';
@@ -214,7 +215,8 @@ What to do (one of these, or --goal):
   --goal TEXT            free-form goal for the agent
   --challenge USER       challenge USER and play (only USER may be battled)
   --accept [USER]        accept the next challenge(s) (from USER) and play them
-  --ladder               play ladder games (implies --allow-ladder; read the notice it prints)
+  --ladder               play ladder games (implies --allow-ladder; on the official server, read the
+                         notice it prints)
   --games N              number of battles (default 1)
   --format F             format id (default ${DEFAULT_FORMAT})
 
@@ -247,8 +249,8 @@ Output:
 If Claude stops while one of its battles is still in progress, the harness plays that battle to the end
 with its built-in heuristic player (and says so), so it is not lost on the timer.
 Exit status: 0 goal completed; 1 failure (an error, a refusal, "Goal impossible", fewer battles than
---games, or a battle the harness had to finish); 2 usage error; 3 --max-cost / --max-steps reached;
-130 interrupted.`,
+--games, or a battle the harness had to finish); 2 usage or configuration error (e.g. no API key);
+3 --max-cost / --max-steps reached; 130 interrupted.`,
 
   mcp: `Usage: shoggoth mcp [options]
 
@@ -280,6 +282,7 @@ Open the web client and print what a human would see (no LLM, read-only).
   --username U           log in first (password from --password, or $PS_PASSWORD unless PS_USERNAME names
                          a different account)
   --battle ROOM          spectate a battle room (e.g. battle-gen9randombattle-123) and print it
+                         (exits 1 if the room does not exist or has expired)
   --screenshot FILE      also save a PNG screenshot
   --json                 print the observation as JSON
   --headed, --slow-mo MS
@@ -1066,6 +1069,45 @@ async function cmdMcp(o: McpCliOptions, c: Ctx): Promise<number> {
   }
 }
 
+/**
+ * `observe --battle ROOM`: the error for a room that shows no battle at all (no players, turn 0, an
+ * empty log), else undefined. The client opens a room for any id at once and only drops it (with a
+ * "does not exist" popup) once the server and the replay archive have answered, so a mistyped or
+ * expired id would otherwise print as an empty battle.
+ */
+export function missingBattleMessage(room: string, obs: Pick<BattleObservation, 'you' | 'opponent' | 'turn' | 'newLog'>): string | undefined {
+  if (obs.you.player || obs.opponent.player || obs.turn !== 0 || obs.newLog.length) return undefined;
+  return (
+    `No battle in room ${room}: it may not exist or may have expired (battles expire after 15 minutes of inactivity). ` +
+    'Use the id from the battle\'s tab or URL; on a local server, selfplay prints it ("Game 1: battle-… started.").'
+  );
+}
+
+/**
+ * Observe a battle room for `observe --battle`, waiting up to `waitMs` for the server's battle data
+ * (a slow join can leave the room empty for a few seconds). Throws the missingBattleMessage CliError
+ * when it never shows a battle, or when the client drops the room (it does not exist).
+ */
+export async function observeExistingBattle(site: ShowdownSite, room: string, waitMs = 15_000): Promise<Awaited<ReturnType<typeof observeBattle>>> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    let obs: Awaited<ReturnType<typeof observeBattle>>;
+    try {
+      obs = await observeBattle(site, room);
+    } catch (err) {
+      // the client closed the room ("does not exist"): say so in the same words
+      if (!(await site.page.locator(`#room-${room}`).count().catch(() => 0))) throw new CliError(missingBattleMessage(room, EMPTY_BATTLE)!, 1);
+      throw err;
+    }
+    const missing = missingBattleMessage(room, obs);
+    if (!missing) return obs;
+    if (Date.now() >= deadline) throw new CliError(missing, 1);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+const EMPTY_BATTLE = { you: {}, opponent: {}, turn: 0, newLog: [] } as unknown as Pick<BattleObservation, 'you' | 'opponent' | 'turn' | 'newLog'>;
+
 async function cmdObserve(o: ObserveOptions, c: Ctx): Promise<number> {
   const target = await resolveServer(o.server, c.io, o.verbose);
   let site: ShowdownSite | undefined;
@@ -1083,7 +1125,7 @@ async function cmdObserve(o: ObserveOptions, c: Ctx): Promise<number> {
     let json: unknown;
     if (o.battle) {
       await navigate(site, o.battle);
-      const obs = await observeBattle(site, o.battle);
+      const obs = await observeExistingBattle(site, o.battle);
       text = renderBattle(obs, { includeElements: o.verbose });
       json = obs;
     } else {
@@ -1303,7 +1345,10 @@ function packageVersion(): string {
   }
 }
 
-/** Run the CLI; returns the process exit code (0 ok, 1 failure, 2 usage error, 3 limit reached, 130 interrupted). */
+/**
+ * Run the CLI; returns the process exit code (0 ok, 1 failure, 2 usage or configuration error (e.g. no API
+ * key), 3 limit reached, 130 interrupted).
+ */
 export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   const io = deps.io ?? defaultIO;
   const env = deps.env ?? process.env;
@@ -1431,8 +1476,15 @@ export interface DotEnvOptions {
 }
 
 /**
- * Load the CLI's .env file (see dotEnvPath) into process.env; variables that are already set win.
- * Returns a message for stderr when there is a .env file that could not be loaded.
+ * Load the CLI's .env file (see dotEnvPath) into process.env; variables that are already set win,
+ * one variable at a time (a blank PS_USERNAME / PS_PASSWORD counts as not set). Two exceptions keep a
+ * password with its account, when the two variables come from different places:
+ *  - PS_PASSWORD comes from the file, PS_USERNAME was set outside it (the shell, an MCP client's env)
+ *    and the file names a different PS_USERNAME: the file's password is not used;
+ *  - PS_USERNAME comes from the file, PS_PASSWORD was set outside it, and the file has a PS_PASSWORD
+ *    of its own (so the outside one is for some other account): that password is not used either.
+ * Returns a message for stderr when there is a .env file that could not be loaded, or a notice when
+ * a password was dropped (it never shows the password).
  */
 export function loadDotEnv(argv: readonly string[], o: DotEnvOptions = {}): string | undefined {
   const file = dotEnvPath(argv, o.cwd);
@@ -1442,16 +1494,62 @@ export function loadDotEnv(argv: readonly string[], o: DotEnvOptions = {}): stri
   if (!load) {
     return `shoggoth: ${file} was not loaded: this Node.js (v${process.versions.node}) cannot read .env files (Node.js ${MIN_NODE_MAJOR} or newer is required). Export the variables in your shell instead.`;
   }
+  // a blank value set outside the file would block the file's value without naming an account
+  for (const k of ['PS_USERNAME', 'PS_PASSWORD'] as const) if (process.env[k] !== undefined && !process.env[k]!.trim()) delete process.env[k];
+  const before = { username: process.env.PS_USERNAME?.trim() || undefined, password: process.env.PS_PASSWORD };
   try {
     load(file);
-    return undefined;
   } catch (err) {
     return `shoggoth: could not read ${file}: ${(err as Error).message}`;
   }
+  return dropMismatchedPassword(file, before);
 }
 
-if (isEntryPoint()) {
-  const argv = process.argv.slice(2);
+/** The .env file's own PS_USERNAME / PS_PASSWORD (util.parseEnv; undefined where it cannot be read). */
+function dotEnvAccount(file: string): { username?: string; password?: string } | undefined {
+  // a namespace import: a Node.js without parseEnv must still reach the version warning
+  const parseEnv = (nodeUtil as { parseEnv?: (content: string) => Record<string, string | undefined> }).parseEnv;
+  if (!parseEnv) return undefined;
+  try {
+    const env = parseEnv(readFileSync(file, 'utf8'));
+    return { username: env.PS_USERNAME?.trim() || undefined, password: env.PS_PASSWORD };
+  } catch {
+    return undefined;
+  }
+}
+
+/** See loadDotEnv: drop a PS_PASSWORD that would be paired with another account's PS_USERNAME. */
+function dropMismatchedPassword(file: string, before: { username?: string; password?: string }): string | undefined {
+  const passwordFromFile = before.password === undefined && process.env.PS_PASSWORD !== undefined;
+  const usernameFromFile = !before.username && !!process.env.PS_USERNAME?.trim();
+  if (passwordFromFile && before.username) {
+    const fileUsername = dotEnvAccount(file)?.username;
+    // a .env without PS_USERNAME (or with the same account) supplies the password of the one already set
+    if (!fileUsername || toID(fileUsername) === toID(before.username)) return undefined;
+    delete process.env.PS_PASSWORD;
+    return (
+      `Note: PS_PASSWORD in ${file} belongs to PS_USERNAME=${fileUsername} there, not to PS_USERNAME=${before.username} ` +
+      'from your environment, so it is not used. Put both in the same place to use it.'
+    );
+  }
+  const filePassword = usernameFromFile && before.password !== undefined ? dotEnvAccount(file)?.password : undefined;
+  if (filePassword !== undefined && filePassword !== before.password) {
+    // the file has its own pair; the outside password was set for some other account
+    delete process.env.PS_PASSWORD;
+    return (
+      `Note: PS_USERNAME=${process.env.PS_USERNAME!.trim()} comes from ${file}, which has its own PS_PASSWORD, but PS_PASSWORD ` +
+      'is also set in your environment, so neither password is used. Put PS_USERNAME and PS_PASSWORD in the same place.'
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Run the CLI as a program, as `shoggoth ARGV…` does: the Node.js version warning, the .env file,
+ * main(), then exit with its code. For entry points other than this file (`npm run local-server`);
+ * importing this module never runs anything by itself (see isEntryPoint).
+ */
+export function runAsProgram(argv: string[]): void {
   const versionWarning = nodeVersionWarning();
   if (versionWarning) process.stderr.write(`${versionWarning}\n`);
   const envWarning = loadDotEnv(argv);
@@ -1468,3 +1566,5 @@ if (isEntryPoint()) {
     },
   );
 }
+
+if (isEntryPoint()) runAsProgram(process.argv.slice(2));

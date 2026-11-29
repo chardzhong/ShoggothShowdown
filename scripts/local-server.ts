@@ -1,9 +1,8 @@
-/** Start a local Pokémon Showdown server for development: `npm run local-server -- [port]` (same as `shoggoth local-server [port]`). */
-import { startLocalServer } from '../src/dev/local-server.js';
+/**
+ * `npm run local-server -- [PORT] [-v]` runs `shoggoth local-server [PORT] [-v]`: the same command
+ * through the CLI's own entry code, so the output, the port check, `-v` and Ctrl-C ("Local server
+ * stopped.") are the same. Importing src/cli.ts does not start the CLI by itself.
+ */
+import { runAsProgram } from '../src/cli.js';
 
-const port = Number(process.argv[2] ?? 8000);
-const server = await startLocalServer({ port, log: (l) => process.stderr.write(l + '\n') });
-process.stderr.write(`Local Showdown server ready: ${server.url}\n`);
-process.stderr.write(`Use it with: npm run shoggoth -- play --server-port ${server.port} … (or selfplay --port ${server.port})\n`);
-const shutdown = () => void server.stop().then(() => process.exit(0));
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, shutdown);
+runAsProgram(['local-server', ...process.argv.slice(2)]);
