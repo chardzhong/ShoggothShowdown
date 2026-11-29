@@ -4,7 +4,7 @@
  * Everything the LLM does goes through this page: it reads the DOM/tooltips/
  * screenshots and clicks, types, hovers and presses keys like a human.
  */
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type LaunchOptions, type Page } from 'playwright';
 import { BLOCKED_REQUEST_PATTERN, SITE, proxyFromEnv, roomUrl } from '../config.js';
 import type { Logger, ServerOverride, SiteOptions } from '../types.js';
 import { createLogger } from '../util/logger.js';
@@ -37,14 +37,23 @@ export function resolveSiteOptions(opts: SiteOptions = {}): ResolvedSiteOptions 
   };
 }
 
-/** Launch Chromium with the right proxy settings for this environment. */
-export async function launchBrowser(opts: SiteOptions = {}): Promise<Browser> {
+/**
+ * Launch Chromium with the right proxy settings for this environment. `signals` passes Playwright's
+ * signal options through: programs that stop gracefully on Ctrl-C themselves (the CLI) pass
+ * `{ handleSIGINT: false }`, because Playwright's default handler closes every browser and calls
+ * process.exit(130) on the first Ctrl-C.
+ */
+export async function launchBrowser(
+  opts: SiteOptions = {},
+  signals: Pick<LaunchOptions, 'handleSIGINT' | 'handleSIGTERM' | 'handleSIGHUP'> = {},
+): Promise<Browser> {
   const o = resolveSiteOptions(opts);
   return chromium.launch({
     headless: o.headless,
     slowMo: o.slowMo || undefined,
     executablePath: o.executablePath,
     proxy: o.proxy ? { server: o.proxy, bypass: 'localhost,127.0.0.1,::1' } : undefined,
+    ...signals,
   });
 }
 
@@ -143,8 +152,14 @@ export class ShowdownSite {
     if (options.serverOverride) {
       const override = serverOverrideScript(options.serverOverride);
       await page.route(/\/config\/config\.js(\?|$)/, async (route) => {
-        const resp = await route.fetch();
-        await route.fulfill({ response: resp, body: (await resp.text()) + override });
+        // a throwing route handler is an unhandled rejection that kills the process: fail the request instead
+        try {
+          const resp = await route.fetch();
+          await route.fulfill({ response: resp, body: (await resp.text()) + override });
+        } catch (err) {
+          this.logger.warn(`could not load the client's config.js (${String((err as Error)?.message ?? err).split('\n')[0]})`);
+          await route.abort().catch(() => {});
+        }
       });
       await this.installLocalServerCompat(options.serverOverride);
     }

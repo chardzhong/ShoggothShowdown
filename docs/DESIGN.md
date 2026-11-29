@@ -8,11 +8,11 @@ keys in a real Chromium tab driven by Playwright.
 
 Two ways for an LLM to use it:
 
-1. **Autonomous agent** – `shoggoth play --goal "..."` runs a Claude agent (Anthropic SDK,
-   `claude-opus-5-5`) that calls the browser tools in a loop until its goal is done (e.g. "play 3
-   random battles via challenge with user X").
-2. **MCP server** – `shoggoth mcp` exposes the same tools over the Model Context Protocol so any
-   MCP-capable LLM client (Claude Desktop, Claude Code, …) can drive the browser itself.
+1. **Claude agent** – `shoggoth play` runs a Claude agent (Anthropic SDK, `claude-opus-5-5`) that
+   uses Anthropic's **browser use toolset** (`browser_toolset_20260801`, executed client-side with
+   Playwright) plus Showdown shortcut tools and site-data tools until its goal is done.
+2. **MCP server** – `shoggoth mcp` exposes the tool registry (page primitives + Showdown shortcuts +
+   site data) over the Model Context Protocol so any MCP client can drive the same browser.
 
 ```
 src/
@@ -21,9 +21,9 @@ src/
   util/logger.ts      stderr-only logger (stdout is reserved for MCP JSON-RPC)
   site/
     site.ts           ShowdownSite: launch Chromium (proxy-aware), open the client, optional
-                      serverOverride (rewrites config.js to use a local server), waitConnected,
-                      disable animations via Options, screenshot, close           [DONE]
-    refs.ts           element refs (data-shoggoth-ref="e12"), collectElements(), formatElements() [DONE]
+                      serverOverride (rewrites config.js to use a local server + local-server
+                      compatibility shim), waitConnected, disable animations via Options, close
+    refs.ts           element refs (data-shoggoth-ref="e12"), collectElements(), formatElements()
     actions.ts        human primitives: click, typeText, pressKey, hover(+tooltip), selectOption,
                       scroll, navigate, wait, screenshot
     observe.ts        observeSite() → SiteObservation; renderSiteObservation()
@@ -33,24 +33,45 @@ src/
     battle.ts         observeBattle() → BattleObservation; renderBattle(); waitForTurn();
                       chooseMove/chooseSwitch/chooseTeamPreview/undoChoice; inspect (hover tooltips);
                       setTimer, forfeit, saveReplay, leaveBattle, activeBattles
+  browser/
+    toolset.ts        BrowserToolsetExecutor: client side of browser_toolset_20260801 (read_page/find
+                      refs, clicks, hover with Showdown tooltips, type/key, scroll, screenshot/zoom,
+                      tabs), halt rule, navigation allowlist (Showdown sites only)
+    page-tree.ts      in-page accessibility-tree snapshot with data-browser-ref refs
+    keys.ts           xdotool/web key names → Playwright
   data/
-    site-data.ts      SiteData: data pulled from the site – the client's own dex (window.Dex /
-                      BattlePokedex / BattleMovedex / BattleItems / BattleAbilities / BattleTypeChart),
-                      type effectiveness, Smogon sets (play.pokemonshowdown.com/data/sets/genN.json),
+    site-data.ts      SiteData: the client's own dex & type chart, random-battle and Smogon sets,
                       ladder & user JSON (pokemonshowdown.com), replays (replay.pokemonshowdown.com)
   llm/
-    tools.ts          tool registry shared by the agent and the MCP server (zod schemas + handlers)
-    prompt.ts         system prompt
-    agent.ts          ClaudeAgent: manual tool-use loop with the Anthropic SDK
-    heuristic.ts      non-LLM policy over BattleObservation (tests, demos, timer safety net)
-  mcp/server.ts       MCP stdio server exposing the tool registry
+    tool-types.ts     ToolPolicy, AgentState, ToolContext, ShoggothTool, runTool, AgentEvent …
+    tools.ts          tool registry (39 tools: generic page tools, Showdown shortcuts, site data);
+                      policy (ladder/chat/opponents/forfeit) enforced in code
+    prompt.ts         frozen system prompt + goal message
+    agent.ts          ClaudeAgent: manual tool-use loop (append-only history, browser toolset +
+                      custom tools, halt rule, context editing, refusal fallback, cost/step limits,
+                      turn-timer safety net)
+    heuristic.ts      non-LLM player over BattleObservation (selfplay demo, timer safety net)
+  mcp/server.ts       MCP stdio server exposing the tool registry (+ status/open_site)
+  dev/local-server.ts runs a local Showdown server from the pokemon-showdown devDependency
   cli.ts              `shoggoth play | mcp | observe | selfplay | local-server`
 test/
-  helpers/local-server.ts   starts a real Showdown server (pokemon-showdown devDependency) [DONE]
-  helpers/local-site.ts     local server + real web-client tabs pointed at it; quickLogin()   [DONE]
-  fixtures/dom-probe/       real DOM captured from the web client during a battle
+  helpers/          local-server (re-export), local-site (local server + real client tabs),
+                    battle-pair (two logged-in tabs in a battle), fake-anthropic
+  fixtures/         real DOM / JSON captured from the client and the site
   unit/ , integration/
 ```
+
+### Automation is transparent
+
+The official client attaches interaction telemetry to every battle choice (it encodes, among other
+things, `navigator.webdriver`, pointer movement and how the button was pressed), so the server can
+tell that choices made through this project are automated. **We do not hide that**: no stealth
+plugins, no spoofed `navigator.webdriver`, no fake mouse paths, and the official client's messages
+to the official server are never modified. The only wire change is for *local* test servers
+(`serverOverride` on localhost): the open-source server rejects the telemetry suffix on `/choose`, so
+`ShowdownSite` strips it there, and answers `/savereplay` locally so a local server never uploads to
+the official replay service. Laddering is off by default (Showdown lets players opt out of being
+matched with bots); the CLI prints a notice when it is enabled.
 
 ## Ground rules for all code
 
@@ -73,7 +94,8 @@ test/
   fixed sleeps (small settle delays ≤ 300 ms are fine). Throw `Error`s with messages that tell an LLM
   what went wrong and what to try next ("No move named 'Thunder' – available: Thunderbolt, …").
 * **Safety:** tests and development must never battle, chat or challenge on the official server.
-  Use `test/helpers/local-site.ts` (local server + the real client with `serverOverride`). Loading
+  Use `test/helpers/local-site.ts` (local server + the real client with `serverOverride`).
+* **No anti-detection.** Never add stealth/evasion of the site's bot detection (see above). Loading
   the client page and reading public JSON/data endpoints on the official sites is fine.
 * Resource hygiene: the machine has 4 CPUs / 16 GB. Always stop servers/browsers you start
   (`env.close()` in `finally`). Never `pkill` broadly – other work may be running.
@@ -202,7 +224,7 @@ export class SiteData {
 ```
 HTTP requests use `site.context.request` (same proxy as the browser).
 
-### `llm/tools.ts` (wave 2)
+### `llm/tools.ts`
 ```ts
 export interface AgentState { logCursors: Record<string, number>; currentBattle?: string; }
 export interface ToolContext { site: ShowdownSite; data: SiteData; logger: Logger; state: AgentState; signal?: AbortSignal;
@@ -219,7 +241,7 @@ Tools: `look`, `screenshot`, `click`, `type_text`, `press_key`, `hover`, `select
 `save_replay`, `leave_battle`, `dex_lookup`, `type_matchup`, `sets`, `ladder`, `user_info`,
 `search_replays`, `read_replay`. Handlers never throw: errors become `{ isError: true, text }`.
 
-### `llm/agent.ts` (wave 2)
+### `llm/agent.ts`
 Manual loop over `client.beta.messages.create` (model `claude-opus-5-5`, adaptive thinking,
 `output_config.effort`, `betas: ['server-side-fallback-2026-07-01', 'context-management-2025-06-27']`,
 `fallbacks: 'default'`, `context_management` clearing old tool results, top-level

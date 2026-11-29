@@ -125,10 +125,10 @@ export async function startBattlePair(env: LocalSiteEnv, opts: BattlePairOptions
   let b: ShowdownSite;
   if (opts.sites) {
     [a, b] = opts.sites;
+    // ShowdownSite installs the local-server compatibility shim itself; make sure the
+    // test hooks (letNextChoicesThrough / fakeSaveReplayReply) are wired too.
     for (const s of [a, b]) {
-      if (!(s as unknown as { __shoggothChoiceShim?: boolean }).__shoggothChoiceShim) {
-        throw new Error('startBattlePair({sites}) needs sites opened with openLocalPlayer() (choice shim must be installed before login)');
-      }
+      if (!s.localWireFilter) await installLocalChoiceShim(s);
     }
     nameA = (await a.currentUser()).name;
     nameB = (await b.currentUser()).name;

@@ -1,10 +1,10 @@
-/** Start a local Pokémon Showdown server for development: `npm run local-server -- [port]` */
-import { startLocalServer } from '../test/helpers/local-server.js';
+/** Start a local Pokémon Showdown server for development: `npm run local-server -- [port]` (same as `shoggoth local-server [port]`). */
+import { startLocalServer } from '../src/dev/local-server.js';
 
 const port = Number(process.argv[2] ?? 8000);
 const server = await startLocalServer({ port, log: (l) => process.stderr.write(l + '\n') });
 process.stderr.write(`Local Showdown server ready: ${server.url}\n`);
-process.stderr.write(`Open http://127.0.0.1:${server.port} to watch (client assets load from play.pokemonshowdown.com).\n`);
+process.stderr.write(`Use it with: npm run shoggoth -- play --server-port ${server.port} … (or selfplay --port ${server.port})\n`);
 const shutdown = () => void server.stop().then(() => process.exit(0));
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

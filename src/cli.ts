@@ -1,0 +1,1252 @@
+#!/usr/bin/env node
+/**
+ * shoggoth – command line for ShoggothShowdown.
+ *
+ *   shoggoth play        a Claude agent plays Pokémon Showdown through the real web client
+ *   shoggoth mcp         MCP server (stdio) exposing the same browser tools to any MCP client
+ *   shoggoth observe     print what the page / a battle looks like (no LLM)
+ *   shoggoth selfplay    two local players (heuristic or Claude) battle on a LOCAL server
+ *   shoggoth local-server  run a local Showdown server for development
+ *
+ * `main(argv)` is the testable entry point (returns the exit code); `parseCli(argv)` parses and
+ * validates flags without side effects. Human-readable progress goes to stderr; results go to
+ * stdout (except for `mcp`, where stdout is the MCP channel).
+ */
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { DEFAULT_FORMAT, DEFAULT_MODEL, toID } from './config.js';
+import { SiteData } from './data/site-data.js';
+import { portInUse, startLocalServer, type LocalServer } from './dev/local-server.js';
+import { ClaudeAgent, type AnthropicLike } from './llm/agent.js';
+import { playHeuristicBattle } from './llm/heuristic.js';
+import type { AgentEvent, AgentRunResult, CredentialsProvider, Effort, ToolPolicy } from './llm/tool-types.js';
+import { runMcpStdio } from './mcp/server.js';
+import { navigate } from './site/actions.js';
+import { activeBattles, leaveBattle, observeBattle, renderBattle } from './site/battle.js';
+import { acceptChallenge, challenge, login, waitForBattleStart } from './site/lobby.js';
+import { observeSite, renderSiteObservation } from './site/observe.js';
+import { ShowdownSite, launchBrowser } from './site/site.js';
+import type { BattleObservation, Logger, ServerOverride, SiteOptions } from './types.js';
+import { createLogger, type LogLevel } from './util/logger.js';
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+export class CliError extends Error {
+  override name = 'CliError';
+  constructor(
+    message: string,
+    readonly exitCode = 2,
+  ) {
+    super(message);
+  }
+}
+
+/** Which game server the browser talks to. */
+export type ServerChoice =
+  | { kind: 'official' }
+  /** Start a local server (on `port`, else a free port). */
+  | { kind: 'local'; port?: number }
+  /** Use a local server that is already running on `port`. */
+  | { kind: 'existing'; port: number };
+
+export type PlayMode = { kind: 'challenge'; user: string } | { kind: 'accept'; from?: string } | { kind: 'ladder' };
+
+export type PlayerKind = 'heuristic' | 'claude';
+
+interface BrowserFlags {
+  headed: boolean;
+  slowMo?: number;
+  verbose: boolean;
+}
+
+export interface PlayOptions extends BrowserFlags {
+  goal?: string;
+  format: string;
+  mode?: PlayMode;
+  games: number;
+  username?: string;
+  password?: string;
+  model: string;
+  effort: Effort;
+  maxCostUsd?: number;
+  maxSteps?: number;
+  server: ServerChoice;
+  allowChat: boolean;
+  allowLadder: boolean;
+  browserToolset: boolean;
+  showThinking: boolean;
+  json: boolean;
+}
+
+export interface McpCliOptions extends BrowserFlags {
+  server: ServerChoice;
+  allowLadder: boolean;
+  allowChat: boolean;
+  username?: string;
+  password?: string;
+}
+
+export interface ObserveOptions extends BrowserFlags {
+  server: ServerChoice;
+  username?: string;
+  password?: string;
+  battle?: string;
+  screenshot?: string;
+  json: boolean;
+}
+
+export interface SelfplayOptions extends BrowserFlags {
+  p1: PlayerKind;
+  p2: PlayerKind;
+  games: number;
+  format: string;
+  port?: number;
+  model: string;
+  effort: Effort;
+  maxCostUsd?: number;
+  maxSteps?: number;
+  browserToolset: boolean;
+  showThinking: boolean;
+  json: boolean;
+}
+
+export type ParsedCli =
+  | { command: 'help'; topic?: string }
+  | { command: 'version' }
+  | { command: 'play'; options: PlayOptions; notices: string[] }
+  | { command: 'mcp'; options: McpCliOptions; notices: string[] }
+  | { command: 'observe'; options: ObserveOptions; notices: string[] }
+  | { command: 'selfplay'; options: SelfplayOptions; notices: string[] }
+  | { command: 'local-server'; port: number; verbose: boolean; notices: string[] };
+
+export interface CliIO {
+  out(text: string): void;
+  err(text: string): void;
+}
+
+export interface CliDeps {
+  io?: CliIO;
+  /** Environment for PS_USERNAME / PS_PASSWORD / ANTHROPIC_API_KEY (default process.env). */
+  env?: NodeJS.ProcessEnv;
+  /** Anthropic client (tests inject a fake; default: the SDK client from the environment). */
+  client?: AnthropicLike;
+  /** Logger for the library layers (default: stderr logger). */
+  logger?: Logger;
+  /** Abort the command from outside (tests). */
+  signal?: AbortSignal;
+  /** Install SIGINT/SIGTERM handlers that stop the command gracefully (default true). */
+  handleSignals?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+
+const SERVER_HELP = `  --local [PORT]         start a local Showdown server (pokemon-showdown devDependency) and use it
+  --server-port PORT     use a local Showdown server already running on 127.0.0.1:PORT`;
+
+export const HELP: Record<string, string> = {
+  main: `shoggoth – let an LLM play Pokémon Showdown through the real website, like a human.
+
+Usage: shoggoth <command> [options]
+
+Commands:
+  play          a Claude agent plays on play.pokemonshowdown.com (or a local server)
+  mcp           run an MCP server (stdio) so any MCP client can drive the browser
+  observe       print what the page or a battle looks like (no LLM)
+  selfplay      two local players (heuristic or Claude) battle on a LOCAL server
+  local-server  run a local Showdown server for development
+  help [command]
+
+Examples:
+  shoggoth play --challenge SomeFriend --games 1 --headed
+  shoggoth play --accept SomeFriend --format gen9randombattle
+  shoggoth mcp --headed
+  shoggoth selfplay --games 1
+  shoggoth observe --screenshot page.png
+
+Environment: ANTHROPIC_API_KEY (play/selfplay with Claude), PS_USERNAME / PS_PASSWORD (account),
+SHOGGOTH_LOG (debug|info|warn|error|silent), HTTPS_PROXY. A .env file in the current directory is loaded.
+Run "shoggoth help <command>" for the options of a command.`,
+
+  play: `Usage: shoggoth play [options]
+
+A Claude agent (default model ${DEFAULT_MODEL}) plays Pokémon Showdown in a real browser tab.
+
+What to do (one of these, or --goal):
+  --goal TEXT            free-form goal for the agent
+  --challenge USER       challenge USER and play (only USER may be battled)
+  --accept [USER]        accept the next challenge(s) (from USER) and play them
+  --ladder               play ladder games (implies --allow-ladder; read the notice it prints)
+  --games N              number of battles (default 1)
+  --format F             format id (default ${DEFAULT_FORMAT})
+
+Account:
+  --username U           account name (default $PS_USERNAME); without one the agent picks a free name
+  --password P           password (prefer $PS_PASSWORD: command-line arguments are visible in process lists)
+
+Model:
+  --model M              model id (default ${DEFAULT_MODEL})
+  --effort E             ${EFFORTS.join(' | ')} (default medium)
+  --max-cost USD         stop when the estimated spend reaches USD
+  --max-steps N          max API calls (default 400)
+  --no-browser-toolset   offer the generic page tools instead of Anthropic's browser use toolset
+  --show-thinking        print Claude's summarized thinking
+
+Browser / server:
+  --headed               show the browser window
+  --slow-mo MS           slow every browser action down by MS milliseconds
+${SERVER_HELP}
+
+Policy:
+  --allow-chat           let the agent send short, friendly chat messages (default: no chat)
+  --allow-ladder         allow ladder searches (default: challenges only)
+
+Output:
+  --json                 print the result as JSON on stdout
+  -v, --verbose          more detail (tool results, token usage)`,
+
+  mcp: `Usage: shoggoth mcp [options]
+
+Serve the browser tools over MCP (stdio). The browser opens on the first tool call.
+
+  --headed               show the browser window
+  --slow-mo MS           slow every browser action down by MS milliseconds
+${SERVER_HELP}
+  --allow-ladder         allow ladder searches (find_battle); off by default
+  --allow-chat           allow chat messages; off by default
+  --username U           account for the login tool (default $PS_USERNAME; password from $PS_PASSWORD)
+  -v, --verbose          debug logging (stderr)
+
+Claude Code:     claude mcp add shoggoth -- npx tsx /path/to/ShoggothShowdown/src/cli.ts mcp
+Claude Desktop:  {"mcpServers": {"shoggoth": {"command": "npx", "args": ["tsx", "/path/to/ShoggothShowdown/src/cli.ts", "mcp"]}}}`,
+
+  observe: `Usage: shoggoth observe [options]
+
+Open the web client and print what a human would see (no LLM, read-only).
+
+  --username U           log in first (password from --password or $PS_PASSWORD)
+  --battle ROOM          spectate a battle room (e.g. battle-gen9randombattle-123) and print it
+  --screenshot FILE      also save a PNG screenshot
+  --json                 print the observation as JSON
+  --headed, --slow-mo MS
+${SERVER_HELP}`,
+
+  selfplay: `Usage: shoggoth selfplay [options]
+
+Two players battle each other on a LOCAL Showdown server (never the official one): two browser tabs
+log in with two names, P1 challenges P2, P2 accepts, both play through the web UI.
+"heuristic" needs no API key – heuristic vs heuristic is the end-to-end demo of the whole stack.
+
+  --p1 heuristic|claude  player 1 (default heuristic)
+  --p2 heuristic|claude  player 2 (default heuristic)
+  --games N              number of battles (default 1)
+  --format F             format id (default ${DEFAULT_FORMAT})
+  --port PORT            use the local server on PORT (started there if none is running)
+  --headed, --slow-mo MS
+  --model M, --effort E, --max-cost USD, --max-steps N, --no-browser-toolset, --show-thinking   (Claude players)
+  --json                 print the results as JSON on stdout
+  -v, --verbose          print every decision`,
+
+  'local-server': `Usage: shoggoth local-server [PORT]
+
+Run a local Pokémon Showdown server (from the pokemon-showdown devDependency) on 127.0.0.1:PORT
+(default 8000) until Ctrl-C. Use it with --server-port PORT, or selfplay --port PORT.`,
+};
+
+export const LADDER_NOTICE =
+  'Notice: laddering is enabled. The official Showdown client marks automated play (it attaches interaction telemetry to every ' +
+  'choice), and Showdown lets players opt out of being matched with bots, so this account will be identifiable as a bot. ' +
+  'Only ladder with an account you are comfortable having identified as a bot, keep it sportsmanlike, and follow https://pokemonshowdown.com/rules.';
+export const PASSWORD_FLAG_WARNING =
+  'Warning: --password is visible to other users of this machine in process lists and may end up in your shell history. Prefer the PS_PASSWORD environment variable.';
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+type OptSpec = { type: 'string' | 'boolean'; short?: string; multiple?: boolean };
+
+const COMMON: Record<string, OptSpec> = {
+  help: { type: 'boolean', short: 'h' },
+  verbose: { type: 'boolean', short: 'v' },
+};
+const BROWSER: Record<string, OptSpec> = { headed: { type: 'boolean' }, 'slow-mo': { type: 'string' } };
+const SERVER: Record<string, OptSpec> = { local: { type: 'string' }, 'server-port': { type: 'string' } };
+const ACCOUNT: Record<string, OptSpec> = { username: { type: 'string' }, password: { type: 'string' } };
+const MODEL: Record<string, OptSpec> = {
+  model: { type: 'string' },
+  effort: { type: 'string' },
+  'max-cost': { type: 'string' },
+  'max-steps': { type: 'string' },
+  'no-browser-toolset': { type: 'boolean' },
+  'show-thinking': { type: 'boolean' },
+};
+
+const SPECS: Record<string, Record<string, OptSpec>> = {
+  play: {
+    ...COMMON,
+    ...BROWSER,
+    ...SERVER,
+    ...ACCOUNT,
+    ...MODEL,
+    goal: { type: 'string' },
+    format: { type: 'string' },
+    challenge: { type: 'string' },
+    accept: { type: 'string' },
+    ladder: { type: 'boolean' },
+    games: { type: 'string' },
+    'allow-chat': { type: 'boolean' },
+    'allow-ladder': { type: 'boolean' },
+    json: { type: 'boolean' },
+  },
+  mcp: { ...COMMON, ...BROWSER, ...SERVER, ...ACCOUNT, 'allow-ladder': { type: 'boolean' }, 'allow-chat': { type: 'boolean' } },
+  observe: { ...COMMON, ...BROWSER, ...SERVER, ...ACCOUNT, battle: { type: 'string' }, screenshot: { type: 'string' }, json: { type: 'boolean' } },
+  selfplay: {
+    ...COMMON,
+    ...BROWSER,
+    ...MODEL,
+    p1: { type: 'string' },
+    p2: { type: 'string' },
+    games: { type: 'string' },
+    format: { type: 'string' },
+    port: { type: 'string' },
+    json: { type: 'boolean' },
+  },
+  'local-server': { ...COMMON },
+};
+
+/** Options whose value is optional: "--local" / "--local 8000", "--accept" / "--accept USER". */
+const OPTIONAL_VALUE: Record<string, (next: string) => boolean> = {
+  local: (next) => /^\d+$/.test(next),
+  accept: (next) => !next.startsWith('-'),
+};
+
+/** Rewrite optional-value options to "--opt=VALUE" / "--opt=" so node:util parseArgs can parse them. */
+export function normalizeOptionalValues(argv: string[], optional: Record<string, (next: string) => boolean> = OPTIONAL_VALUE): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    const test = a.startsWith('--') && !a.includes('=') ? optional[a.slice(2)] : undefined;
+    if (!test) {
+      out.push(a);
+      continue;
+    }
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith('-') && test(next)) {
+      out.push(`${a}=${next}`);
+      i++;
+    } else out.push(`${a}=`);
+  }
+  return out;
+}
+
+type Values = Record<string, string | boolean | string[] | undefined>;
+
+function parseFlags(command: string, argv: string[]): { values: Values; positionals: string[] } {
+  const options = SPECS[command]!;
+  try {
+    const r = parseArgs({ args: normalizeOptionalValues(argv), options, allowPositionals: true, strict: true });
+    return { values: r.values as Values, positionals: r.positionals };
+  } catch (err) {
+    const msg = (err as Error).message.replace(/\. To specify a positional argument.*$/s, '.');
+    throw new CliError(`${command}: ${msg}`);
+  }
+}
+
+function str(v: Values, key: string): string | undefined {
+  const x = v[key];
+  return typeof x === 'string' ? x : undefined;
+}
+
+function bool(v: Values, key: string): boolean {
+  return v[key] === true;
+}
+
+function int(v: Values, key: string, min: number, max: number): number | undefined {
+  const s = str(v, key);
+  if (s === undefined) return undefined;
+  if (!/^\d+$/.test(s.trim())) throw new CliError(`--${key} must be a whole number (got "${s}").`);
+  const n = Number(s);
+  if (n < min || n > max) throw new CliError(`--${key} must be between ${min} and ${max} (got ${n}).`);
+  return n;
+}
+
+function money(v: Values, key: string): number | undefined {
+  const s = str(v, key);
+  if (s === undefined) return undefined;
+  const n = Number(s.replace(/^\$/, ''));
+  if (!Number.isFinite(n) || n <= 0) throw new CliError(`--${key} must be a positive amount in USD (got "${s}").`);
+  return n;
+}
+
+function port(s: string, flag: string): number {
+  if (!/^\d+$/.test(s)) throw new CliError(`${flag} needs a port number (got "${s}").`);
+  const n = Number(s);
+  if (n < 1 || n > 65535) throw new CliError(`${flag}: ${n} is not a valid port.`);
+  return n;
+}
+
+function effortOf(v: Values): Effort {
+  const e = str(v, 'effort') ?? 'medium';
+  if (!(EFFORTS as readonly string[]).includes(e)) throw new CliError(`--effort must be one of ${EFFORTS.join(', ')} (got "${e}").`);
+  return e as Effort;
+}
+
+function serverOf(v: Values): ServerChoice {
+  const local = str(v, 'local');
+  const existing = str(v, 'server-port');
+  if (local !== undefined && existing !== undefined) throw new CliError('Use either --local (start a local server) or --server-port (use a running one), not both.');
+  if (existing !== undefined) return { kind: 'existing', port: port(existing, '--server-port') };
+  if (local !== undefined) return local === '' ? { kind: 'local' } : { kind: 'local', port: port(local, '--local') };
+  return { kind: 'official' };
+}
+
+function formatOf(v: Values): string {
+  const f = str(v, 'format')?.trim();
+  if (f === undefined) return DEFAULT_FORMAT;
+  if (!toID(f)) throw new CliError('--format needs a format such as gen9randombattle.');
+  return f;
+}
+
+function playerOf(v: Values, key: 'p1' | 'p2'): PlayerKind {
+  const p = (str(v, key) ?? 'heuristic').toLowerCase();
+  if (p !== 'heuristic' && p !== 'claude') throw new CliError(`--${key} must be "heuristic" or "claude" (got "${p}").`);
+  return p;
+}
+
+/**
+ * Account: flags first, then PS_USERNAME / PS_PASSWORD. The environment's password is only used
+ * for the environment's account (not for a different --username).
+ */
+export function resolveAccount(
+  v: Values,
+  env: NodeJS.ProcessEnv,
+  notices: string[],
+  opts: { useEnvUsername?: boolean } = {},
+): { username?: string; password?: string } {
+  const flagUser = str(v, 'username')?.trim() || undefined;
+  const flagPassword = str(v, 'password');
+  if (flagPassword !== undefined) notices.push(PASSWORD_FLAG_WARNING);
+  const envUser = env.PS_USERNAME?.trim() || undefined;
+  const username = flagUser ?? (opts.useEnvUsername === false ? undefined : envUser);
+  let password = flagPassword || undefined;
+  if (password === undefined && env.PS_PASSWORD && username && (!flagUser || (envUser && toID(envUser) === toID(flagUser)))) password = env.PS_PASSWORD;
+  if (username && username.length > 18) throw new CliError(`Usernames are at most 18 characters ("${username}" is ${username.length}).`);
+  if (password && !username) throw new CliError('A password needs a username (--username or PS_USERNAME).');
+  return { username, password };
+}
+
+/** The agent's goal for `play` (the --goal text, or one built from --challenge / --accept / --ladder). */
+export function buildGoal(o: { goal?: string; mode?: PlayMode; games: number; format: string }): string {
+  if (o.goal?.trim()) return o.goal.trim();
+  const n = o.games;
+  const battles = n === 1 ? '1 battle' : `${n} battles`;
+  switch (o.mode?.kind) {
+    case 'challenge':
+      return (
+        `Challenge ${o.mode.user} to ${battles} of ${o.format} and play ${n === 1 ? 'it' : 'them one after another'} to the end` +
+        `${n > 1 ? ' (leave each finished battle before challenging again)' : ''}. ` +
+        `If ${o.mode.user} is not online or does not accept within about 5 minutes, stop and report it.`
+      );
+    case 'accept': {
+      const from = o.mode.from ? ` from ${o.mode.from}` : '';
+      return (
+        `Accept the next ${n === 1 ? 'challenge' : `${n} challenges`}${from} in ${o.format} and play ${n === 1 ? 'it' : 'them'} to the end. ` +
+        `Reject challenges in other formats${o.mode.from ? ' and from other users' : ''}. ` +
+        'Until a challenge arrives, wait (the wait tool, up to 30 s at a time) and check for incoming challenges with look or accept_challenge.'
+      );
+    }
+    case 'ladder':
+      return `Play ${n === 1 ? '1 ladder game' : `${n} ladder games`} of ${o.format}: search with find_battle, play each battle to the end, leave the battle room, then search again.`;
+    default:
+      throw new CliError('Nothing to do: give --goal TEXT, --challenge USER, --accept [USER] or --ladder.');
+  }
+}
+
+/** Parse and validate the command line (no side effects). `env` supplies PS_USERNAME / PS_PASSWORD. */
+export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): ParsedCli {
+  const args = [...argv];
+  const first = args[0];
+  if (first === undefined || first === '-h' || first === '--help') return { command: 'help' };
+  if (first === '--version' || first === '-V' || first === 'version') return { command: 'version' };
+  if (first === 'help') return { command: 'help', topic: args[1] };
+  if (first.startsWith('-')) throw new CliError(`Unknown option "${first}" – give a command first (play, mcp, observe, selfplay, local-server).`);
+  const command = first;
+  if (!SPECS[command]) throw new CliError(`Unknown command "${command}". Commands: play, mcp, observe, selfplay, local-server.`);
+  const { values: v, positionals } = parseFlags(command, args.slice(1));
+  if (bool(v, 'help')) return { command: 'help', topic: command };
+  const notices: string[] = [];
+  const verbose = bool(v, 'verbose');
+  if (command !== 'local-server' && positionals.length) throw new CliError(`${command}: unexpected argument "${positionals[0]}".`);
+
+  switch (command) {
+    case 'play': {
+      const modes: PlayMode[] = [];
+      const ch = str(v, 'challenge');
+      if (ch !== undefined) {
+        if (!toID(ch)) throw new CliError('--challenge needs the name of the user to challenge.');
+        modes.push({ kind: 'challenge', user: ch.trim() });
+      }
+      const acc = str(v, 'accept');
+      if (acc !== undefined) modes.push(acc.trim() ? { kind: 'accept', from: acc.trim() } : { kind: 'accept' });
+      if (bool(v, 'ladder')) modes.push({ kind: 'ladder' });
+      if (modes.length > 1) throw new CliError('Use only one of --challenge, --accept and --ladder.');
+      const mode = modes[0];
+      let allowLadder = bool(v, 'allow-ladder');
+      if (mode?.kind === 'ladder' && !allowLadder) {
+        allowLadder = true;
+        notices.push('--ladder implies --allow-ladder.');
+      }
+      const server = serverOf(v);
+      if (allowLadder && server.kind === 'official') notices.push(LADDER_NOTICE);
+      const account = resolveAccount(v, env, notices);
+      const goal = str(v, 'goal');
+      if (goal !== undefined && !goal.trim()) throw new CliError('--goal needs some text.');
+      if (goal !== undefined && str(v, 'games') !== undefined) notices.push('Note: --games is ignored with --goal; say how many games to play in the goal text.');
+      const options: PlayOptions = {
+        goal: goal?.trim(),
+        format: formatOf(v),
+        mode,
+        games: int(v, 'games', 1, 100) ?? 1,
+        ...account,
+        model: str(v, 'model')?.trim() || DEFAULT_MODEL,
+        effort: effortOf(v),
+        maxCostUsd: money(v, 'max-cost'),
+        maxSteps: int(v, 'max-steps', 1, 100_000),
+        server,
+        allowChat: bool(v, 'allow-chat'),
+        allowLadder,
+        browserToolset: !bool(v, 'no-browser-toolset'),
+        showThinking: bool(v, 'show-thinking'),
+        json: bool(v, 'json'),
+        headed: bool(v, 'headed'),
+        slowMo: int(v, 'slow-mo', 0, 10_000),
+        verbose,
+      };
+      buildGoal(options); // validates that there is something to do
+      return { command, options, notices };
+    }
+    case 'mcp': {
+      const server = serverOf(v);
+      const allowLadder = bool(v, 'allow-ladder');
+      if (allowLadder && server.kind === 'official') notices.push(LADDER_NOTICE);
+      const options: McpCliOptions = {
+        server,
+        allowLadder,
+        allowChat: bool(v, 'allow-chat'),
+        ...resolveAccount(v, env, notices),
+        headed: bool(v, 'headed'),
+        slowMo: int(v, 'slow-mo', 0, 10_000),
+        verbose,
+      };
+      return { command, options, notices };
+    }
+    case 'observe': {
+      const battle = str(v, 'battle')?.trim();
+      if (battle !== undefined && !/battle-[a-z0-9]+-\d+/i.test(battle)) {
+        throw new CliError(`--battle needs a battle room id such as battle-gen9randombattle-123 (got "${battle}").`);
+      }
+      const screenshot = str(v, 'screenshot');
+      if (screenshot !== undefined && !screenshot.trim()) throw new CliError('--screenshot needs a file name.');
+      const options: ObserveOptions = {
+        server: serverOf(v),
+        // observe only logs in when asked to (--username), never just because PS_USERNAME is set
+        ...resolveAccount(v, env, notices, { useEnvUsername: false }),
+        battle: battle ? battle.replace(/^.*\/(?=battle-)/i, '').replace(/[?#].*$/, '').toLowerCase() : undefined,
+        screenshot: screenshot?.trim(),
+        json: bool(v, 'json'),
+        headed: bool(v, 'headed'),
+        slowMo: int(v, 'slow-mo', 0, 10_000),
+        verbose,
+      };
+      return { command, options, notices };
+    }
+    case 'selfplay': {
+      const p = str(v, 'port');
+      const options: SelfplayOptions = {
+        p1: playerOf(v, 'p1'),
+        p2: playerOf(v, 'p2'),
+        games: int(v, 'games', 1, 100) ?? 1,
+        format: formatOf(v),
+        port: p === undefined ? undefined : port(p, '--port'),
+        model: str(v, 'model')?.trim() || DEFAULT_MODEL,
+        effort: effortOf(v),
+        maxCostUsd: money(v, 'max-cost'),
+        maxSteps: int(v, 'max-steps', 1, 100_000),
+        browserToolset: !bool(v, 'no-browser-toolset'),
+        showThinking: bool(v, 'show-thinking'),
+        json: bool(v, 'json'),
+        headed: bool(v, 'headed'),
+        slowMo: int(v, 'slow-mo', 0, 10_000),
+        verbose,
+      };
+      return { command, options, notices };
+    }
+    case 'local-server': {
+      if (positionals.length > 1) throw new CliError(`local-server: unexpected argument "${positionals[1]}".`);
+      return { command, port: positionals[0] === undefined ? 8000 : port(positionals[0], 'local-server PORT'), verbose, notices };
+    }
+    default:
+      throw new CliError(`Unknown command "${command}".`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+const defaultIO: CliIO = {
+  out: (t) => void process.stdout.write(t.endsWith('\n') ? t : `${t}\n`),
+  err: (t) => void process.stderr.write(t.endsWith('\n') ? t : `${t}\n`),
+};
+
+function oneLine(text: string, max = 160): string {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function compactJson(v: unknown, max = 200): string {
+  let s: string;
+  try {
+    s = JSON.stringify(v) ?? '';
+  } catch {
+    s = String(v);
+  }
+  return s === '{}' ? '' : oneLine(s, max);
+}
+
+function indent(text: string, pad = '  '): string {
+  return text
+    .split('\n')
+    .map((l) => (l ? pad + l : l))
+    .join('\n');
+}
+
+/** Never print a configured password. */
+function redactor(secret?: string): (text: string) => string {
+  if (!secret || secret.length < 3) return (t) => t;
+  return (t) => t.split(secret).join('[redacted]');
+}
+
+/** Turns AgentEvents into readable stderr lines. */
+export function agentEventPrinter(
+  io: CliIO,
+  opts: { verbose?: boolean; showThinking?: boolean; prefix?: string; localPort?: number; password?: string } = {},
+): (e: AgentEvent) => void {
+  const p = opts.prefix ? `${opts.prefix} ` : '';
+  const red = redactor(opts.password);
+  const say = (t: string) => io.err(red(t));
+  return (e) => {
+    switch (e.type) {
+      case 'thinking':
+        if (opts.showThinking && e.text.trim()) say(`${p}(thinking) ${opts.verbose ? e.text.trim() : oneLine(e.text, 600)}`);
+        break;
+      case 'text':
+        if (e.text.trim()) say(`${p}Claude: ${e.text.trim()}`);
+        break;
+      case 'tool_call':
+        say(`${p}> ${e.toolset ? `${e.toolset}.` : ''}${e.name} ${compactJson(e.input)}`.trimEnd());
+        break;
+      case 'tool_result': {
+        const head = `${p}  ${e.isError ? 'ERROR' : 'ok'} (${e.ms} ms)${e.hasImage ? ' [image]' : ''}`;
+        if (opts.verbose) say(`${head}\n${indent(e.text.split('\n').slice(0, 40).join('\n'), `${p}    `)}`);
+        else say(`${head}: ${oneLine(e.text, 160)}`);
+        break;
+      }
+      case 'usage':
+        if (opts.verbose) {
+          say(
+            `${p}  [usage] in ${e.inputTokens}, out ${e.outputTokens}, cache read ${e.cacheReadTokens} / write ${e.cacheWriteTokens} tokens – ` +
+              `~$${e.costUsd.toFixed(4)} (run total ~$${e.totalCostUsd.toFixed(4)})`,
+          );
+        }
+        break;
+      case 'battle':
+        if (e.event === 'started') {
+          say(
+            opts.localPort !== undefined
+              ? `${p}[battle] started ${e.roomId} on the local test server (port ${opts.localPort}; use --headed to watch)`
+              : `${p}[battle] started ${e.roomId} – watch: ${e.url}`,
+          );
+        } else say(`${p}[battle] ended ${e.roomId}${e.summary ? `: ${e.summary}` : ''}`);
+        break;
+      case 'timer_fallback':
+        say(`${p}[timer] the turn timer was about to run out in ${e.roomId}; the heuristic chose: ${e.choice}`);
+        break;
+      case 'warning':
+        say(`${p}[warn] ${e.message}`);
+        break;
+      case 'error':
+        say(`${p}[error] ${e.message}`);
+        break;
+      default:
+        break;
+    }
+  };
+}
+
+export function exitCodeFor(stop: AgentRunResult['stopReason']): number {
+  switch (stop) {
+    case 'end_turn':
+      return 0;
+    case 'max_steps':
+    case 'max_cost':
+      return 3;
+    case 'aborted':
+      return 130;
+    default:
+      return 1;
+  }
+}
+
+export function renderRunSummary(result: AgentRunResult, opts: { localPort?: number } = {}): string {
+  const lines = [`Result: ${result.stopReason} – ${result.steps} API call${result.steps === 1 ? '' : 's'}, ~$${result.totalCostUsd.toFixed(4)}`];
+  if (result.error) lines.push(`Error: ${result.error}`);
+  if (result.battles.length) {
+    lines.push('Battles:');
+    for (const b of result.battles) {
+      const where = opts.localPort !== undefined ? `(local server, port ${opts.localPort})` : b.url;
+      lines.push(`  ${b.roomId}: ${b.result ?? 'unfinished'}  ${where}`);
+    }
+  } else lines.push('Battles: none');
+  if (result.finalText.trim()) lines.push(`Claude's summary:\n${indent(result.finalText.trim())}`);
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Servers & sites
+// ---------------------------------------------------------------------------
+
+interface ServerTarget {
+  serverOverride?: ServerOverride;
+  localPort?: number;
+  describe: string;
+  stop(): Promise<void>;
+}
+
+async function resolveServer(choice: ServerChoice, io: CliIO, verbose: boolean): Promise<ServerTarget> {
+  switch (choice.kind) {
+    case 'official':
+      return { describe: 'play.pokemonshowdown.com (official server)', stop: async () => {} };
+    case 'existing': {
+      if (!(await portInUse(choice.port))) {
+        throw new CliError(`No server is listening on 127.0.0.1:${choice.port}. Start one with "shoggoth local-server ${choice.port}" or use --local.`, 1);
+      }
+      return { serverOverride: { host: 'localhost', port: choice.port }, localPort: choice.port, describe: `the local server on port ${choice.port}`, stop: async () => {} };
+    }
+    case 'local': {
+      const server = await startLocal(choice.port, io, verbose);
+      return {
+        serverOverride: { host: 'localhost', port: server.port },
+        localPort: server.port,
+        describe: `a local test server on port ${server.port}`,
+        stop: () => server.stop(),
+      };
+    }
+  }
+}
+
+async function startLocal(p: number | undefined, io: CliIO, verbose: boolean): Promise<LocalServer> {
+  io.err(`Starting a local Showdown server${p ? ` on port ${p}` : ''}…`);
+  try {
+    const server = await startLocalServer({ port: p, log: verbose ? (l) => io.err(`[server] ${l.trimEnd()}`) : undefined });
+    io.err(`Local Showdown server ready on 127.0.0.1:${server.port}.`);
+    return server;
+  } catch (err) {
+    const msg = (err as Error).message;
+    if (/already in use/i.test(msg)) throw new CliError(`${msg} To use a Showdown server that is already running there, pass --server-port ${p} (selfplay: --port ${p}).`, 1);
+    throw new CliError(`Could not start a local Showdown server: ${msg}`, 1);
+  }
+}
+
+/** Playwright must not exit the process on Ctrl-C: main() stops the command gracefully itself. */
+const CLI_SIGNALS = { handleSIGINT: false, handleSIGTERM: false } as const;
+
+/** Open the client in a browser launched for the CLI; closing the returned site also closes that browser. */
+async function openSite(so: SiteOptions): Promise<ShowdownSite> {
+  const browser = await launchBrowser(so, CLI_SIGNALS);
+  try {
+    const site = await ShowdownSite.open(so, browser);
+    const close = site.close.bind(site);
+    site.close = async () => {
+      await close();
+      await browser.close().catch(() => {});
+    };
+    return site;
+  } catch (err) {
+    await browser.close().catch(() => {});
+    throw err;
+  }
+}
+
+function siteOptionsFor(o: BrowserFlags, target: ServerTarget, logger: Logger): SiteOptions {
+  const so: SiteOptions = { headless: !o.headed, logger };
+  if (o.slowMo) so.slowMo = o.slowMo;
+  if (target.serverOverride) so.serverOverride = target.serverOverride;
+  return so;
+}
+
+function hasApiKey(env: NodeJS.ProcessEnv): boolean {
+  return !!(env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim());
+}
+
+const NO_API_KEY =
+  'ANTHROPIC_API_KEY is not set. The Claude agent needs an Anthropic API key: export ANTHROPIC_API_KEY=… (or put it in a .env file). ' +
+  'Without a key you can still run "shoggoth selfplay" (heuristic players) or "shoggoth mcp" (your MCP client brings the model).';
+
+function logLevel(env: NodeJS.ProcessEnv, verbose: boolean, normal: LogLevel): LogLevel {
+  const fromEnv = env.SHOGGOTH_LOG as LogLevel | undefined;
+  if (fromEnv && ['debug', 'info', 'warn', 'error', 'silent'].includes(fromEnv)) return fromEnv;
+  return verbose ? 'debug' : normal;
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+interface Ctx {
+  io: CliIO;
+  env: NodeJS.ProcessEnv;
+  deps: CliDeps;
+  signal: AbortSignal;
+  logger(prefix: string, normal?: LogLevel): Logger;
+}
+
+async function cmdPlay(o: PlayOptions, c: Ctx): Promise<number> {
+  if (!c.deps.client && !hasApiKey(c.env)) throw new CliError(NO_API_KEY, 2);
+  const goal = buildGoal(o);
+  const target = await resolveServer(o.server, c.io, o.verbose);
+  let site: ShowdownSite | undefined;
+  try {
+    c.io.err(`Opening the web client – game server: ${target.describe}${o.headed ? ' (headed)' : ''}…`);
+    site = await openSite(siteOptionsFor(o, target, c.logger('site', 'warn')));
+    let username: string | undefined;
+    if (o.username) {
+      try {
+        username = (await login(site, o.username, o.password)).name;
+      } catch (err) {
+        throw new CliError(`Could not log in as ${o.username}: ${redactor(o.password)((err as Error).message)}`, 1);
+      }
+      c.io.err(`Logged in as ${username}.`);
+    }
+    const opponents = o.mode?.kind === 'challenge' ? [o.mode.user] : o.mode?.kind === 'accept' && o.mode.from ? [o.mode.from] : undefined;
+    const policy: Partial<ToolPolicy> = { allowChat: o.allowChat, allowLadder: o.allowLadder, ...(opponents ? { allowedOpponents: opponents } : {}) };
+    const credentials: CredentialsProvider = o.username ? { username: o.username, password: o.password } : {};
+    const agent = new ClaudeAgent({
+      site,
+      client: c.deps.client,
+      model: o.model,
+      effort: o.effort,
+      maxCostUsd: o.maxCostUsd,
+      maxSteps: o.maxSteps,
+      policy,
+      credentials,
+      useBrowserToolset: o.browserToolset,
+      showThinking: o.showThinking,
+      logger: c.logger('agent', 'info'),
+      onEvent: agentEventPrinter(c.io, { verbose: o.verbose, showThinking: o.showThinking, localPort: target.localPort, password: o.password }),
+      signal: c.signal,
+    });
+    c.io.err(`Goal: ${goal}`);
+    const result = await agent.run(goal, { format: o.format, username });
+    const summary = renderRunSummary(result, { localPort: target.localPort });
+    if (o.json) {
+      c.io.err(summary);
+      c.io.out(JSON.stringify({ goal, username: username ?? null, ...result }, null, 2));
+    } else c.io.out(summary);
+    return exitCodeFor(result.stopReason);
+  } finally {
+    await site?.close().catch(() => {});
+    await target.stop().catch(() => {});
+  }
+}
+
+async function cmdMcp(o: McpCliOptions, c: Ctx): Promise<number> {
+  const target = await resolveServer(o.server, c.io, o.verbose);
+  try {
+    const logger = c.logger('mcp', 'info');
+    await runMcpStdio({
+      siteOptions: siteOptionsFor(o, target, c.logger('site', 'warn')),
+      policy: { allowLadder: o.allowLadder, allowChat: o.allowChat },
+      credentials: o.username ? { username: o.username, password: o.password } : {},
+      logger,
+      signal: c.signal,
+      onReady: () => c.io.err(`shoggoth MCP server ready (stdio). Game server: ${target.describe}. The browser opens on the first tool call${o.headed ? ' (headed)' : ''}.`),
+    });
+    return 0;
+  } finally {
+    await target.stop().catch(() => {});
+  }
+}
+
+async function cmdObserve(o: ObserveOptions, c: Ctx): Promise<number> {
+  const target = await resolveServer(o.server, c.io, o.verbose);
+  let site: ShowdownSite | undefined;
+  try {
+    site = await openSite(siteOptionsFor(o, target, c.logger('site', 'warn')));
+    if (o.username) {
+      try {
+        const r = await login(site, o.username, o.password);
+        c.io.err(`Logged in as ${r.name}.`);
+      } catch (err) {
+        throw new CliError(`Could not log in as ${o.username}: ${redactor(o.password)((err as Error).message)}`, 1);
+      }
+    }
+    let text: string;
+    let json: unknown;
+    if (o.battle) {
+      await navigate(site, o.battle);
+      const obs = await observeBattle(site, o.battle);
+      text = renderBattle(obs, { includeElements: o.verbose });
+      json = obs;
+    } else {
+      const obs = await observeSite(site);
+      text = renderSiteObservation(obs);
+      json = obs;
+    }
+    if (o.screenshot) {
+      writeFileSync(o.screenshot, await site.screenshot());
+      c.io.err(`Saved a screenshot to ${o.screenshot}.`);
+    }
+    c.io.out(o.json ? JSON.stringify(json, null, 2) : text);
+    return 0;
+  } finally {
+    await site?.close().catch(() => {});
+    await target.stop().catch(() => {});
+  }
+}
+
+interface GameResult {
+  game: number;
+  roomId: string;
+  winner?: string;
+  /** 'p1' | 'p2' | 'tie' | 'unknown' */
+  winnerSide: 'p1' | 'p2' | 'tie' | 'unknown';
+  turns: number;
+  costUsd: number;
+  notes: string[];
+}
+
+async function cmdSelfplay(o: SelfplayOptions, c: Ctx): Promise<number> {
+  const usesClaude = o.p1 === 'claude' || o.p2 === 'claude';
+  if (usesClaude && !c.deps.client && !hasApiKey(c.env)) throw new CliError(NO_API_KEY.replace(/ Without a key.*$/, ' (Use --p1 heuristic --p2 heuristic to play without a key.)'), 2);
+  // ALWAYS a local server: an existing one on --port, else a new one
+  let server: LocalServer | undefined;
+  let serverPort: number;
+  if (o.port !== undefined && (await portInUse(o.port))) {
+    serverPort = o.port;
+    c.io.err(`Using the local server already running on port ${o.port}.`);
+  } else {
+    server = await startLocal(o.port, c.io, o.verbose);
+    serverPort = server.port;
+  }
+  const siteLogger = c.logger('site', 'warn');
+  let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined;
+  const sites: ShowdownSite[] = [];
+  try {
+    browser = await launchBrowser({ headless: !o.headed, slowMo: o.slowMo }, CLI_SIGNALS);
+    const so: SiteOptions = { serverOverride: { host: 'localhost', port: serverPort }, logger: siteLogger, headless: !o.headed };
+    if (o.slowMo) so.slowMo = o.slowMo;
+    const opened = await Promise.allSettled([ShowdownSite.open(so, browser), ShowdownSite.open(so, browser)]);
+    for (const r of opened) if (r.status === 'fulfilled') sites.push(r.value);
+    const failed = opened.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) throw new CliError(`Could not open the web client against the local server: ${(failed.reason as Error).message}`, 1);
+    const suffix = String(Math.floor(Math.random() * 9000) + 1000);
+    const names: [string, string] = [`ShoggothA${suffix}`, `ShoggothB${suffix}`];
+    const kinds: [PlayerKind, PlayerKind] = [o.p1, o.p2];
+    for (let i = 0; i < 2; i++) await login(sites[i]!, names[i]!);
+    c.io.err(`P1 ${names[0]} (${kinds[0]}) vs P2 ${names[1]} (${kinds[1]}) – ${o.games} game${o.games === 1 ? '' : 's'} of ${o.format} on the local server (port ${serverPort}).`);
+    const datas = sites.map((s) => new SiteData(s, { logger: siteLogger }));
+    const results: GameResult[] = [];
+    let spent = 0;
+    for (let g = 1; g <= o.games; g++) {
+      if (c.signal.aborted) break;
+      const r = await selfplayGame(g, o, c, sites as [ShowdownSite, ShowdownSite], datas as [SiteData, SiteData], names, kinds, serverPort, o.maxCostUsd === undefined ? undefined : o.maxCostUsd - spent);
+      spent += r.costUsd;
+      results.push(r);
+      const who = (side: 'p1' | 'p2') => `${names[side === 'p1' ? 0 : 1]} (${side.toUpperCase()}, ${kinds[side === 'p1' ? 0 : 1]})`;
+      const line =
+        r.winnerSide === 'tie'
+          ? `Game ${g}/${o.games}: tie after ${r.turns} turns (${r.roomId}).`
+          : r.winnerSide === 'unknown'
+            ? `Game ${g}/${o.games}: ${c.signal.aborted ? 'interrupted' : 'no result'} (${r.roomId}).`
+            : `Game ${g}/${o.games}: winner ${who(r.winnerSide)} – beat ${who(r.winnerSide === 'p1' ? 'p2' : 'p1')} in ${r.turns} turns (${r.roomId}).`;
+      if (o.json) c.io.err(line);
+      else c.io.out(line);
+      for (const n of r.notes) c.io.err(`  ${n}`);
+      if (o.maxCostUsd !== undefined && spent >= o.maxCostUsd && g < o.games) {
+        c.io.err(`Stopping: the --max-cost budget ($${o.maxCostUsd}) is used up.`);
+        break;
+      }
+    }
+    const w1 = results.filter((r) => r.winnerSide === 'p1').length;
+    const w2 = results.filter((r) => r.winnerSide === 'p2').length;
+    const ties = results.filter((r) => r.winnerSide === 'tie').length;
+    const tally = `Result after ${results.length} game${results.length === 1 ? '' : 's'}: P1 ${names[0]} (${kinds[0]}) ${w1} – ${w2} P2 ${names[1]} (${kinds[1]})${ties ? `, ${ties} tie${ties === 1 ? '' : 's'}` : ''}${usesClaude ? ` – Claude cost ~$${spent.toFixed(4)}` : ''}.`;
+    if (o.json) {
+      c.io.err(tally);
+      c.io.out(JSON.stringify({ players: { p1: { name: names[0], kind: kinds[0] }, p2: { name: names[1], kind: kinds[1] } }, format: o.format, games: results, tally: { p1: w1, p2: w2, ties }, costUsd: spent }, null, 2));
+    } else c.io.out(tally);
+    if (c.signal.aborted) return 130;
+    return results.length === o.games || (o.maxCostUsd !== undefined && spent >= o.maxCostUsd) ? 0 : 1;
+  } finally {
+    for (const s of sites) await s.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await server?.stop().catch(() => {});
+  }
+}
+
+async function selfplayGame(
+  game: number,
+  o: SelfplayOptions,
+  c: Ctx,
+  sites: [ShowdownSite, ShowdownSite],
+  datas: [SiteData, SiteData],
+  names: [string, string],
+  kinds: [PlayerKind, PlayerKind],
+  serverPort: number,
+  budget: number | undefined,
+): Promise<GameResult> {
+  const notes: string[] = [];
+  const before = await Promise.all(sites.map((s) => activeBattles(s)));
+  // P1 challenges P2, P2 accepts – through the UI, like two humans
+  await challenge(sites[0], names[1], o.format);
+  await acceptChallenge(sites[1], names[0], { timeoutMs: 20_000 });
+  const rooms = await Promise.all(sites.map((s, i) => waitForBattleStart(s, { timeoutMs: 30_000, signal: c.signal, ignore: before[i] })));
+  if (rooms[0] !== rooms[1]) throw new CliError(`The players ended up in different battle rooms (${rooms[0]} vs ${rooms[1]}).`, 1);
+  const roomId = rooms[0]!;
+  c.io.err(`Game ${game}: ${roomId} started.`);
+
+  const stop = new AbortController();
+  const signal = AbortSignal.any([c.signal, stop.signal]);
+  let costUsd = 0;
+  const play = async (i: 0 | 1): Promise<BattleObservation> => {
+    const site = sites[i];
+    const tag = `[P${i + 1}]`;
+    const other = names[i === 0 ? 1 : 0];
+    if (kinds[i] === 'claude') {
+      const agent = new ClaudeAgent({
+        site,
+        data: datas[i],
+        client: c.deps.client,
+        model: o.model,
+        effort: o.effort,
+        maxSteps: o.maxSteps,
+        maxCostUsd: budget === undefined ? undefined : Math.max(budget / (kinds[0] === kinds[1] ? 2 : 1), 0.01),
+        policy: { allowLadder: false, allowChat: false, allowedOpponents: [other] },
+        credentials: { username: names[i] },
+        useBrowserToolset: o.browserToolset,
+        showThinking: o.showThinking,
+        logger: c.logger('agent', 'warn'),
+        onEvent: agentEventPrinter(c.io, { verbose: o.verbose, showThinking: o.showThinking, prefix: tag, localPort: serverPort }),
+        signal,
+      });
+      const res = await agent.run(
+        `The battle ${roomId} (${o.format}) against ${other} has started and is open in your browser. Play it to the end ` +
+          '(wait_for_turn → choose_move / switch_pokemon / team_preview → wait_for_turn …). Do not leave the battle, chat or start other battles. ' +
+          'When it is over, reply with a one-line summary.',
+        { format: o.format, username: names[i] },
+      );
+      costUsd += res.totalCostUsd;
+      notes.push(`${tag} Claude: ${res.stopReason}, ${res.steps} API calls, ~$${res.totalCostUsd.toFixed(4)}${res.error ? ` – ${res.error}` : ''}`);
+      const now = await observeBattle(site, roomId, { maxLogLines: 1 });
+      if (now.ended || signal.aborted) return now;
+      notes.push(`${tag} Claude stopped before the battle ended (${res.stopReason}); the heuristic finished it.`);
+    }
+    return playHeuristicBattle(site, datas[i], roomId, { signal, onDecision: o.verbose ? (t) => c.io.err(`${tag} ${t}`) : undefined });
+  };
+  const settled = await Promise.allSettled(
+    ([0, 1] as const).map((i) =>
+      play(i).catch((err) => {
+        stop.abort();
+        throw err;
+      }),
+    ),
+  );
+  const failure = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failure) {
+    if (c.signal.aborted) {
+      return { game, roomId, winnerSide: 'unknown', turns: 0, costUsd, notes };
+    }
+    throw failure.reason;
+  }
+  const finals = settled.map((r) => (r as PromiseFulfilledResult<BattleObservation>).value);
+  const end = finals[0]!.ended ?? finals[1]!.ended;
+  let winnerSide: GameResult['winnerSide'] = 'unknown';
+  if (end?.tie) winnerSide = 'tie';
+  else if (end?.winner) winnerSide = toID(end.winner) === toID(names[0]) ? 'p1' : toID(end.winner) === toID(names[1]) ? 'p2' : 'unknown';
+  // tidy up: close the finished battle rooms
+  for (const s of sites) await leaveBattle(s, roomId).catch(() => {});
+  return { game, roomId, winner: end?.winner, winnerSide, turns: Math.max(finals[0]!.turn, finals[1]!.turn), costUsd, notes };
+}
+
+async function cmdLocalServer(p: number, verbose: boolean, c: Ctx): Promise<number> {
+  const server = await startLocal(p, c.io, verbose);
+  c.io.err(`WebSocket: ${server.url}`);
+  c.io.err(`Use it with: shoggoth play --server-port ${server.port} …, shoggoth mcp --server-port ${server.port}, shoggoth selfplay --port ${server.port}`);
+  c.io.err('Press Ctrl-C to stop.');
+  let onExit: ((code: number | null) => void) | undefined;
+  try {
+    await new Promise<void>((resolve) => {
+      if (c.signal.aborted) return resolve();
+      c.signal.addEventListener('abort', () => resolve(), { once: true });
+      onExit = (code) => {
+        c.io.err(`The local server exited by itself (code ${code}).`);
+        resolve();
+      };
+      server.process.once('exit', onExit);
+    });
+  } finally {
+    if (onExit) server.process.removeListener('exit', onExit);
+    await server.stop();
+  }
+  c.io.err('Local server stopped.');
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+function packageVersion(): string {
+  try {
+    return (createRequire(import.meta.url)('../package.json') as { version?: string }).version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/** Run the CLI; returns the process exit code (0 ok, 1 failure, 2 usage error, 3 limit reached, 130 interrupted). */
+export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
+  const io = deps.io ?? defaultIO;
+  const env = deps.env ?? process.env;
+  let parsed: ParsedCli;
+  try {
+    parsed = parseCli(argv, env);
+  } catch (err) {
+    if (err instanceof CliError) {
+      io.err(`shoggoth: ${err.message}\nRun "shoggoth help" for usage.`);
+      return err.exitCode;
+    }
+    throw err;
+  }
+  if (parsed.command === 'help') {
+    const text = HELP[parsed.topic ?? 'main'];
+    if (!text) {
+      io.err(`shoggoth: no help for "${parsed.topic}". Commands: play, mcp, observe, selfplay, local-server.`);
+      return 2;
+    }
+    io.out(text);
+    return 0;
+  }
+  if (parsed.command === 'version') {
+    io.out(packageVersion());
+    return 0;
+  }
+  for (const n of parsed.notices) io.err(n);
+
+  const ac = new AbortController();
+  const signal = deps.signal ? AbortSignal.any([ac.signal, deps.signal]) : ac.signal;
+  const verbose = parsed.command === 'local-server' ? parsed.verbose : parsed.options.verbose;
+  const c: Ctx = {
+    io,
+    env,
+    deps,
+    signal,
+    logger: (prefix, normal = 'info') => deps.logger ?? createLogger(logLevel(env, verbose, normal), prefix),
+  };
+  let interrupts = 0;
+  const onSignal = () => {
+    interrupts++;
+    if (interrupts > 1) {
+      io.err('Interrupted again – exiting now.');
+      process.exit(130);
+    }
+    if (parsed.command !== 'mcp' && parsed.command !== 'local-server') io.err('Stopping… (press Ctrl-C again to quit immediately)');
+    ac.abort();
+  };
+  const handleSignals = deps.handleSignals ?? true;
+  if (handleSignals) {
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+  try {
+    switch (parsed.command) {
+      case 'play':
+        return await cmdPlay(parsed.options, c);
+      case 'mcp':
+        return await cmdMcp(parsed.options, c);
+      case 'observe':
+        return await cmdObserve(parsed.options, c);
+      case 'selfplay':
+        return await cmdSelfplay(parsed.options, c);
+      case 'local-server':
+        return await cmdLocalServer(parsed.port, parsed.verbose, c);
+      default:
+        return 2;
+    }
+  } catch (err) {
+    if (err instanceof CliError) {
+      io.err(`shoggoth: ${err.message}`);
+      return err.exitCode;
+    }
+    if (signal.aborted) {
+      io.err('Stopped.');
+      return 130;
+    }
+    io.err(`shoggoth ${parsed.command} failed: ${err instanceof Error ? (verbose ? (err.stack ?? err.message) : err.message) : String(err)}`);
+    return 1;
+  } finally {
+    if (handleSignals) {
+      process.removeListener('SIGINT', onSignal);
+      process.removeListener('SIGTERM', onSignal);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+function isEntryPoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  // a .env file in the current directory (never overrides variables that are already set)
+  if (existsSync('.env') && typeof process.loadEnvFile === 'function') {
+    try {
+      process.loadEnvFile('.env');
+    } catch (err) {
+      process.stderr.write(`shoggoth: could not read .env: ${(err as Error).message}\n`);
+    }
+  }
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+      // don't let idle sockets keep a finished command alive
+      setTimeout(() => process.exit(code), 1000).unref();
+    },
+    (err) => {
+      process.stderr.write(`shoggoth: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
+      process.exit(1);
+    },
+  );
+}
