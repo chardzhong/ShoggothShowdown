@@ -7,3 +7,6 @@ logs/
 replays/
 !.env.example
 scripts/_tmp_*
+
+# agent worktrees
+.claude/worktrees/
