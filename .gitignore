@@ -6,3 +6,4 @@ dist/
 logs/
 replays/
 !.env.example
+scripts/_tmp_*
