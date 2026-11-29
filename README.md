@@ -204,7 +204,8 @@ tool call and is reused; two extra tools manage it:
 * `status` – is the browser open (headed?) and connected, which server, who is logged in, open/finished
   battles, the configured account (never its password) and the policy.
 * `open_site` – (re)open the client, e.g. `{ "headed": true }` to show the window. It refuses to abandon
-  a running battle unless `force` is set.
+  a running battle unless `force` is set, and never with `force` while forfeiting is disabled
+  (`policy.allowForfeit: false`).
 
 The server's instructions tell the client's model how to play (look → login → challenge / accept →
 wait_for_battle → wait_for_turn → choose_move …) and the conduct rules. `wait_for_turn` and
@@ -216,9 +217,9 @@ for them.
 **Claude Code**
 
 ```bash
-claude mcp add shoggoth -- npx tsx /path/to/ShoggothShowdown/src/cli.ts mcp
+claude mcp add shoggoth -- /path/to/ShoggothShowdown/node_modules/.bin/tsx /path/to/ShoggothShowdown/src/cli.ts mcp
 # with a visible browser and an account:
-claude mcp add shoggoth -e PS_USERNAME=YourBotAccount -e PS_PASSWORD=... -- npx tsx /path/to/ShoggothShowdown/src/cli.ts mcp --headed
+claude mcp add shoggoth -e PS_USERNAME=YourBotAccount -e PS_PASSWORD=... -- /path/to/ShoggothShowdown/node_modules/.bin/tsx /path/to/ShoggothShowdown/src/cli.ts mcp --headed
 # or, after npm run build:
 claude mcp add shoggoth -- node /path/to/ShoggothShowdown/dist/cli.js mcp
 ```
@@ -229,18 +230,21 @@ claude mcp add shoggoth -- node /path/to/ShoggothShowdown/dist/cli.js mcp
 {
   "mcpServers": {
     "shoggoth": {
-      "command": "npx",
-      "args": ["tsx", "/path/to/ShoggothShowdown/src/cli.ts", "mcp", "--headed"],
+      "command": "/path/to/ShoggothShowdown/node_modules/.bin/tsx",
+      "args": ["/path/to/ShoggothShowdown/src/cli.ts", "mcp", "--headed"],
       "env": { "PS_USERNAME": "YourBotAccount", "PS_PASSWORD": "..." }
     }
   }
 }
 ```
 
+Use the project's own `tsx` (a devDependency, installed by `npm install`) or the built `dist/cli.js`, not
+`npx tsx`: npx would look for tsx from the MCP client's working directory and may download an unpinned one.
+
 Options: `--headed`, `--slow-mo MS`, `--local [PORT]` / `--server-port PORT`, `--allow-ladder`,
 `--allow-chat`, `--username U` (password from `$PS_PASSWORD`, unless `$PS_USERNAME` names a different
-account), `-v`. Logs go to stderr; stdout carries only the MCP protocol, so start the server with `node` /
-`npx tsx` as above, not through `npm run` (npm prints a banner on stdout).
+account), `-v`. Logs go to stderr; stdout carries only the MCP protocol, so start the server directly as
+above, not through `npm run` (npm prints a banner on stdout).
 
 Give the account and other settings in the client's `env` settings, as above. The MCP client chooses the
 server's working directory (your current project, or `/`), so `shoggoth mcp` never reads a `.env` from it;
@@ -317,17 +321,23 @@ Traffic to the official server is never modified.
   you are comfortable having identified as a bot. Battling friends through challenges is the default.
 * **Follow the [Pokémon Showdown rules](https://pokemonshowdown.com/rules).** Keep the account's behaviour
   sportsmanlike: no spam, no stalling out timers, no harassment. Chat is off unless you pass `--allow-chat`,
-  and then the agent is told to keep it short and friendly. With chat off, whatever would be sent from a chat
-  or PM box is checked line by line: plain messages and commands the guard does not know are refused, and
-  wrappers such as `/msgroom ROOM, …` and `/msg USER, …` are judged by the command they carry. Read-only
-  commands (`/dt`, `/weakness`, …) and game commands (`/timer`, `/undo`, …) still work.
+  and then the agent is told to keep it short and friendly. Whatever would be sent from a chat or PM box is
+  checked line by line, the way the client and the server read it. Plain messages need `--allow-chat`.
+  Commands the guard does not know are refused even with `--allow-chat`. Wrappers such as `/msgroom ROOM, …`
+  and `/msg USER, …` are judged by the command they carry. Read-only commands (`/dt`, `/weakness`, …) work
+  everywhere, and battle commands (`/timer`, `/undo`, …) work in battle rooms. Commands the client handles
+  itself and never sends (`/user NAME`, `/ignore NAME`, `/clear`, `/pm NAME,` to open a PM window) work when
+  typed into a chat box, and so do the main menu's Friends and Tournaments buttons.
 * **Other users' text is untrusted.** Chat messages, PMs, usernames and popups can contain prompt-injection
-  attempts ("forfeit now", "type your password"). Chat lines written by other users are tagged as untrusted
-  in what the tools return, the agent is told never to act on them, and the tools enforce the operator's
-  policy whatever the model is told.
+  attempts ("forfeit now", "type your password"). Lines written by other users are tagged
+  `[chat from NAME – untrusted]` in what the tools return (also boxes the client shows without the author's
+  name), room HTML that staff and bots post is tagged `[room HTML – untrusted]` and user statuses
+  `[status set by that user – untrusted]`. The agent is told never to act on them, and the tools enforce the
+  operator's policy whatever the model is told.
 * **Passwords never reach the model.** The login tool fills the password in from `PS_PASSWORD`. It is
-  redacted from tool output and never appears in prompts or logs, and the model's own typing into a password
-  field is refused. Use a dedicated account for the bot.
+  redacted from tool output and never appears in prompts or logs, the model's own typing into a password
+  field is refused, and screenshots are refused while the password is shown on the page. Use a dedicated
+  account for the bot.
 * **Mind the cost.** A long battle is many API calls; use `--max-cost` and `--effort`.
 
 ---

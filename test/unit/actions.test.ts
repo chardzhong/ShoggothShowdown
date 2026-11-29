@@ -14,6 +14,7 @@ import {
   normalizeKey,
   normalizeRoomId,
   parseClientTarget,
+  popupCovering,
   pressKey,
   readTooltip,
   reconnect,
@@ -23,6 +24,7 @@ import {
   typeText,
   type PageHelpers,
 } from '../../src/site/actions.js';
+import { login } from '../../src/site/lobby.js';
 import { collectElements } from '../../src/site/refs.js';
 import { installEvalShim, launchBrowser, type ShowdownSite } from '../../src/site/site.js';
 import { silentLogger } from '../../src/util/logger.js';
@@ -87,6 +89,13 @@ describe('actions: pure helpers', () => {
     assert.equal(normalizeKey('ctrl+a'), 'Control+a');
     assert.equal(normalizeKey('shift+tab'), 'Shift+Tab');
     assert.equal(normalizeKey('F5'), 'F5');
+    // round 4 (F4): " " is the space bar, and "+" after a separator is the plus key (no empty parts)
+    assert.equal(normalizeKey(' '), 'Space');
+    assert.equal(normalizeKey('Control++'), 'Control++');
+    assert.equal(normalizeKey('ctrl++'), 'Control++');
+    assert.equal(normalizeKey('ctrl+ '), 'Control+Space');
+    assert.equal(normalizeKey('Control + a'), 'Control+a');
+    assert.equal(normalizeKey('+'), '+');
   });
 
   it('matches options by value, label, id and current-gen shorthand', () => {
@@ -454,6 +463,52 @@ describe('actions: in the browser', () => {
     assert.equal((await connectionState(page)).disconnected, false);
     assert.equal(await reconnect(site), 'The client is connected; nothing to do (you are Tester).');
     assert.equal(loads(), 2, 'a connected client is not reloaded');
+  });
+
+  it('F4 (round 4): popupCovering on an element that is gone answers at once (no 30 s wait)', async () => {
+    await page.setContent('<div class="ps-overlay" style="position:fixed;inset:0"><div class="ps-popup">x</div></div><button id="b">b</button>');
+    const started = Date.now();
+    assert.equal(await popupCovering(page, page.locator('#nope')), undefined);
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.equal((await popupCovering(page, page.locator('#b')))?.reconnect, false, 'a covered element is still reported');
+  });
+
+  it('F1 (round 4): a lobby macro started while disconnected behind another popup closes nothing ("Work offline" is never clicked)', async () => {
+    // like client.js: the connection dropped while the options popup was open, so the ReconnectPopup is
+    // pending; closing any popup (Escape or its close button) puts the ReconnectPopup in its place
+    const page1 = `
+      <div class="userbar"><button name="login">Choose name</button></div>
+      <div class="ps-room" id="room-">home</div>
+      ${appStub({ name: 'Guest 7', named: false, disconnected: true, loaded: true, script: 'window.app.reconnectPending = true;' })}
+      <div class="ps-popup" id="options"><p>Options</p><p><button name="close">Close</button></p></div>
+      <template id="rc">${fixture('lobby/reconnect-popup.html')}</template>
+      <script>
+        window.__events = [];
+        const closeTop = () => {
+          const pops = document.querySelectorAll('body > .ps-popup, body > .ps-overlay');
+          const top = pops[pops.length - 1];
+          if (!top) return;
+          top.remove();
+          if (window.app.reconnectPending) {
+            window.app.reconnectPending = false;
+            document.body.append(document.getElementById('rc').content.cloneNode(true));
+          }
+        };
+        document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { window.__events.push('key:Escape'); closeTop(); } });
+        document.addEventListener('click', (e) => {
+          const b = e.target.closest('button');
+          if (!b) return;
+          window.__events.push('click:' + b.textContent.trim());
+          if (b.name === 'close') closeTop();
+        }, true);
+      </script>`;
+    await serveClient([page1]);
+    const conn = await connectionState(page);
+    assert.equal(conn.disconnected, true);
+    assert.equal(conn.popup, undefined, 'the reconnect popup is not shown yet');
+    await assert.rejects(login(site, 'ReviewerX', undefined, { timeoutMs: 3000 }), (e: unknown) => e instanceof SiteActionError && /^Stopped: the client is disconnected from the game server/.test(e.message));
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __events: string[] }).__events), [], 'no Escape, no "Work offline", no "Choose name"');
+    assert.equal(await page.evaluate(() => (window as unknown as { app: { reconnectPending: boolean } }).app.reconnectPending), true, 'the reconnect prompt is still to come');
   });
 
   it('S5: reconnect waits for the connection, the restored name and the battles, not just for the page', async () => {

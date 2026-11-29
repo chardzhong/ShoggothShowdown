@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import {
   DexNotFoundError,
   HttpStatusError,
@@ -523,7 +524,7 @@ const FLYING_PRESS = moveData('Flying Press', 'Fighting', 'Physical', { basePowe
 const WILL_O_WISP = moveData('Will-O-Wisp', 'Fire', 'Status', { status: 'brn', shortDesc: 'Burns the target.' });
 const SPORE = moveData('Spore', 'Grass', 'Status', { status: 'slp', flags: { powder: 1 }, shortDesc: 'Causes the target to fall asleep.' });
 const THUNDER_WAVE = moveData('Thunder Wave', 'Electric', 'Status', { status: 'par', shortDesc: 'Paralyzes the target.' });
-const TOXIC = moveData('Toxic', 'Poison', 'Status', { shortDesc: 'Badly poisons the target. Poison types can\'t miss.' });
+const TOXIC = moveData('Toxic', 'Poison', 'Status', { status: 'tox', shortDesc: 'Badly poisons the target. Poison types can\'t miss.' });
 const SWORDS_DANCE = moveData('Swords Dance', 'Normal', 'Status', { target: 'self', shortDesc: "Raises the user's Attack by 2." });
 
 describe('site-data: moves with their own type rules and status immunities (tools-1)', () => {
@@ -550,6 +551,35 @@ describe('site-data: moves with their own type rules and status immunities (tool
     assert.match(statusMoveImmunity(TOXIC, ['Steel', 'Flying'], chart9) ?? '', /Steel types cannot be poisoned \(unless the user has Corrosion\)/);
     assert.equal(statusMoveImmunity(THUNDER_WAVE, ['Water', 'Flying'], chart9), undefined);
     assert.equal(statusMoveImmunity(THUNDER_WAVE, ['Electric'], chart1), undefined, 'gen 1 Electric types can be paralyzed');
+  });
+
+  it('statusKindOf follows the dex `status` field for every status move (plus Yawn), not words in the description (round 4, F2)', () => {
+    // the server's own move data (the client's moves.js is generated from it, `status` included)
+    const { Dex } = createRequire(import.meta.url)('pokemon-showdown/dist/sim/dex.js') as {
+      Dex: { forGen(gen: number): { moves: { all(): Array<Record<string, any>> } } };
+    };
+    const real = (m: Record<string, any>, gen: number): DexMoveData =>
+      moveData(m.name, m.type, m.category, { gen, target: m.target, status: m.status || '', flags: { ...m.flags }, shortDesc: m.shortDesc ?? '', desc: m.desc ?? '' });
+    let checked = 0;
+    for (const gen of [1, 4, 9]) {
+      for (const m of Dex.forGen(gen).moves.all()) {
+        if (!m.exists || m.category !== 'Status') continue;
+        const want = m.status || (m.id === 'yawn' ? 'slp' : undefined);
+        assert.equal(statusKindOf(real(m, gen)), want, `gen ${gen} ${m.name}: ${m.shortDesc}`);
+        checked++;
+      }
+    }
+    assert.ok(checked > 400, `${checked} moves checked`);
+    const gen9 = new Map(Dex.forGen(9).moves.all().map((m) => [m.id as string, m]));
+    for (const id of ['defog', 'telekinesis', 'encore', 'instruct', 'mimic', 'nightmare', 'toxicspikes']) {
+      const m = gen9.get(id)!;
+      assert.equal(statusKindOf(real(m, 9)), undefined, m.name);
+    }
+    for (const id of ['defog', 'telekinesis']) {
+      const line = describeMoveMatchup(real(gen9.get(id)!, 9), 'Skarmory (Steel/Flying)', ['Steel', 'Flying'], chart9);
+      assert.doesNotMatch(line, /no effect|cannot be poisoned/, line);
+    }
+    assert.match(describeMoveMatchup(real(gen9.get('toxic')!, 9), 'Skarmory (Steel/Flying)', ['Steel', 'Flying'], chart9), /no effect – Steel types cannot be poisoned/);
   });
 
   it('describeMoveMatchup: no chart multiplier for status moves', () => {

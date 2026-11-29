@@ -10,7 +10,10 @@
  *    that does not start with "/" or "!" is plain chat; a PM box sends "/pm USER, LINE"). Plain chat
  *    needs allowChat; unknown commands are always refused (deny by default – server aliases and
  *    wrappers search, challenge, accept and forfeit); wrappers (/msgroom, /msg, /noreply, /rebroadcast,
- *    /roomsettings) are unwrapped.
+ *    /roomsettings) are unwrapped. Exempt are single-line commands the client handles itself and never
+ *    sends (/user, /ignore, /clear … in chat boxes; ROOM_BOX_LOCAL_COMMANDS, PM_BOX_LOCAL_COMMANDS) –
+ *    not for "send" buttons and forms, which send their text as it is – and the argument-less page
+ *    views of PAGE_COMMANDS (/friends, /smogtours: the main menu's "Friends" / "Tournaments").
  *  - clickRefusal:    activating an element (a button named "search", "forfeit", "leaveBattle",
  *    "joinBattle", "logout" … wherever it is – the client runs the room's method of that name –,
  *    Accept/Challenge in a PM window, the tournament box's Join / Ready!, a forfeit confirmation,
@@ -40,7 +43,7 @@ export const LADDER_DISABLED =
   'Battle via challenges instead: challenge a user, or accept_challenge / wait_for_battle when someone challenges you.';
 export const CHAT_DISABLED =
   'Chatting is disabled by the operator: you may not send chat messages or private messages. ' +
-  'Read-only information commands such as /dt are still allowed through chat_command.';
+  'Read-only information commands still work – e.g. /dt pikachu or /weakness water typed into a chat box (only you see the output), or the chat_command tool.';
 export const FORFEIT_DISABLED = 'Forfeiting is disabled by the operator. Keep playing the battle to its end.';
 export const MATCHMAKING_DISABLED =
   'Tournaments and open games pair you with opponents nobody chose, which the operator\'s rules do not allow ' +
@@ -76,7 +79,12 @@ export function opponentAllowed(policy: ToolPolicy, user: string): boolean {
 
 export function opponentRefusal(policy: ToolPolicy, user: string, verb: string): string | undefined {
   if (opponentAllowed(policy, user)) return undefined;
-  return `You may only ${verb} these users: ${policy.allowedOpponents!.join(', ')}. "${user}" is not one of them.`;
+  const next = /^accept/.test(verb)
+    ? ' Reject that challenge instead (its Reject button, or reject_challenge).'
+    : verb === 'challenge'
+      ? ' Challenge one of them instead.'
+      : '';
+  return `You may only ${verb} these users: ${policy.allowedOpponents!.join(', ')}. "${user}" is not one of them.${next}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,6 +105,20 @@ export const READ_ONLY_COMMANDS = new Set([
   'regdate', 'regtime', 'groups', 'rules', 'faq', 'intro', 'introduction', 'uptime', 'servertime',
 ]);
 const READ_ONLY_PATTERNS = [/^dt\d$/, /^(ds|ms|is|as)\d$/, /^learn\d$/, /^[a-z0-9]+learn$/, /^(ts|ns|scale|fuse|flip)\d$/];
+
+/**
+ * Commands that only open a read-only page when given no argument (the main menu's "Friends" and
+ * "Tournaments" buttons send them so): when the server's toID(target) is empty, "/friends" (aliases
+ * /friend, /friendslist) runs "/friends list" → "/join view-friends-all", and "/smogtours" runs
+ * "/j view-tournaments-all". With any argument they do something else ("/friends NAME" sends a friend
+ * request, and the server's subcommand split on single spaces makes "/friends  list" one too), so
+ * every other form stays unknown ("other").
+ */
+export const PAGE_COMMANDS: ReadonlySet<string> = new Set(['friends', 'friend', 'friendslist', 'smogtours']);
+
+function pageCommand(id: string, args: string): boolean {
+  return PAGE_COMMANDS.has(id) && toID(args) === '';
+}
 
 /**
  * - readonly:    shows information to you only
@@ -172,12 +194,17 @@ export interface ParsedCommand {
   kind: CommandKind;
 }
 
-/** The kind of a command name (exact server spelling, e.g. "battle!", then the table and the read-only list). */
-export function commandKind(id: string): CommandKind {
+/**
+ * The kind of a command name (exact server spelling, e.g. "battle!", then the table and the read-only
+ * list). With `args`, the page views of PAGE_COMMANDS ("/friends", "/smogtours" without an argument)
+ * are read-only too.
+ */
+export function commandKind(id: string, args?: string): CommandKind {
   const known = Object.prototype.hasOwnProperty.call(COMMAND_KINDS, id) ? COMMAND_KINDS[id] : undefined;
   if (known) return known;
   if (!/^[a-z0-9]+$/.test(id)) return 'other';
   if (READ_ONLY_COMMANDS.has(id) || READ_ONLY_PATTERNS.some((re) => re.test(id))) return 'readonly';
+  if (args !== undefined && pageCommand(id, args)) return 'readonly';
   return 'other';
 }
 
@@ -197,7 +224,7 @@ export function parseCommand(text: string): ParsedCommand | undefined {
   let id = (space < 0 ? t.slice(1) : t.slice(1, space)).toLowerCase();
   if (id.endsWith(',')) id = id.slice(0, -1);
   const args = space < 0 ? '' : t.slice(space + 1).trim();
-  return { id, args, broadcast: t.charAt(0) === '!', kind: commandKind(id) };
+  return { id, args, broadcast: t.charAt(0) === '!', kind: commandKind(id, args) };
 }
 
 /** The text after the first comma ("/msgroom lobby, hi" → "hi"), or '' without a comma. */
@@ -224,6 +251,12 @@ export interface ChatBox {
   pmUser?: string | null;
   /** Id of the room the box (or button) belongs to: '' for the main menu, 'lobby', 'battle-…'; null/undefined when unknown. */
   room?: string | null;
+  /**
+   * The text goes to the server as it is (a "send" button, a data-submitsend form) instead of being
+   * submitted from the box: the client's own command handling does not run, so the commands it would
+   * handle locally (ROOM_BOX_LOCAL_COMMANDS, PM_BOX_LOCAL_COMMANDS) are not exempt.
+   */
+  direct?: boolean;
 }
 
 /** Where a command line runs. */
@@ -247,11 +280,60 @@ interface LineContext {
 export function chatTextRefusal(policy: ToolPolicy, text: string, opts: GuardOptions = {}, box: ChatBox = {}): string | undefined {
   const t = String(text ?? '');
   if (!t.trim()) return undefined;
-  if (box.pmUser) return pmBoxRefusal(policy, t, opts, box.pmUser);
+  if (box.pmUser) return pmBoxRefusal(policy, t, opts, box.pmUser, !box.direct);
   const room = box.room ?? null;
+  if (!box.direct && roomBoxLocalCommand(t)) return undefined;
   const client = clientCommandRefusal(policy, t);
   if (client) return client;
   return linesRefusal(policy, t, opts, { depth: 0, room, pmTarget: null });
+}
+
+/**
+ * Commands the classic client handles itself and never sends to the server, in a room's chat box
+ * (ChatRoom.parseCommand, matched by toID): "/user NAME" and "/open NAME" open a user popup, "/ignore",
+ * "/unignore" and "/ignorelist" edit or show your local ignore list, "/clear" clears the log.
+ */
+export const ROOM_BOX_LOCAL_COMMANDS: ReadonlySet<string> = new Set(['user', 'open', 'ignore', 'unignore', 'ignorelist', 'clear']);
+/** PM-style commands that, with nothing after the comma, only open (focus) that user's PM window ("/pm NAME,"). */
+const FOCUS_PM_COMMANDS = new Set(['pm', 'whisper', 'w', 'msg']);
+/**
+ * Commands a PM box (MainMenuRoom.submitPM, matched by the lower-cased name) handles itself and never
+ * sends: "/ignore" / "/unignore" the PM partner, "/clear" the PM log; the rest only answer "Use this
+ * command in a proper chat room."
+ */
+export const PM_BOX_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
+  'ignore', 'unignore', 'clear', 'rank', 'ranking', 'rating', 'ladder', 'user', 'open', 'debug', 'news', 'ignorelist', 'clearpms',
+  'showdebug', 'hidedebug', 'showjoins', 'hidejoins', 'showbattles', 'hidebattles', 'packhidden', 'unpackhidden', 'timestamps', 'hl',
+  'highlight', 'buttonban', 'buttonmute', 'buttonunmute', 'buttonkick', 'buttonwarn', 'part', 'leave', 'afd',
+]);
+
+/** "/cmd rest" as the client splits it: the command up to the first space (it may span lines), the rest. */
+function clientSplit(text: string): { cmd: string; target: string } {
+  const space = text.indexOf(' ');
+  return space > 0 ? { cmd: text.slice(1, space), target: text.slice(space + 1) } : { cmd: text.slice(1), target: '' };
+}
+
+/**
+ * A single-line "/command" in a room's chat box that the client handles itself (nothing reaches the
+ * server). Only one line and "/" (not "!") is accepted, so nothing else can ride along with it.
+ */
+function roomBoxLocalCommand(text: string): boolean {
+  if (/[\r\n]/.test(text) || text.charAt(0) !== '/' || text.startsWith('//')) return false;
+  const { cmd, target } = clientSplit(text);
+  const id = toID(cmd);
+  if (ROOM_BOX_LOCAL_COMMANDS.has(id)) return true;
+  // "/pm NAME," with nothing after the comma focuses the PM window (ChatRoom.parseCommand)
+  if (FOCUS_PM_COMMANDS.has(id)) {
+    const comma = target.indexOf(',');
+    return comma >= 0 && !target.slice(comma + 1).trim();
+  }
+  return false;
+}
+
+/** The same for a PM box (its text is trimmed first, as submitPM does). */
+function pmBoxLocalCommand(text: string): boolean {
+  if (/[\r\n]/.test(text) || text.charAt(0) !== '/' || text.startsWith('//')) return false;
+  return PM_BOX_LOCAL_COMMANDS.has(clientSplit(text).cmd.toLowerCase());
 }
 
 /** Every line the server runs ("\n"-separated; blank lines do nothing). */
@@ -301,9 +383,10 @@ function clientCommandRefusal(policy: ToolPolicy, text: string): string | undefi
  * own (/nick renames, /challenge challenges the PM partner); everything else is sent line by line
  * as "/pm USER, LINE", which the server runs like the line itself with USER as the PM partner.
  */
-function pmBoxRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, pmUser: string): string | undefined {
+function pmBoxRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, pmUser: string, clientRuns = true): string | undefined {
   const t = text.trim();
   if (!t) return undefined;
+  if (clientRuns && pmBoxLocalCommand(t)) return undefined;
   if ((t.slice(0, 2) !== '//' && t.charAt(0) === '/') || t.charAt(0) === '!') {
     const space = t.indexOf(' ');
     const cmd = (space > 0 ? t.slice(1, space) : t.slice(1)).toLowerCase();
@@ -321,7 +404,9 @@ function pmBoxRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, pmUs
 }
 
 function needsUser(cmd: string, policy: ToolPolicy): string {
-  return `${cmd} needs a user name here (you may only battle ${policy.allowedOpponents!.join(', ')}).`;
+  const users = policy.allowedOpponents!;
+  const example = /^\/acc/i.test(cmd) ? ` (e.g. "${cmd} ${users[0]}")` : '';
+  return `${cmd} needs a user name here: you may only battle ${users.join(', ')}, so name one of them${example}.`;
 }
 
 function renameRefusal(policy: ToolPolicy): string | undefined {
@@ -338,7 +423,7 @@ function lineRefusal(policy: ToolPolicy, line: string, opts: GuardOptions, lc: L
   if (r) return r;
   // the same command spelled with punctuation ("/acc-ept") is what the client's toID matching sees
   const alt = toID(c.id);
-  if (alt && alt !== c.id) return commandRefusal(policy, { ...c, id: alt, kind: commandKind(alt) }, opts, lc);
+  if (alt && alt !== c.id) return commandRefusal(policy, { ...c, id: alt, kind: commandKind(alt, c.args) }, opts, lc);
   return undefined;
 }
 
@@ -392,7 +477,10 @@ function commandRefusal(policy: ToolPolicy, c: ParsedCommand, opts: GuardOptions
     case 'battle':
       // in a battle (or where the room is not known) these are game commands; elsewhere they play room games and post to everyone
       if (lc.room === null || isBattleRoom(lc.room) || policy.allowChat) return undefined;
-      return `"/${c.id}" is a battle command; outside a battle room it plays the room's game (hangman …) and posts what you send to everyone, which counts as chatting (disabled).`;
+      return (
+        `"/${c.id}" is a battle command; outside a battle room it plays the room's game (hangman …) and posts what you send to everyone, ` +
+        'which counts as chatting (disabled). Type it into the battle\'s own chat box, or use the battle tools (timer, choose_move, undo_choice …).'
+      );
     case 'challenge': {
       const user = c.id === 'makecustomchallenge' ? (/(?:^|\|)\s*user\s*=\s*([^|]*)/i.exec(c.args)?.[1] ?? '').trim() : beforeComma(c.args);
       if (!user) return policy.allowedOpponents?.length ? needsUser(`/${c.id}`, policy) : undefined;
@@ -695,8 +783,11 @@ export function probePage(page: Page, req: Extract<GuardProbeRequest, { kind: 'p
 
 function sendRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, box: ChatBox): string | undefined {
   if (!text.trim()) return undefined;
-  // a button in a PM window may send to the PM partner: check both readings
-  const r = chatTextRefusal(policy, text, opts, { room: box.room }) ?? (box.pmUser ? chatTextRefusal(policy, text, opts, box) : undefined);
+  // a button in a PM window may send to the PM partner: check both readings. Either way the text goes to
+  // the server as it is (no client-side command handling), so nothing counts as handled locally.
+  const r =
+    chatTextRefusal(policy, text, opts, { room: box.room, direct: true }) ??
+    (box.pmUser ? chatTextRefusal(policy, text, opts, { pmUser: box.pmUser, room: box.room, direct: true }) : undefined);
   if (!r) return undefined;
   const shown = text.length > 80 ? `${text.slice(0, 79)}…` : text;
   return `That control sends ${JSON.stringify(shown)} to the server. ${r}`;
@@ -708,6 +799,22 @@ function sendRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, box: 
  * other name could search, accept, forfeit … ("send"/"parseCommand" are checked by what they send).
  */
 const LOG_SAFE_BUTTONS = new Set(['send', 'parseCommand', 'joinRoom', 'toggleMessages', 'showOtherFormats', 'openUser', 'clickUsername']);
+
+/**
+ * In a popup that mentions forfeiting (the client's ForfeitPopup: "Forfeiting makes you lose the
+ * battle. Are you sure?"): whether activating the control may confirm it – it is labelled or named
+ * like forfeiting, or it submits the popup's form (an unnamed submit button: the form's submit is
+ * the forfeit). A named <button> runs the popup's method of that name instead and the client
+ * prevents the form submission (Popup.dispatchClickButton), so the "Challenge" / "Chat" buttons of
+ * the user popup of a user called "IForfeit" are not a forfeit; a button named "submit" would run
+ * the submit handler and still counts.
+ */
+function forfeitConfirm(e: ElementContext): boolean {
+  if (!e.popupText || !/forfeit/i.test(e.popupText)) return false;
+  if (/forfeit/i.test(e.label) || /forfeit/i.test(e.name)) return true;
+  if (e.type !== 'submit') return false;
+  return !(e.tag === 'button' && e.name !== '' && e.name.toLowerCase() !== 'submit');
+}
 
 /** Whether activating (clicking) the element is allowed. Returns the refusal reason, or undefined. */
 export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | undefined, opts: GuardOptions = {}): string | undefined {
@@ -731,7 +838,7 @@ export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | unde
   }
   // the tournament box's Join / Ready! buttons send /tournament join | challenge | acceptchallenge
   if (e.tournament && !(policy.allowLadder && !policy.allowedOpponents?.length)) return MATCHMAKING_DISABLED;
-  if (!policy.allowForfeit && e.popupText && /forfeit/i.test(e.popupText) && (e.type === 'submit' || /forfeit/i.test(e.label))) return FORFEIT_DISABLED;
+  if (!policy.allowForfeit && forfeitConfirm(e)) return FORFEIT_DISABLED;
   if (e.sendText !== null) {
     const r = sendRefusal(policy, e.sendText, opts, e);
     if (r) return r;
@@ -742,6 +849,10 @@ export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | unde
     if (r) return r;
   }
   if (button && e.inLog && e.name && !LOG_SAFE_BUTTONS.has(e.name)) {
+    if (e.name === 'register') {
+      // the client's own "[Register]" notice in a battle log (from |askreg|)
+      return 'That is the client\'s "Register" prompt: registering needs a password, which this harness never types. Play under the configured account (login) instead.';
+    }
     return (
       `That button is part of a message or HTML box in a chat log (written by another user, a bot or room staff): clicking it would run ` +
       `the client's "${e.name}" action, which this harness does not allow from page content. Use the dedicated tools instead.`
@@ -791,12 +902,8 @@ export function keyRefusal(policy: ToolPolicy, key: ActivationKey, focus: GuardP
   }
   if (key === 'Space') return e.textEntry ? undefined : clickRefusal(policy, e, opts);
   if (e.chatBox) return e.valueTruncated ? VALUE_TOO_LONG : chatTextRefusal(policy, e.value ?? '', opts, e);
-  if (
-    !policy.allowForfeit &&
-    e.popupText &&
-    /forfeit/i.test(e.popupText) &&
-    !(e.tag === 'button' && e.type === 'button' && !/forfeit/i.test(e.label))
-  ) {
+  // in a forfeit confirmation, Enter on a field submits the form (the forfeit); Enter on a button clicks it
+  if (!policy.allowForfeit && e.popupText && /forfeit/i.test(e.popupText) && (e.tag === 'button' ? forfeitConfirm(e) : true)) {
     return FORFEIT_DISABLED;
   }
   if (e.tag === 'textarea' || (e.textEntry && e.tag !== 'input')) return undefined; // a new line
@@ -842,12 +949,20 @@ export function valueAfterTyping(e: ElementContext, text: string): string {
   return v.slice(0, start) + text + v.slice(end);
 }
 
-/** Whether typing `text` into the focused element is allowed (chat/PM boxes and password fields). */
+/**
+ * Whether typing `text` key by key into the focused element is allowed (chat/PM boxes and password
+ * fields). A line break typed into a chat box is Enter: the client sends what the box holds at that
+ * moment and empties the box, so the text is judged piece by piece – the box's value with the first
+ * piece typed at the caret, then every later piece on its own (the last one stays in the box, and
+ * typing counts as chatting too). Callers check the box's real value again at every Enter.
+ */
 export function typeRefusal(policy: ToolPolicy, text: string, focus: ElementContext | null | undefined, opts: GuardOptions = {}): string | undefined {
   if (!focus) return undefined;
   if (focus.password) return PASSWORD_REFUSED;
-  if (focus.chatBox) return focus.valueTruncated ? VALUE_TOO_LONG : chatTextRefusal(policy, valueAfterTyping(focus, text), opts, focus);
-  return undefined;
+  if (!focus.chatBox) return undefined;
+  if (focus.valueTruncated) return VALUE_TOO_LONG;
+  const [first = '', ...later] = text.split(/[\r\n]/);
+  return chatTextRefusal(policy, valueAfterTyping(focus, first), opts, focus) ?? later.map((piece) => chatTextRefusal(policy, piece, opts, focus)).find(Boolean);
 }
 
 /** Whether setting a form control to `value` is allowed (chat boxes, password fields, guarded checkboxes/selects). */

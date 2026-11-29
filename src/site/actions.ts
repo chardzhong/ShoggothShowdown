@@ -769,7 +769,7 @@ export async function popupCovering(page: Page, loc: Locator): Promise<{ text: s
       const y = Math.min(Math.max(r.top + r.height / 2, 0), window.innerHeight - 1);
       const hit = document.elementFromPoint(x, y);
       return !!hit && !el.contains(hit) && !!hit.closest('.ps-overlay');
-    })
+    }, undefined, { timeout: 1000 }) // a missing element is not covered (and must not stall the caller for 30 s)
     .catch(() => false);
   if (!covered) return undefined;
   const conn = await connectionState(page).catch(() => undefined);
@@ -861,23 +861,48 @@ const KEY_ALIASES: Record<string, string> = {
   pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End',
 };
 
+/**
+ * The parts of a key combo: "Control+a" → ["Control", "a"]. A "+" right after a separator (or at the
+ * start) is the plus key itself, as in browser/keys.ts: "Control++" → ["Control", "+"]; no part is empty.
+ */
+function splitCombo(key: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  for (const ch of key) {
+    if (ch === '+' && cur) {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) parts.push(cur);
+  return parts;
+}
+
+/** One key name in Playwright form: aliases ("esc", "ctrl"), and " " (whitespace only) is the space bar. */
+function normalizeKeyPart(part: string): string {
+  if (part.length > 0 && part.trim() === '') return 'Space';
+  const p = part.trim();
+  const lower = p.toLowerCase();
+  if (lower === 'ctrl' || lower === 'control') return 'Control';
+  if (lower === 'shift') return 'Shift';
+  if (lower === 'alt' || lower === 'option') return 'Alt';
+  if (lower === 'meta' || lower === 'cmd' || lower === 'command') return 'Meta';
+  return KEY_ALIASES[lower] ?? (p.length <= 1 ? p : p.charAt(0).toUpperCase() + p.slice(1));
+}
+
 export function normalizeKey(key: string): string {
-  const k = String(key).trim();
+  const raw = String(key);
+  // " " is the space bar (trimming it would leave no key at all)
+  if (raw.length > 0 && raw.trim() === '') return 'Space';
+  const k = raw.trim();
   if (!k) return k;
-  // combos like "Control+a" / "shift+tab"
+  // combos like "Control+a" / "shift+tab" / "Control++" / "Control+ " (Control+Space)
   if (k.includes('+') && k.length > 1) {
-    return k
-      .split('+')
-      .map((part) => {
-        const p = part.trim();
-        const lower = p.toLowerCase();
-        if (lower === 'ctrl' || lower === 'control') return 'Control';
-        if (lower === 'shift') return 'Shift';
-        if (lower === 'alt' || lower === 'option') return 'Alt';
-        if (lower === 'meta' || lower === 'cmd' || lower === 'command') return 'Meta';
-        return KEY_ALIASES[lower] ?? (p.length === 1 ? p : p[0]!.toUpperCase() + p.slice(1));
-      })
-      .join('+');
+    const parts = splitCombo(raw.replace(/^\s+/, ''));
+    // (only the last part may be the space bar: "Control+ ")
+    return parts.map((p, i) => normalizeKeyPart(i === parts.length - 1 ? p : p.trim())).join('+');
   }
   return KEY_ALIASES[k.toLowerCase()] ?? k;
 }

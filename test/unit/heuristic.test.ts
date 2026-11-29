@@ -5,6 +5,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import type { Browser, Page } from 'playwright';
 import { toID } from '../../src/config.js';
 import { DexNotFoundError, type DexMoveData, type DexSpeciesData, type SiteData, type StatId, type TypeChartData } from '../../src/data/site-data.js';
@@ -61,13 +62,23 @@ const SPECIES: Record<string, DexSpeciesData> = Object.fromEntries(
   ].map((d) => [toID(d.name), d]),
 );
 
+/** A move as the client's dex has it (the server's data: the same text and `status` field). */
+const { Dex } = createRequire(import.meta.url)('pokemon-showdown/dist/sim/dex.js') as { Dex: { moves: { get(name: string): Record<string, any> } } };
+function realMove(name: string): DexMoveData {
+  const m = Dex.moves.get(name);
+  return mv(m.name, m.type, m.category, m.basePower, m.accuracy, { target: m.target, status: m.status || '', flags: { ...m.flags }, shortDesc: m.shortDesc, desc: m.desc });
+}
+
 const MOVES: Record<string, DexMoveData> = Object.fromEntries(
   [
+    realMove('Encore'),
+    realMove('Defog'),
+    realMove('Nightmare'),
     mv('Thunderbolt', 'Electric', 'Special', 90, 100),
     mv('Volt Switch', 'Electric', 'Special', 70, 100),
     mv('Quick Attack', 'Normal', 'Physical', 40, 100, { priority: 1 }),
     mv('Iron Tail', 'Steel', 'Physical', 100, 75),
-    mv('Thunder Wave', 'Electric', 'Status', 0, 90, { shortDesc: 'Paralyzes the target.' }),
+    mv('Thunder Wave', 'Electric', 'Status', 0, 90, { status: 'par', shortDesc: 'Paralyzes the target.' }),
     mv('Earthquake', 'Ground', 'Physical', 100, 100, { target: 'allAdjacent' }),
     mv('Dragon Claw', 'Dragon', 'Physical', 80, 100),
     mv('Fire Fang', 'Fire', 'Physical', 65, 95),
@@ -192,6 +203,16 @@ const TEAM = [
 // ---------------------------------------------------------------------------
 
 describe('heuristic: moves', () => {
+  it('Encore, Defog and Nightmare are not status-inflicting moves (round 4, F2: no status kind from description words)', async () => {
+    const d = await decideHeuristic(buildObs({ me: 'Pikachu', foe: 'Gyarados', moves: ['Encore', 'Defog', 'Nightmare', 'Quick Attack'], switches: TEAM }), stubData());
+    assert.equal(d?.action, 'move');
+    assert.doesNotMatch(d!.reason, /inflict|already has a status|sleep clause|cannot be poisoned/, d!.reason);
+    assert.notEqual(d?.choice, 'Encore', d!.reason);
+    // with the foe already statused, Encore is still an ordinary (low-scored) option, not "futile"
+    const p = await decideHeuristic(buildObs({ me: 'Pikachu', foe: 'Gyarados', foeStatus: 'par', moves: ['Encore', 'Defog'], switches: TEAM }), stubData());
+    assert.doesNotMatch(p!.reason, /already has a status/, p!.reason);
+  });
+
   it('picks the super-effective STAB move', async () => {
     const d = await decideHeuristic(buildObs({ me: 'Pikachu', foe: 'Gyarados', moves: ['Quick Attack', 'Iron Tail', 'Thunder Wave', 'Thunderbolt'], switches: TEAM }), stubData());
     assert.equal(d?.action, 'move');

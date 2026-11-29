@@ -807,18 +807,19 @@ const STATUS_PARTICIPLE: Record<MajorStatus, string> = {
 /** Move targets that reach the opposing Pokémon (as opposed to the user, its side or the field). */
 export const FOE_TARGETS = new Set(['normal', 'any', 'adjacentFoe', 'allAdjacentFoes', 'allAdjacent', 'randomNormal']);
 
-/** The major status a status move inflicts on its target (dex `status`, else from its description, e.g. Yawn → slp). */
-export function statusKindOf(move: Pick<DexMoveData, 'category' | 'shortDesc' | 'desc'> & { status?: string }): MajorStatus | undefined {
+/**
+ * Status moves that lead to a major status on their target without the dex's `status` field. (The
+ * description is no guide: Defog's mentions Toxic Spikes, Encore's, Instruct's and Mimic's name
+ * moves such as Sleep Talk, Nightmare only works on a sleeping target.)
+ */
+const STATUS_WITHOUT_FIELD: Record<string, MajorStatus> = { yawn: 'slp' };
+
+/** The major status a status move inflicts on its target: the dex's `status` field (plus Yawn → slp). */
+export function statusKindOf(move: Pick<DexMoveData, 'name' | 'category'> & { status?: string }): MajorStatus | undefined {
   const s = toID(move.status ?? '');
   if (MAJOR_STATUSES.has(s)) return s as MajorStatus;
   if (move.category !== 'Status') return undefined;
-  const desc = `${move.shortDesc ?? ''} ${move.desc ?? ''}`;
-  if (/badly poisons|\btoxic\b/i.test(desc)) return 'tox';
-  if (/\bburns?\b/i.test(desc)) return 'brn';
-  if (/paralyz/i.test(desc)) return 'par';
-  if (/\bpoisons\b/i.test(desc)) return 'psn';
-  if (/sleep|drowsy/i.test(desc)) return 'slp';
-  return undefined;
+  return STATUS_WITHOUT_FIELD[toID(move.name)];
 }
 
 const specialImmune = (chart: TypeChartData, type: string, what: string) => !!chart.special[type]?.[what];

@@ -319,4 +319,21 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     assert.equal(back.connected, true);
     assert.equal(back.popups.length, 0);
   });
+
+  it('F1 (round 4): a connection lost while another popup is open – a lobby macro closes nothing, the reconnect prompt survives', async () => {
+    await a.page.locator('.userbar button[name=openOptions]').first().click({ timeout: 5000 });
+    await a.page.locator('.ps-popup').first().waitFor({ timeout: 5000 });
+    await a.page.evaluate(() => (window as unknown as { app: { socket: { close(): void } } }).app.socket.close());
+    type App = { isDisconnected?: boolean; reconnectPending?: boolean };
+    await a.page.waitForFunction(() => !!(window as unknown as { app: App }).app.isDisconnected, undefined, { timeout: 10_000 });
+    // the client only shows its reconnect popup once the open popup is closed
+    assert.equal(await a.page.locator('.ps-popup').filter({ hasText: 'You have been disconnected' }).count(), 0);
+    assert.equal(await a.page.evaluate(() => (window as unknown as { app: App }).app.reconnectPending), true);
+    await assert.rejects(login(a, nameA, undefined, { timeoutMs: 5000 }), isActionError(/^Stopped: the client is disconnected from the game server/));
+    assert.equal(await a.page.evaluate(() => (window as unknown as { app: App }).app.reconnectPending), true, '"Work offline" was not clicked');
+    assert.equal(await a.page.locator('.ps-popup').count(), 1, 'the options popup is still open');
+    // closing it by hand brings the reconnect popup up; reconnect() is the way back either way
+    assert.match(await reconnect(a), /connected again as /);
+    assert.equal((await observeSite(a)).connected, true);
+  });
 });

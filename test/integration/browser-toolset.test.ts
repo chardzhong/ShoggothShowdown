@@ -297,4 +297,53 @@ describe('browser toolset executor on the real client (local server)', { timeout
     assert.equal(ended, false, 'the battle is still running');
     await ex.dispose();
   });
+
+  it('no false refusals under the default policy: client-side commands, a user called "IForfeit…", the Friends / Tournaments buttons', async () => {
+    const suffix = String(Math.floor(Math.random() * 9000) + 1000);
+    const nameA = `TuxA${suffix}`;
+    const nameB = `IForfeit${suffix}`;
+    const a = await openLocalPlayer(env);
+    const b = await openLocalPlayer(env);
+    await quickLogin(a, nameA);
+    await quickLogin(b, nameB);
+    // policy (a): the defaults (no ladder, no chat) plus the other user, and no forfeiting
+    const ex = new BrowserToolsetExecutor({ site: a, policy: { allowedOpponents: [nameB], allowForfeit: false } });
+    const call = executorCaller(ex);
+    const lobbyBox = async () => {
+      const box = a.page.locator('#room-lobby textarea.textbox').last();
+      await box.waitFor({ state: 'visible', timeout: 10_000 });
+      await box.click();
+    };
+
+    // "/pm NAME," only opens the PM window; nothing is sent
+    await lobbyBox();
+    ok(await call('type', { text: `/pm ${nameB},\n` }), '/pm NAME,');
+    await a.page.locator(`.pm-window[data-userid="${toID(nameB)}"]`).first().waitFor({ state: 'visible', timeout: 10_000 });
+    // "/user NAME" opens the user popup; its Challenge button is not a forfeit confirmation
+    await lobbyBox();
+    ok(await call('type', { text: `/user ${nameB}\n` }), '/user NAME');
+    // (the PM window has a Challenge button too: take the one in the popup)
+    const inDialog = (t: string) => t.slice(Math.max(0, t.search(/^\s*dialog \[ref_\d+\]/m)));
+    const card = await until(call, () => call('read_page', {}), (t) => /^\s*dialog \[ref_\d+\]/m.test(t) && /button "Challenge" \[ref_\d+\]/.test(inDialog(t)));
+    const challengeRef = /button "Challenge" \[(ref_\d+)\]/.exec(inDialog(card))![1]!;
+    ok(await call('left_click', { target: { type: 'ref', ref: challengeRef } }), `Challenge in ${nameB}'s user popup`);
+    await a.page.locator(`.pm-window[data-userid="${toID(nameB)}"] button[name=makeChallenge]`).first().waitFor({ state: 'visible', timeout: 10_000 });
+    // a plain message is still refused
+    await lobbyBox();
+    const chat = await call('type', { text: 'gl hf\n' });
+    assert.equal(chat.is_error, true, textOf(chat));
+    assert.match(textOf(chat), /Chatting is disabled/);
+    ok(await call('key', { text: 'ctrl+a Delete' }), 'clear the box');
+
+    // the main menu's Friends and Tournaments buttons open read-only pages
+    for (const [label, room] of [['Friends', 'view-friends'], ['Tournaments', 'view-tournaments']] as const) {
+      await a.page.locator('.tabbar a.roomtab[href="/"]').first().click();
+      const btn = refIn(await until(call, () => call('find', { query: `${label} button` }), (t) => new RegExp(`^button "${label}" \\[ref_\\d+\\]`, 'm').test(t)), new RegExp(`^button "${label}"`));
+      ok(await call('left_click', { target: { type: 'ref', ref: btn } }), `${label} button`);
+      await a.page.locator(`.ps-room[id^="room-${room}"]`).first().waitFor({ state: 'attached', timeout: 15_000 });
+    }
+    assert.equal(await a.page.locator('.ps-room[id^="room-battle-"]').count(), 0, 'no battle started');
+    assert.equal((await readSearchState(a)).searching, false, 'no ladder search started');
+    await ex.dispose();
+  });
 });

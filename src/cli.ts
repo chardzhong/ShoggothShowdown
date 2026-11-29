@@ -266,8 +266,12 @@ ${SERVER_HELP}
 Give the account in the MCP client's env settings (PS_USERNAME / PS_PASSWORD). A .env file is only read
 from the ShoggothShowdown directory, never from the client's working directory.
 
-Claude Code:     claude mcp add shoggoth -- npx tsx /path/to/ShoggothShowdown/src/cli.ts mcp
-Claude Desktop:  {"mcpServers": {"shoggoth": {"command": "npx", "args": ["tsx", "/path/to/ShoggothShowdown/src/cli.ts", "mcp"]}}}`,
+Claude Code:     claude mcp add shoggoth -- /path/to/ShoggothShowdown/node_modules/.bin/tsx /path/to/ShoggothShowdown/src/cli.ts mcp
+                 (after npm run build: claude mcp add shoggoth -- node /path/to/ShoggothShowdown/dist/cli.js mcp)
+Claude Desktop:  {"mcpServers": {"shoggoth": {"command": "/path/to/ShoggothShowdown/node_modules/.bin/tsx",
+                 "args": ["/path/to/ShoggothShowdown/src/cli.ts", "mcp"]}}}
+Use the project's own tsx (or dist/cli.js), not "npx tsx": npx looks for tsx from the client's working
+directory and may download an unpinned one.`,
 
   observe: `Usage: shoggoth observe [options]
 

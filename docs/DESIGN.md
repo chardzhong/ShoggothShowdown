@@ -17,12 +17,14 @@ Two ways for an LLM to use it:
 ```
 src/
   types.ts            shared contracts (observations, elements, ToolResult, SiteOptions, …)
-  config.ts           site URLs, default format/model, blocked ad hosts, proxyFromEnv(), toID(), roomUrl()
+  config.ts           site URLs, default format/model, client popup selectors (CLIENT_POPUPS / POPUP),
+                      blocked ad hosts, proxyFromEnv(), toID(), roomUrl()
   util/logger.ts      stderr-only logger (stdout is reserved for MCP JSON-RPC)
   site/
     site.ts           ShowdownSite: launch Chromium (proxy-aware), open the client, optional
                       serverOverride (rewrites config.js to use a local server + local-server
-                      compatibility shim), waitConnected, disable animations via Options, close
+                      compatibility shim), waitConnected (a name from the server, then up to 10 s
+                      for app.user.loaded), disable animations via Options, close
     refs.ts           element refs (data-shoggoth-ref="e12"), collectElements(), formatElements()
     actions.ts        human primitives: click, typeText, pressKey, hover(+tooltip), selectOption,
                       scroll, navigate, wait, screenshot (JPEG); connectionState / reconnect (the
@@ -42,7 +44,7 @@ src/
                       allowlist (pokemonshowdown.com, smogon.com, the client's host, localhost for a
                       local server)
     page-tree.ts      in-page accessibility-tree snapshot with data-browser-ref refs (other users'
-                      chat lines tagged untrusted)
+                      lines, room HTML and statuses tagged untrusted; only client popups are dialogs)
     keys.ts           xdotool/web key names → Playwright
   data/
     site-data.ts      SiteData: the client's own dex & type chart (any generation), Smogon sample sets
@@ -60,7 +62,8 @@ src/
                       turn-timer safety net with stale-action guard, end-of-turn nudges, conversation
                       rollover, stop when the browser is gone)
     heuristic.ts      non-LLM player over BattleObservation (selfplay demo, timer safety net, the CLI
-                      finishing battles the agent left unfinished)
+                      finishing battles the agent left unfinished); no optional switch while the
+                      client warns "You might be trapped"
   mcp/server.ts       MCP stdio server exposing the tool registry (+ status/open_site)
   dev/local-server.ts runs a local Showdown server (pokemon-showdown devDependency or SHOGGOTH_PS_DIR),
                       local-test settings applied in memory by a preload
@@ -138,6 +141,9 @@ is what play.pokemonshowdown.com serves; `client-battle.js` builds the battle co
 * Challenges appear in PM windows (`.pmbox .pm-window[data-userid]`) with a `.challenge form.battleform`:
   outgoing has `button[name=makeChallenge]` (and format/team selectors); incoming has
   `button[name=acceptChallenge]` / `button[name=rejectChallenge]`.
+* Popups: only `body > .ps-popup` and `body > .ps-overlay > .ps-popup` (`CLIENT_POPUPS` / `POPUP` in
+  `src/config.ts`) are client popups; a `.ps-popup` anywhere else is room HTML (anyone who may post
+  HTML can style a box that way).
 * Lost connection: the client never reconnects by itself. It sets `app.isDisconnected` and shows a
   modal popup ("You have been disconnected – … [Reconnect] [Work offline]", or "Couldn't connect to
   server! [Retry] [Work offline]"; see `test/fixtures/lobby/reconnect-popup.html`). "Reconnect"/"Retry"
@@ -146,7 +152,9 @@ is what play.pokemonshowdown.com serves; `client-battle.js` builds the battle co
 * Battle room: `.battle` (scene), `.battle-log .inner` (log; `.battle-history` lines, `h2` "Turn N",
   `.chat` lines, `.message-error` for "[Invalid choice] …"), `.battle-controls` (controls),
   chat textbox in the room's `.chat-log-add textarea` / `form.chatbox textarea`. What users type is
-  `.chat.chatmessage-<userid>`.
+  `.chat.chatmessage-<userid>`. Messages sent as `/raw`, `/html`, `/text`, `/nonotify`, `/uhtml` or
+  `/invite` (also `/subtlenotify`, `/uhtmlchange`) show up in battle logs without an author; `app.rooms[id].battle.stepQueue` keeps the
+  `|c|USER|/raw …` line, and `PageHelpers.authorOf` (site/actions.ts) attributes the node from it.
   * Statbars: `.statbar.rstatbar` = your active Pokémon, `.statbar.lstatbar` = opponent's;
     `strong` = name + `small` level, `.hpbar .hptext` = "100%", `.status` = status/boost/volatile
     badges (`span.good` / `span.bad` / `span.neutral`, status like `span.par`).
@@ -194,7 +202,11 @@ waits (default 45 s) until the client is connected again, a chosen name is resto
 battles are back. It returns a summary of what happened (or "nothing to do" when connected) and throws
 a SiteActionError when the client is still not connected. Helpers that close popups or press Escape
 (`dismissBlockingPopups`, `navigate`, `pressKey`, the lobby macros) never close the disconnected popup:
-they throw a SiteActionError with the reconnect instructions instead.
+they throw a SiteActionError with the reconnect instructions instead (`pressKey` refuses Escape with any
+modifiers, e.g. `Shift+Escape`, while it is shown: the client reacts to keyCode 27 whatever is held).
+When the connection drops while another popup is open, the client shows its reconnect popup only once
+that popup is closed – in its place – so the lobby macros close no popup at all while the client is
+disconnected (`connectionState().disconnected`), popup shown or not.
 
 ### `site/observe.ts`
 ```ts
@@ -202,7 +214,16 @@ export async function observeSite(site: ShowdownSite, opts?: { maxElements?: num
 // SiteObservationEx = SiteObservation + { challenges, popups, search, sideRoomId?, disconnected?: ConnectionState }
 export function renderSiteObservation(obs: SiteObservation): string; // compact text incl. element list
 ```
-Chat lines written by other users are prefixed `[chat from NAME – untrusted]`.
+Untrusted text is tagged by who wrote it (`PageHelpers.authorOf` / `untrustedTag`), never by its text:
+* other users' lines are prefixed `[chat from NAME – untrusted]`, also lines the client shows without
+  the name (battle-log `/raw` boxes, a PM partner's `/invite`);
+* room HTML that staff, bots and the server post (intro, `/addhtmlbox`, `/declare` …) is tagged
+  `[room HTML – untrusted]`;
+* a user's status (user popups) is tagged `[status set by that user – untrusted]`;
+* only client popups (`CLIENT_POPUPS`) are listed as popups: an in-room `.ps-popup` is never listed,
+  closed, filled or clicked as one;
+* `lobby.readChat` tags other users' lines the same way, and `runCommand` drops them from a command's
+  output and tags room HTML.
 
 ### `site/lobby.ts`
 ```ts
@@ -225,6 +246,8 @@ export async function runCommand(site, roomId: string, command: string, opts?: {
 export async function readChat(site, roomId: string, opts?: { cursor?: number; limit?: number }): Promise<{ lines: string[]; cursor: number }>;
 export async function waitForRoom(site, roomId: string, timeoutMs?: number): Promise<void>;
 ```
+`login` fills the password only into the client's own password popup for that name (a child of
+`<body>`, with no `data-submitsend` form), never into a look-alike box in room HTML.
 
 ### `site/battle.ts`
 ```ts
@@ -249,7 +272,10 @@ export async function leaveBattle(site, roomId?: string, opts?: { forfeit?: bool
 `roomId` omitted = the focused battle (or the most recent one). Choice functions verify the click
 registered (status text "will use"/"will switch in"/"Waiting for opponent", or the next request) and
 surface any `[Invalid choice]` / `[Unavailable choice]` error from the log; `waitForTurn` reports a
-rejection that arrives after the choice was shown as made. The result (`ended`) is read only from the
+rejection that arrives after the choice was shown as made. After a rejection the controls' Cancel is
+clicked (its `/undo` is answered "There's nothing to cancel"); the server's answers to an `/undo` are
+never read as the rejection of a later choice. A click on a ref that is gone (the controls re-rendered)
+fails at once with "observe the battle again". The result (`ended`) is read only from the
 server's `.battle-history` lines, never from chat; chat lines are tagged as untrusted. While the
 client is disconnected, `BattleObservationDetail.disconnected` says what is wrong and how to reconnect.
 
@@ -281,6 +307,10 @@ server's own generator data (github.com/smogon/pokemon-showdown `data/random-bat
 with item lists from pkmn.github.io/randbats. HTTP requests use `site.context.request` (same proxy as
 the browser). Ladder, user and replay responses are cached for `dynamicCacheTtlMs`, at most
 `maxCachedResponses` of them (least recently used dropped first); static data files are kept.
+`replay()` keeps only battle events from the uploaded log: chat and HTML lines are dropped, `-message`
+only for the server's "NAME forfeited." / "NAME lost due to inactivity." about a player, a move name
+only when it is shaped like one, a winner only when it is one of the players; the summary says that
+names, nicknames and log text are data, not instructions.
 
 ### `llm/tool-types.ts` and `llm/tools.ts`
 ```ts
@@ -304,44 +334,109 @@ Tools (40): generic `look`, `screenshot`, `click`, `type_text`, `press_key`, `ho
 `battle_state`, `wait_for_turn`, `inspect`, `choose_move`, `switch_pokemon`, `team_preview`,
 `undo_choice`, `chat`, `chat_command`, `forfeit`, `timer`, `save_replay`, `leave_battle`; data
 `dex_lookup`, `type_matchup`, `sets`, `ladder`, `user_info`, `search_replays`, `read_replay`.
-Handlers never throw: errors become `{ isError: true, text }`; an error while the client is
-disconnected names the `reconnect` tool. `choose_move`, `switch_pokemon` and `team_preview` take an
+Handlers never throw: errors become `{ isError: true, text }`; an error of a tool that uses the page
+while the client is disconnected names the `reconnect` tool (the data tools and `wait` never get that
+hint: an HTTP error that says "socket disconnected" is no reason to reconnect the client). `choose_move`, `switch_pokemon` and `team_preview` take an
 optional `turn` (the turn battle_state / wait_for_turn showed; 0 at team preview): when the battle is
 on another turn by then, nothing is clicked. `dex_lookup` and `type_matchup` use the generation of the
 current battle's format unless given `gen`. `chat_command` only runs read-only information commands.
+`screenshot` is refused while the configured password is shown on the page (`secretOnScreen`).
 
 ### `llm/policy-guard.ts`
 The operator's policy for page-level input, shared by the generic tools (`click`, `type_text`,
 `press_key`, `select_option`) and `BrowserToolsetExecutor` (clicks of every kind, mouse down/up,
 drags, `key`/`hold_key`, `type`, `form_input`), so every way of acting on the page is checked alike:
 ```ts
-export function parseCommand(text: string): ParsedCommand | undefined;   // "/dt x" / "!dt x" as the server reads it
-export function chatTextRefusal(policy: ToolPolicy, text: string, opts?: GuardOptions): string | undefined;
+export function parseCommand(text: string): ParsedCommand | undefined;   // one line as the server reads it ("/dt x", "!dt x")
+export function commandKind(id: string, args?: string): CommandKind;  // readonly | chat | wrapper | ladder | matchmaking | forfeit | rename | leave
+                                                       // | battle | challenge | accept | reject | replay | game | other
+export function chatTextRefusal(policy: ToolPolicy, text: string, opts?: GuardOptions, box?: ChatBox): string | undefined;
 export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | undefined, opts?: GuardOptions): string | undefined;
 export function keyRefusal(policy: ToolPolicy, key: 'Enter' | 'Space', focus: GuardProbeResult | null | undefined, opts?: GuardOptions): string | undefined;
+export function keyInsertsText(key: string, modifiers?: readonly string[]): boolean;   // a printable key or a paste (Ctrl/Meta+V, Shift+Insert)
+export function keyTextRefusal(focus: ElementContext | null | undefined, key: string, modifiers?: readonly string[]): string | undefined;
 export function typeRefusal(policy: ToolPolicy, text: string, focus: ElementContext | null | undefined, opts?: GuardOptions): string | undefined;
 export function formInputRefusal(policy: ToolPolicy, e: ElementContext | null | undefined, value: string, opts?: GuardOptions): string | undefined;
 export function opponentRefusal(policy: ToolPolicy, user: string, verb: string): string | undefined;
 export async function probeGuard(target: Locator, req: GuardProbeRequest): Promise<GuardProbeResult>; // runs guardProbe in the page
+export async function secretOnScreen(page: Page, secret: string | undefined): Promise<boolean>;  // the password as a field value or text
 export async function workOfflineRefusal(page: Page, what?: string): Promise<string>;
 // GuardOptions = { localServer?: boolean }  (replay uploads are refused on a local test server)
+// ChatBox = { pmUser?, room?, direct? }  (an ElementContext can be passed as it is; direct: a "send" button or
+//   data-submitsend form, whose text goes to the server as it is)
+// ROOM_BOX_LOCAL_COMMANDS, PM_BOX_LOCAL_COMMANDS, PAGE_COMMANDS: see below
+// ElementContext: tag, name, type, label, pmUser, room, popupText, chatBox, inMainMenu, inLog, tournament, textEntry,
+//   password, value, valueTruncated, selectionStart/End, sendText, formSendText, submits, implicitSubmits[], workOffline
+// refusal texts: LADDER_DISABLED, CHAT_DISABLED, FORFEIT_DISABLED, MATCHMAKING_DISABLED, RENAME_FORFEITS, LEAVE_FORFEITS,
+//   PASSWORD_REFUSED, VALUE_TOO_LONG, SECRET_ON_SCREEN, LOCAL_REPLAY_REFUSED, WORK_OFFLINE_REFUSED
 ```
-Chat text is denied by default: every line is checked; plain messages and unknown commands need
-`allowChat`; read-only information commands (`/dt`, `/weakness`, …) and game commands (`/timer`,
-`/undo`, `/choose` …) pass; `/search` needs `allowLadder`; tournaments and open games need
-`allowLadder` and no opponent restriction; `/challenge` and `/accept` follow `allowedOpponents`;
-`/forfeit`, tie offers and `/nick` follow `allowForfeit`. Wrappers are unwrapped: `/msgroom ROOM, TEXT`
-is judged as TEXT, and a command inside `/msg USER, …` or `/r …` as that command (nesting is bounded).
-Clicks are refused on the main menu's Battle! button without `allowLadder`, on Accept/Challenge in a PM
-window with a user that is not allowed, on a forfeit confirmation without `allowForfeit`, and on
-buttons and forms that send a refused command. Typing into password fields is always refused. The
-disconnected popup's "Work offline" button is refused the same way (with the reconnect instructions).
+Text is read as the client and then the server would read it:
+* First the client's own commands, matched by `toID` with the whole rest of the text as target, other
+  lines included (`/acc-ept bob` accepts bob; `/accept Friend,x` accepts `friendx`).
+* Then each `\n`-separated line. A line whose first character is not `/` or `!` is a plain message,
+  leading whitespace included (`" /dt x"` is posted as text), and the command name runs to the first space.
+* A PM box trims the text and sends each line as `/pm USER, LINE`. So `/accept` and `/acceptbattle`
+  there also count the PM partner, and `/challenge` challenges the partner.
+
+Which policy flag governs what:
+* Plain messages and chat commands (`/me`, `/msg`, `/status` …) need `allowChat`, and so does `!cmd`
+  (it broadcasts). Unknown commands are always refused, even with `allowChat`: server aliases and
+  wrappers can search, challenge, accept or forfeit.
+* Read-only information commands (`/dt`, `/weakness`, `/learn` …) always pass. So do `PAGE_COMMANDS`
+  (`/friends`, `/friend`, `/friendslist`, `/smogtours`: the main menu's Friends and Tournaments
+  buttons), but only without an argument – then the server only opens a `view-…` page; `/friends NAME`
+  is a friend request (and `/friends  list` becomes `/friend add list`), so any argument is "other".
+* Commands the classic client handles itself and never sends pass in chat boxes only, as a single
+  `/`-prefixed line: `ROOM_BOX_LOCAL_COMMANDS` in room and battle boxes (`/user`, `/open`, `/ignore`,
+  `/unignore`, `/ignorelist`, `/clear`, and `/pm NAME,` with nothing after the comma, which just opens
+  the PM window) and `PM_BOX_LOCAL_COMMANDS` in PM boxes (`/ignore`, `/clear`, `/rank`, `/part` …,
+  matched as `MainMenuRoom.submitPM` does). "send" buttons and `data-submitsend` forms never get this
+  exemption (`ChatBox.direct`): they send their text to the server as it is. Battle commands
+  (`/timer`, `/choose`, `/undo` …) pass in battle rooms (and where the room is not known) and need
+  `allowChat` elsewhere, where they play room games and post to everyone.
+* `/search` and `/battle!` need `allowLadder`. Tournaments and open games need `allowLadder` and no
+  opponent restriction.
+* `/challenge`, `/makecustomchallenge`, `/invitebattle`, `/addplayer`, `/accept` and `/acceptbattle`
+  follow `allowedOpponents`.
+* `/forfeit`, tie offers, `/nick`, `/trn`, `/logout` and leaving a battle room (`/part`, `/leave`)
+  follow `allowForfeit`. `/savereplay` is refused on a local test server.
+
+Wrappers are unwrapped and judged by what they run: `/msgroom ROOM, TEXT` (TEXT in ROOM), `/noreply`,
+`!rebroadcast`, `/roomsettings X` (runs `/X`), and a command inside `/msg USER, …` (with USER as the PM
+partner) or `/r …`; nesting is bounded. A unit test (`test/unit/policy-guard.test.ts`) checks the
+classification against the server's own command code (the `pokemon-showdown` devDependency's
+`chat-commands/` and `chat-plugins/`): nothing the guard lets through searches, challenges, accepts,
+forfeits or runs user text unchecked.
+
+Clicks are refused on:
+* any button named `search` without `allowLadder` (the client runs the room's method of the button's
+  name, wherever the button is);
+* `forfeit`, `leaveBattle`, `replacePlayer` and `logout` without `allowForfeit`;
+* `joinBattle` and the tournament box's Join / Ready! buttons without matchmaking (`allowLadder` and
+  no opponent restriction);
+* Accept/Challenge for a user who is not allowed (outside a PM window: whenever `allowedOpponents` is set);
+* forfeit confirmations without `allowForfeit`: in a popup whose text mentions forfeiting, only the
+  controls that may confirm it – unnamed submit buttons, forfeit-labelled controls, submit inputs,
+  buttons named `submit`, and Enter on any field of it. A named popup button runs the popup's own
+  method of that name (`Popup.dispatchClickButton`), so e.g. Challenge in the user popup of a user
+  called "IForfeit…" is allowed;
+* buttons and forms that send a refused command (`send` / `parseCommand` buttons, `data-submitsend`
+  forms), and `saveReplay` on a local test server;
+* other named buttons inside chat/PM/battle logs (HTML from users, bots and staff).
+
+Enter on an input checks its form's `data-submitsend` and every submit button of the form
+(`implicitSubmits`); callers check this at the moment Enter is pressed, with the typed text in place
+(`type_text` with `submit` types first, then checks the form's template filled in with the new
+values, then presses Enter). The whole chat-box value is checked; beyond 200,000 characters
+(`valueTruncated`), Enter and typing are refused (`VALUE_TOO_LONG`). Typing, printable keys and pastes
+into password fields are refused. The disconnected popup's "Work offline" button is refused the same
+way (with the reconnect instructions).
 
 ### `browser/toolset.ts`
 ```ts
 export class BrowserToolsetExecutor {
   constructor(opts: { site: ShowdownSite; logger?: Logger; allowJavascript?: boolean; allowedHosts?: string[];
-    enableDiagnostics?: boolean; policy?: Partial<ToolPolicy> });
+    enableDiagnostics?: boolean; secret?: () => string | undefined; policy?: Partial<ToolPolicy> });
   definition(): BetaBrowserToolset20260801;
   run(block: { id: string; name: string; input: unknown }, signal?: AbortSignal): Promise<BetaToolResultBlockParam>;
   runBatch(blocks: Array<{ id: string; name: string; input: unknown }>, signal?: AbortSignal): Promise<BetaToolResultBlockParam[]>; // halt rule
@@ -350,13 +445,21 @@ export class BrowserToolsetExecutor {
 ```
 Every call gets one `tool_result` (`toolset_name: "browser"`); a batch stops at the first failure
 (the rest get `HALT_TEXT`). The policy is enforced through `policy-guard.ts` (default: DEFAULT_POLICY);
-a refusal is an ordinary error result. Escape is refused while the disconnected popup is shown, and so
-is every way of activating its "Work offline" button; other errors while the client is disconnected
-name the reconnect tool. Main-frame navigation is limited to the allowlist: request interception
-refuses the first URL, and every committed main-frame navigation is checked too (route handlers do not
-see redirect hops), so a tab that ends up elsewhere is reset to `about:blank`. New tabs get the same
-server override and ad blocking. Screenshots and zooms are JPEG, at viewport / region scale (so
-coordinates read off a screenshot are viewport coordinates). `javascript_exec` is off unless
+a refusal is an ordinary error result. A refused Enter in a chat box ends with `CHAT_BOX_NOT_SENT`
+(nothing was sent, the text is still in the box, how to clear it). A line break typed with `type` is
+Enter: the text is checked piece by piece, and the box's real value again at every Enter. Double and
+triple clicks are checked press by press (the first press may put a different control under the pointer). Escape is refused while the disconnected popup
+is shown, and so is every way of activating its "Work offline" button; other errors while the client
+is disconnected name the reconnect tool. Main-frame navigation is limited to the allowlist: request
+interception refuses the first URL, and every committed main-frame navigation is checked too (route
+handlers do not see redirect hops), so a tab that ends up elsewhere is reset to `about:blank`; an
+iframe that a redirect takes off the allowlist is removed from its page. A frame that is still
+loading (no committed document yet: its URL is "") is left alone and checked once it commits. Known limitation: the
+redirect hop's request itself is still made. New tabs get the same server override and ad blocking.
+`read_page`, `find` and `get_page_text` tag untrusted text as `observe.ts` does (`get_page_text` tags
+every line of a multi-line message); your own chat lines (`chatmessage-<your id>`) are not tagged. With `secret` (the configured password), `screenshot` and `zoom`
+are refused while it is shown on the page. Screenshots and zooms are JPEG, at viewport / region scale
+(so coordinates read off a screenshot are viewport coordinates). `javascript_exec` is off unless
 `allowJavascript`; `file_upload` is never offered; `read_console` / `read_network` only with
 `enableDiagnostics`.
 
@@ -374,8 +477,13 @@ Appends `response.content` unchanged; handles `refusal`, `max_tokens`, `pause_tu
   reasoning stays hidden), else `omitted`.
 * **Timer safety net**: while a request is in flight, open battles are polled (every 3 s); when it is
   our decision, the turn timer is on and ≤ 20 s are left, the heuristic chooses through the UI and
-  Claude is told in its next user message. The battle and page actions of the response that was being
-  generated meanwhile are not run (a "Not executed: …" result) – Claude decides again.
+  Claude is told in its next user message. That `[harness]` note names only harness-owned facts
+  (`TimerFallback.summary`, from the heuristic's `playHeuristicTurnResult` / `harnessDescription`: the
+  move, gimmick and foe slot, or the own Pokémon), never page text such as foe nicknames. While the
+  controls say "Waiting for opponent..." with the timer low, `TimerSafetyNetOptions.probeWaiting`
+  (default: `waitForTurn` for ~1.5 s) surfaces a late `[Invalid choice]`, and the net then chooses
+  again. The battle and page actions of the response that was being generated meanwhile are not run
+  (a "Not executed: …" result) – Claude decides again.
 * **End of turn**: an `end_turn` while one of the run's battles is still in progress, or with fewer
   battles than `RunExtra.games` finished, gets a `[harness]` nudge to keep going (at most 2 in a row
   and 8 per run), unless the reply starts with "Goal impossible:".
@@ -384,7 +492,8 @@ Appends `response.content` unchanged; handles `refusal`, `max_tokens`, `pause_tu
 * **Conversation rollover**: the history is never edited; once the next request would exceed
   `maxRequestBytes` (default 16 MiB) or `maxRequestImages` (default 400, 90 on 200k-context models),
   the run continues in a fresh conversation that starts from a harness-written summary (goal, battles,
-  recent calls, the last tool results, quoted so page text cannot pose as harness text).
+  recent calls and their results, the last tool results). Every tool result in it is quoted in
+  `<tool_output>` (with `<tool_output` inside escaped), so page text cannot pose as harness text.
 * **Cost**: `PRICING` (USD per million tokens, per normalized model id; some models with a long-context
   rate card) prices each response; when `usage.iterations` is present every iteration is priced at
   its own model's rates. Unknown models are priced at the highest known rates (with a warning), so
@@ -395,7 +504,9 @@ Appends `response.content` unchanged; handles `refusal`, `max_tokens`, `pause_tu
 ### `mcp/server.ts` and `cli.ts`
 `createMcpServer(opts)` / `runMcpStdio(opts)` register every registry tool plus `status` and
 `open_site`; page tools run one at a time; the browser opens on the first call and is reopened if it
-crashed. `waitTimeoutSeconds` (default 45) is the `timeout_seconds` default of `wait_for_turn` /
+crashed. `open_site` refuses while a battle is running unless `force` is set, and `force` is refused
+too unless `allowForfeit` (abandoning a battle to the timer is forfeiting it).
+`waitTimeoutSeconds` (default 45) is the `timeout_seconds` default of `wait_for_turn` /
 `wait_for_battle`: it is passed to `createTools({ defaultWaitSeconds })`, named in the server
 instructions and filled in when a call omits it.
 

@@ -249,8 +249,17 @@ interface RawState {
   statusText?: string;
   sync: RawScrape['sync'];
   visible: boolean;
-  /** "[Invalid choice] …" / "[Unavailable choice] …" errors after the cursor. */
+  /**
+   * "[Invalid choice] …" / "[Unavailable choice] …" errors after the cursor: the server's answers to
+   * a choice. (Answers to an /undo are in `undoErrors`.)
+   */
   errors: string[];
+  /**
+   * The server's answers to an /undo after the cursor ("[Invalid choice] There's nothing to cancel",
+   * "… Sorry, too late to cancel; …"). Never a rejection of a choice: cancelRejectedChoice's own
+   * /undo is answered with "nothing to cancel", and that answer can arrive after the next choice.
+   */
+  undoErrors: string[];
   /** Server lines (no user chat) after the cursor. */
   serverLines: string[];
   ended: boolean;
@@ -477,6 +486,7 @@ function inPage(args: InPageArgs): unknown {
   if (args.op === 'state' || args.op === 'log') {
     const since = Math.max(0, Math.min(args.logCursor ?? logNodes.length, logNodes.length));
     const errors: string[] = [];
+    const undoErrors: string[] = [];
     const serverLines: string[] = [];
     let lastTurnHeader: string | undefined;
     for (let i = since; i < logNodes.length; i++) {
@@ -486,7 +496,9 @@ function inPage(args: InPageArgs): unknown {
       if (n.tagName === 'H2') lastTurnHeader = collapse(n.textContent);
       if (n.classList.contains('message-error')) {
         const t = collapse(n.textContent);
-        if (/^\[(Invalid|Unavailable) choice\]/.test(t)) errors.push(t);
+        // (room-battle.js undo(): the only two answers that mention cancelling)
+        if (/^\[Invalid choice\] (There's nothing to cancel|Sorry, too late to cancel)\b/.test(t)) undoErrors.push(t);
+        else if (/^\[(Invalid|Unavailable) choice\]/.test(t)) errors.push(t);
       }
     }
     const end = endResult();
@@ -498,6 +510,7 @@ function inPage(args: InPageArgs): unknown {
       sync,
       visible,
       errors,
+      undoErrors,
       serverLines: serverLines.slice(-200),
       ended: !!end,
       end,
@@ -1159,6 +1172,13 @@ async function ensureFocused(site: ShowdownSite, roomId: string): Promise<void> 
 
 async function clickRef(site: ShowdownSite, ref: string, what: string): Promise<void> {
   const loc = site.page.locator(refSelector(ref)).first();
+  // the controls re-rendered since the observation (a new request, the turn started playing): say so at
+  // once (Playwright would wait for the element until its default timeout)
+  if (!(await loc.count().catch(() => 0))) {
+    throw new BattleActionError(
+      `Could not click ${what} (${ref}): it is no longer on the page – the battle controls changed since the observation. Observe the battle again and choose from the current controls.`,
+    );
+  }
   // A popup overlay would swallow the click (Playwright then times out with a vague error).
   const covered = await popupCovering(site.page, loc).catch(() => undefined);
   if (covered?.reconnect) throw new BattleActionError(disconnectedMessage(await connectionState(site.page), `Did not click ${what}`));
@@ -1416,7 +1436,8 @@ async function cancelRejectedChoice(site: ShowdownSite, id: string): Promise<str
   if (!(await cancel.isVisible().catch(() => false))) return '';
   const n = (await readState(page, id)).logLength;
   await cancel.click({ timeout: 3000 }).catch(() => {});
-  // the controls come back at once; the server answers the /undo ("nothing to cancel") – let it arrive
+  // the controls come back at once; the server answers the /undo ("nothing to cancel") – let it
+  // arrive (when it comes later, during the next choice, readState files it under undoErrors)
   const until = Date.now() + 1000;
   while (Date.now() < until && (await readState(page, id)).logLength === n) await sleep(50);
   return ' The pending choice was cancelled so you can choose again.';
@@ -1861,7 +1882,7 @@ export async function undoChoice(site: ShowdownSite, roomId?: string): Promise<v
   const deadline = Date.now() + 3000;
   for (;;) {
     const st = await readState(site.page, id, before);
-    const tooLate = st.errors.find((e) => /too late/i.test(e));
+    const tooLate = [...st.undoErrors, ...st.errors].find((e) => /too late/i.test(e));
     if (tooLate) throw new BattleActionError(`Could not cancel: ${tooLate}`);
     if (DECISION_STATES.includes(st.state) && Date.now() - (deadline - 3000) > 300) return;
     if (Date.now() > deadline) {
@@ -2069,8 +2090,9 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
 
 async function closeTopPopup(site: ShowdownSite): Promise<void> {
   const page = site.page;
-  // never "Work offline" / Escape the client's disconnected popup: it is the only way back
-  if ((await connectionState(page).catch(() => undefined))?.popup) return;
+  // never "Work offline" / Escape the client's disconnected popup: it is the only way back (and while
+  // the client is disconnected, closing another popup makes the client show that one in its place)
+  if ((await connectionState(page).catch(() => undefined))?.disconnected) return;
   const close = page.locator(`${POPUP} button[name=close]`).last();
   if (await close.isVisible().catch(() => false)) await close.click({ timeout: 2000 }).catch(() => {});
   else await page.keyboard.press('Escape').catch(() => {});

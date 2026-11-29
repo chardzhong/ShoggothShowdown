@@ -14,6 +14,9 @@ import {
   LOCAL_REPLAY_REFUSED,
   MATCHMAKING_DISABLED,
   LEAVE_FORFEITS,
+  PAGE_COMMANDS,
+  PM_BOX_LOCAL_COMMANDS,
+  ROOM_BOX_LOCAL_COMMANDS,
   PASSWORD_REFUSED,
   RENAME_FORFEITS,
   VALUE_TOO_LONG,
@@ -200,6 +203,141 @@ describe('chatTextRefusal: red-team bypasses (round 3)', () => {
     assert.equal(chatTextRefusal(friendOnly, '/choose move 1', {}, { room: 'battle-gen9randombattle-1' }), undefined);
     assert.equal(chatTextRefusal(friendOnly, '/timer on', {}, { room: 'battle-gen9randombattle-1' }), undefined);
     assert.equal(chatTextRefusal(chatOn, '/choose words', {}, { room: 'lobby' }), undefined, 'chatting allowed');
+  });
+});
+
+describe('usability: false refusals found by driving the real client (no chat, one allowed opponent)', () => {
+  const friendOnly: ToolPolicy = { ...DEFAULT_POLICY, allowedOpponents: ['Friend'] };
+  const noForfeit: ToolPolicy = { ...friendOnly, allowForfeit: false };
+  const boxes = [{ room: 'lobby' }, { room: 'battle-gen9randombattle-1' }, { room: '' }];
+
+  it('UX-1: the main menu\'s "Friends" and "Tournaments" buttons only open read-only pages', () => {
+    for (const text of ['/friends', '/FRIENDS', '/friends  ', '/friends ,', '/friend', '/friendslist', '/smogtours', '/msgroom lobby, /friends']) {
+      assert.equal(chatTextRefusal(strict, text), undefined, text);
+      assert.equal(parseCommand(text.replace(/^\/msgroom lobby, /, ''))?.kind, 'readonly', text);
+    }
+    for (const id of PAGE_COMMANDS) assert.equal(chatTextRefusal(strict, `/${id}`), undefined, id);
+    // the buttons as the client renders them (name="send" value="/friends" in .mainmenu)
+    assert.equal(clickRefusal(strict, ctx({ name: 'send', sendText: '/friends', inMainMenu: true, room: '', label: 'Friends' })), undefined);
+    assert.equal(clickRefusal(strict, ctx({ name: 'send', sendText: '/smogtours', inMainMenu: true, room: '', label: 'Tournaments' })), undefined);
+    // with an argument they do something else ("/friends NAME" sends a friend request): still unknown
+    // ("/friends  list" with two spaces is "/friend add list" on the server: its subcommands split on one space)
+    for (const text of ['/friends Stranger', '/friends add Stranger', '/friend accept x', '/friends ,list', '/friends list', '/friends  list', '/smogtours add x|y', '/smogtours x']) {
+      assert.match(chatTextRefusal(strict, text) ?? '', /is not a command you may send/, text);
+    }
+    assert.match(chatTextRefusal(strict, '!friends') ?? '', /would post its output to everyone/);
+    assert.equal(chatTextRefusal(strict, '/friends\n/search gen9ou'), LADDER_DISABLED, 'every line is still checked');
+    assert.match(chatTextRefusal(chatty, '/friends Stranger') ?? '', /not a command this harness sends/, 'not even with chatting allowed');
+    assert.equal(commandKind('friends'), 'other', 'without its arguments the name alone is not read-only');
+  });
+
+  it('UX-1: the server\'s /friends and /smogtours without an argument only join a view- page', (t) => {
+    const base = new URL('../../node_modules/pokemon-showdown/dist/server/chat-plugins/', import.meta.url);
+    let friends: string;
+    let tours: string;
+    try {
+      friends = readFileSync(new URL('friends.js', base), 'utf8');
+      tours = readFileSync(new URL('smogtours.js', base), 'utf8');
+    } catch {
+      t.skip('the pokemon-showdown devDependency is not installed');
+      return;
+    }
+    const handler = (src: string, head: RegExp) => {
+      const lines = src.split('\n');
+      const i = lines.findIndex((l) => head.test(l));
+      assert.ok(i >= 0, `no ${head}`);
+      const end = lines.findIndex((l, j) => j > i && /^ {4}\},?$/.test(l));
+      return lines.slice(i + 1, end).join('\n');
+    };
+    // friends: { ""(target) { if (toID(target)) return this.parse(`/friend add ${target}`); return this.parse(`/friends list`); }, list() { … } }
+    assert.match(friends, /^ {2}friend: "friends",$/m);
+    assert.match(friends, /^ {2}friendslist: "friends",$/m);
+    const def = handler(friends, /^ {4}""\(target\) \{$/);
+    assert.match(def, /if \(toID\(target\)\) \{\s*return this\.parse\(`\/friend add \$\{target\}`\);\s*\}\s*return this\.parse\(`\/friends list`\);/);
+    assert.match(handler(friends, /^ {4}list\(\) \{$/), /^\s*return this\.parse\(`\/join view-friends-all`\);\s*$/);
+    assert.match(handler(tours, /^ {4}""\(\) \{$/), /^\s*return this\.parse\("\/j view-tournaments-all"\);\s*$/);
+  });
+
+  it('UX-2: commands the client handles itself (never sent) are allowed in chat boxes', () => {
+    for (const box of boxes) {
+      for (const text of ['/user Stranger', '/open Stranger', '/us-er Stranger', '/ignore Stranger', '/unignore Stranger', '/ignorelist', '/clear', '/pm Friend,', '/msg Stranger, ', '/w Stranger,']) {
+        assert.equal(chatTextRefusal(strict, text, { localServer: true }, box), undefined, `${text} in ${JSON.stringify(box)}`);
+      }
+      for (const id of ROOM_BOX_LOCAL_COMMANDS) assert.equal(chatTextRefusal(noForfeit, `/${id} Stranger`, {}, box), undefined, `/${id}`);
+    }
+    for (const id of PM_BOX_LOCAL_COMMANDS) assert.equal(chatTextRefusal(noForfeit, `/${id} x`, {}, { pmUser: 'stranger', room: '' }), undefined, `PM /${id}`);
+    // a PM box (MainMenuRoom.submitPM): /ignore, /unignore, /clear act on the PM window; /user, /rank, /part … only answer "Use this command in a proper chat room."
+    for (const text of ['/ignore', '/unignore', '/clear', '  /ignore  ', '/user Stranger', '/rank Friend', '/part', '/leave battle-gen9randombattle-1', '/highlight add x']) {
+      assert.equal(chatTextRefusal(noForfeit, text, {}, { pmUser: 'stranger', room: '' }), undefined, `PM box: ${text}`);
+    }
+    // anything that would reach the server is still checked
+    const refused: Array<[string, ToolPolicy, object, string | RegExp]> = [
+      ['/user x\n/search gen9ou', strict, { room: 'lobby' }, /is not a command you may send|Laddering/],
+      ['/pm Friend,\n/search gen9ou', strict, { room: 'lobby' }, CHAT_DISABLED],
+      ['/pm Friend, hi', strict, { room: 'lobby' }, CHAT_DISABLED],
+      ['/pm Friend, /search gen9ou', chatty, { room: 'lobby' }, LADDER_DISABLED],
+      ['!user x', strict, { room: 'lobby' }, /would post its output to everyone/],
+      [' /user x', strict, { room: 'lobby' }, CHAT_DISABLED],
+      ['/msgroom lobby, /user x', strict, { room: 'lobby' }, /"\/user" is not a command/],
+      // multi-line: the client sends every line as "/pm USER, LINE" (the first refused line is reported)
+      ['/ignore\n/search gen9ou', { ...strict, allowChat: true }, { pmUser: 'stranger', room: '' }, LADDER_DISABLED],
+      ['/clear\n/forfeit', { ...noForfeit, allowChat: true }, { pmUser: 'friend', room: '' }, /not a command this harness sends|Forfeiting/],
+      ['/ignorex', strict, { pmUser: 'stranger', room: '' }, /is not a command/],
+      ['/part', noForfeit, { room: 'battle-gen9randombattle-1' }, LEAVE_FORFEITS],
+    ];
+    for (const [text, p, box, want] of refused) {
+      const r = chatTextRefusal(p, text, {}, box);
+      assert.ok(r, `${JSON.stringify(text)} must be refused`);
+      if (typeof want === 'string') assert.equal(r, want, text);
+      else assert.match(r, want, text);
+    }
+    // "send" buttons and data-submitsend forms send their text to the server as it is: nothing is handled locally there
+    assert.equal(clickRefusal(noForfeit, ctx({ name: 'send', sendText: '/part battle-gen9randombattle-1', pmUser: 'friend', room: '', inLog: true })), `That control sends "/part battle-gen9randombattle-1" to the server. ${LEAVE_FORFEITS}`);
+    for (const sendText of ['/user x', '/clear', '/ignore x', '/pm Friend,']) {
+      assert.ok(clickRefusal(strict, ctx({ name: 'send', sendText, room: 'lobby', inLog: true })), `send button ${sendText}`);
+      assert.ok(clickRefusal(strict, ctx({ formSendText: sendText })), `data-submitsend ${sendText}`);
+      assert.ok(chatTextRefusal(strict, sendText, {}, { room: 'lobby', direct: true }), `direct ${sendText}`);
+    }
+    assert.equal(chatTextRefusal(noForfeit, '/part battle-gen9randombattle-1', {}, { pmUser: 'friend', room: '', direct: true }), LEAVE_FORFEITS, 'direct PM-window /part');
+  });
+
+  it('UX-3: in a popup that mentions forfeiting, named buttons run their own action (only the forfeit itself is refused)', () => {
+    // the user popup of a user called "IForfeit": Challenge / Chat / … are named buttons (submit type by default)
+    const popupText = 'IForfeit Chatrooms: lobby Challenge Chat …';
+    for (const name of ['challenge', 'pm', 'userOptions']) {
+      const b = ctx({ name, label: name, popupText });
+      assert.equal(clickRefusal(noForfeit, b), undefined, name);
+      assert.equal(keyRefusal(noForfeit, 'Enter', { target: b, hit: null, forfeitPopupOpen: true }), undefined, `Enter on ${name}`);
+    }
+    // the ForfeitPopup itself: its unnamed submit button, anything forfeit-labelled, a "submit"-named button, submit inputs, fields
+    const ff = 'Forfeiting makes you lose the battle. Are you sure? Close after forfeiting Forfeit Replace player Cancel';
+    for (const e of [
+      ctx({ label: 'Forfeit', popupText: ff }),
+      ctx({ label: 'Yes', popupText: ff }),
+      ctx({ name: 'submit', label: 'OK', popupText: ff }),
+      ctx({ name: 'go', label: 'Forfeit now', popupText: ff }),
+      ctx({ tag: 'input', type: 'submit', name: 'x', label: 'OK', popupText: ff }),
+      ctx({ name: 'replacePlayer', type: 'button', label: 'Replace player', popupText: ff }),
+    ]) {
+      assert.equal(clickRefusal(noForfeit, e), FORFEIT_DISABLED, JSON.stringify(e));
+      assert.equal(keyRefusal(noForfeit, 'Enter', { target: e, hit: null, forfeitPopupOpen: true }), FORFEIT_DISABLED, `Enter: ${JSON.stringify(e)}`);
+    }
+    const field = ctx({ tag: 'input', type: 'checkbox', name: 'closeroom', label: '', popupText: ff, submits: false });
+    assert.equal(keyRefusal(noForfeit, 'Enter', { target: field, hit: null, forfeitPopupOpen: true }), FORFEIT_DISABLED, 'Enter on the checkbox submits');
+    assert.equal(clickRefusal(noForfeit, ctx({ name: 'close', type: 'button', label: 'Cancel', popupText: ff, submits: false })), undefined, 'Cancel');
+    assert.equal(clickRefusal({ ...noForfeit, allowForfeit: true }, ctx({ label: 'Forfeit', popupText: ff })), undefined);
+  });
+
+  it('refusals say what to do instead', () => {
+    // the client's own "[Register]" notice in a battle log is refused, but not as another user's button
+    const reg = clickRefusal(friendOnly, ctx({ name: 'register', type: 'button', submits: false, inLog: true, room: 'battle-gen9randombattle-1', label: 'Register' })) ?? '';
+    assert.match(reg, /^That is the client's "Register" prompt: registering needs a password/);
+    assert.doesNotMatch(reg, /another user/);
+    assert.match(chatTextRefusal(friendOnly, 'gl hf') ?? '', /\/dt pikachu or \/weakness water typed into a chat box/);
+    assert.match(clickRefusal(friendOnly, ctx({ name: 'acceptChallenge', pmUser: 'stranger' })) ?? '', /"stranger" is not one of them\. Reject that challenge instead \(its Reject button, or reject_challenge\)\./);
+    assert.match(clickRefusal(friendOnly, ctx({ name: 'makeChallenge', pmUser: 'stranger' })) ?? '', /"stranger" is not one of them\. Challenge one of them instead\./);
+    assert.match(chatTextRefusal(friendOnly, '/accept') ?? '', /\/accept needs a user name here: you may only battle Friend, so name one of them \(e\.g\. "\/accept Friend"\)\./);
+    assert.match(chatTextRefusal(friendOnly, '/timer on', {}, { room: 'lobby' }) ?? '', /Type it into the battle's own chat box/);
   });
 });
 

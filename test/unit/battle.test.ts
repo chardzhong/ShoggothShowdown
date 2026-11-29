@@ -12,6 +12,7 @@ import {
   readBattleTooltip,
   renderBattle,
   scrapeBattle,
+  undoChoice,
   waitForTurn,
   type ActivePokemonDetail,
   type BattleObservationDetail,
@@ -612,5 +613,92 @@ describe('battle: scraping real client DOM', () => {
     await page.evaluate((moves) => (document.querySelector('.battle-controls')!.innerHTML = moves), moveControls);
     const obs = await pending;
     assert.equal(obs.controls.state, 'move');
+  });
+
+  it('F3 (round 4): the late answer to our own /undo ("There\'s nothing to cancel") is not a rejection of the next choice', async () => {
+    await load(fixture('battle/singles-waiting.html'));
+    const waitingControls = await page.locator('.battle-controls').innerHTML();
+    const html = fixture('battle/singles-move.html');
+    const id = await load(html);
+    const moveControls = await page.locator('.battle-controls').innerHTML();
+    await page.evaluate(
+      ({ waiting, moves }) => {
+        const w = window as unknown as { __cancels: number };
+        w.__cancels = 0;
+        document.addEventListener(
+          'click',
+          (e) => {
+            const t = e.target as Element;
+            const ctrls = document.querySelector('.battle-controls')!;
+            if (t.closest('button[name=chooseMove]')) setTimeout(() => (ctrls.innerHTML = waiting), 20);
+            if (t.closest('button[name=undoChoice]')) {
+              w.__cancels++;
+              // the controls come back at once; the server's answer to the /undo lags (it comes below)
+              setTimeout(() => (ctrls.innerHTML = moves), 20);
+            }
+          },
+          true,
+        );
+      },
+      { waiting: waitingControls, moves: moveControls },
+    );
+    const site = fakeSite();
+    assert.match(await chooseMove(site, id, 'Knock Off', { confirmMs: 300 }), /registered/);
+    await appendLog('<div class="chat message-error">[Invalid choice] Sorry, too late to make a different move; the next turn has already started</div>');
+    await assert.rejects(waitForTurn(site, id, { timeoutMs: 20_000 }), /The server rejected your last choice.*The pending choice was cancelled/);
+    assert.equal(await page.evaluate(() => (window as unknown as { __cancels: number }).__cancels), 1);
+    // the next, valid choice: the answer to that /undo arrives while it is being confirmed
+    const second = chooseMove(site, id, 'Iron Head', { confirmMs: 800 });
+    await new Promise((r) => setTimeout(r, 300));
+    await appendLog('<div class="chat message-error">[Invalid choice] There\'s nothing to cancel</div>');
+    assert.match(await second, /Iron Head: registered\. .*Waiting for opponent/);
+    assert.equal(await page.evaluate(() => (window as unknown as { __cancels: number }).__cancels), 1, 'the valid choice was not cancelled');
+    // ... or while waiting for the turn: not a late rejection either
+    const pending = waitForTurn(site, id, { timeoutMs: 20_000 });
+    await new Promise((r) => setTimeout(r, 200));
+    await appendLog('<div class="chat message-error">[Invalid choice] There\'s nothing to cancel</div>');
+    await new Promise((r) => setTimeout(r, 1600));
+    assert.equal(await page.evaluate(() => (window as unknown as { __cancels: number }).__cancels), 1, 'waitForTurn did not cancel the choice');
+    await page.evaluate((moves) => (document.querySelector('.battle-controls')!.innerHTML = moves), moveControls);
+    assert.equal((await pending).controls.state, 'move');
+  });
+
+  it('F4 (round 4): a battle button that re-rendered after the observation fails at once, not after 30 s', async () => {
+    const html = fixture('battle/singles-waiting.html');
+    const id = await load(html);
+    // like the client re-rendering its controls (a new request arrives): the Cancel button that the
+    // observation gave a ref is replaced by a fresh one right afterwards
+    await page.evaluate((attr) => {
+      const btn = document.querySelector('.battle-controls button[name=undoChoice]')!;
+      const fresh = btn.cloneNode(true) as Element;
+      new MutationObserver((_, obs) => {
+        obs.disconnect();
+        setTimeout(() => btn.replaceWith(fresh), 0);
+      }).observe(btn, { attributes: true, attributeFilter: [attr] });
+    }, REF_ATTR);
+    const started = Date.now();
+    await assert.rejects(undoChoice(fakeSite(), id), (e: unknown) => {
+      assert.ok(e instanceof BattleActionError, String(e));
+      assert.match(e.message, /Could not click Cancel \(e\d+\): it is no longer on the page – the battle controls changed since the observation\. Observe the battle again/);
+      return true;
+    });
+    assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  });
+
+  it('F3 (round 4): undoChoice still reports "Sorry, too late to cancel"', async () => {
+    await load(fixture('battle/singles-waiting.html'));
+    const id = roomIdOf(fixture('battle/singles-waiting.html'));
+    await page.evaluate(() =>
+      document.addEventListener(
+        'click',
+        (e) => {
+          if ((e.target as Element).closest('button[name=undoChoice]')) {
+            setTimeout(() => document.querySelector('.battle-log .inner')!.insertAdjacentHTML('beforeend', '<div class="chat message-error">[Invalid choice] Sorry, too late to cancel; the next turn has already started</div>'), 20);
+          }
+        },
+        true,
+      ),
+    );
+    await assert.rejects(undoChoice(fakeSite(), id), /Could not cancel: \[Invalid choice\] Sorry, too late to cancel/);
   });
 });

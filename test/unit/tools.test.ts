@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { Browser, Page } from 'playwright';
 import { BROWSER_MEMBERS } from '../../src/browser/toolset.js';
-import { SiteData } from '../../src/data/site-data.js';
+import { NetworkError, SiteData } from '../../src/data/site-data.js';
 import { SYSTEM_PROMPT, goalMessage } from '../../src/llm/prompt.js';
 import { DEFAULT_POLICY, createAgentState, runTool, toolInputJsonSchema, type ToolContext } from '../../src/llm/tool-types.js';
 import { chatTextRefusal, createToolContext, createTools, parseCommand, toolByName } from '../../src/llm/tools.js';
@@ -125,6 +125,25 @@ describe('policy enforcement (before touching the page)', () => {
     assert.equal(r.isError, true);
     assert.match(r.text, /Laddering is disabled/);
     assert.match(r.text, /challenge/);
+  });
+
+  it('a data tool\'s network error that says "disconnected" gets no reconnect hint (round 4, F5)', async () => {
+    const tls = 'Could not reach pokemonshowdown.com (apiRequestContext.get: Client network socket disconnected before secure TLS connection was established). Try again later.';
+    const data = {
+      ladder: async () => {
+        throw new NetworkError(tls);
+      },
+      user: async () => {
+        throw new NetworkError(tls);
+      },
+    } as unknown as SiteData;
+    const ctx = createToolContext({ site: fakeSite(), data });
+    for (const [tool, input] of [['ladder', { format: 'gen9ou' }], ['user_info', { name: 'Someone' }]] as const) {
+      const r = await run(ctx, tool, input);
+      assert.equal(r.isError, true, tool);
+      assert.match(r.text, /socket disconnected before secure TLS/, tool);
+      assert.doesNotMatch(r.text, /reconnect/i, `${tool}: the game client is not what failed`);
+    }
   });
 
   it('chat is refused unless allowed; commands are not sent as chat', async () => {
@@ -377,6 +396,84 @@ describe('element-level guards and battle rendering (real page)', () => {
     const ladder = createToolContext({ site, data: {} as SiteData, policy: { allowLadder: true } });
     assert.equal((await run(ladder, 'click', { ref: 'e9101' })).isError, undefined);
     assert.equal(await page.textContent('#log'), '[search]');
+  });
+
+  it('usability: no false refusals for the main menu\'s page buttons and client-side commands; refusals say what to do', async () => {
+    const q = (n: number) => `${REF_ATTR}="e${9200 + n}"`;
+    const logJs = (s: string) => `document.getElementById('log').textContent += '${s}'`;
+    await page.setContent(`<html><body>
+      <div id="room-" class="ps-room"><div class="mainmenu">
+        <button class="button" name="send" value="/smogtours" ${q(1)} onclick="${logJs('[tours]')}">Tournaments</button>
+        <button class="button" name="send" value="/friends" ${q(2)} onclick="${logJs('[friends]')}">Friends</button></div></div>
+      <div id="room-lobby" class="ps-room"><div class="chat-log-add"><form class="chatbox" onsubmit="event.preventDefault()">
+        <textarea class="textbox" id="chat" ${q(3)} onkeydown="if (event.key === 'Enter') { event.preventDefault(); document.getElementById('log').textContent += '[sent:' + this.value + ']'; this.value = ''; }"></textarea></form></div></div>
+      <div id="log"></div></body></html>`);
+    const ctx = createToolContext({ site, data: {} as SiteData, policy: { allowedOpponents: ['Friend'] } });
+    assert.equal((await run(ctx, 'click', { ref: 'e9201' })).isError, undefined, 'Tournaments');
+    assert.equal((await run(ctx, 'click', { ref: 'e9202' })).isError, undefined, 'Friends');
+    for (const text of ['/user Stranger', '/ignore Stranger', '/clear', '/pm Friend,']) {
+      const r = await run(ctx, 'type_text', { ref: 'e9203', text, submit: true });
+      assert.equal(r.isError, undefined, `${text}: ${r.text}`);
+    }
+    assert.equal(await page.textContent('#log'), '[tours][friends][sent:/user Stranger][sent:/ignore Stranger][sent:/clear][sent:/pm Friend,]');
+    // a refused Enter says that the text is still there
+    await page.fill('#chat', 'gg ez');
+    await page.focus('#chat');
+    const enter = await run(ctx, 'press_key', { key: 'Enter' });
+    assert.equal(enter.isError, true);
+    assert.match(enter.text, /Chatting is disabled.*\/dt pikachu or \/weakness water typed into a chat box.*Nothing was sent; the text is still in the box/);
+    // chat_command points to the button for a command that opens a page
+    assert.match((await run(ctx, 'chat_command', { command: '/friends' })).text, /opens a page instead of printing output – click the main menu's "Friends" button/);
+    assert.match((await run(ctx, 'chat_command', { command: '/smogtours' })).text, /"Tournaments" button/);
+    assert.match((await run(ctx, 'chat_command', { command: '/friends add Stranger' })).text, /only runs read-only information commands/);
+    assert.match((await run(ctx, 'accept_challenge', { from: 'Stranger' })).text, /"Stranger" is not one of them\. Reject that challenge instead/);
+    assert.match((await run(ctx, 'challenge', { user: 'Stranger' })).text, /"Stranger" is not one of them\. Challenge one of them instead\./);
+    // look lists the page's own attribute values (name=acceptChallenge), not tool names
+    await page.evaluate(() =>
+      document.querySelector('.mainmenu')!.insertAdjacentHTML(
+        'afterend',
+        '<div class="pmbox"><div class="pm-window" data-userid="friend"><div class="challenge"><form class="battleform"><button name="acceptChallenge">Accept</button></form></div></div></div>',
+      ),
+    );
+    const look = await run(ctx, 'look');
+    assert.match(look.text, /button "Accept" name=acceptChallenge/, look.text);
+  });
+
+  it('round 4: type_text + submit checks what the form sends with the typed text in place (F2); press_key " " and "Control++" (F4)', async () => {
+    const q = (n: number) => `${REF_ATTR}="e${9500 + n}"`;
+    await page.setContent(`<html><body>
+      <div id="room-" class="ps-room">
+        <form data-submitsend="/msgroom lobby, {x}" onsubmit="event.preventDefault(); document.getElementById('log').textContent += '[sent:' + this.x.value + ']'">
+          <input name="x" id="x" ${q(1)}><button type="submit">Go</button></form>
+        <label><input type="checkbox" id="cb" ${q(2)}> remember</label> <input id="plain" ${q(3)}>
+      </div><div id="log"></div></body></html>`);
+    const ctx = createToolContext({ site, data: {} as SiteData });
+    const log = () => page.textContent('#log');
+    // an empty field: the template filled in with the typed text is what would be sent
+    const search = await run(ctx, 'type_text', { ref: 'e9501', text: '/search gen9ou', submit: true });
+    assert.equal(search.isError, true, search.text);
+    assert.match(search.text, /\/msgroom lobby, \/search gen9ou.*Laddering is disabled.*\(The text was typed but not submitted\.\)/s);
+    await page.fill('#x', '');
+    const chat = await run(ctx, 'type_text', { ref: 'e9501', text: 'hello there', submit: true });
+    assert.equal(chat.isError, true, chat.text);
+    assert.match(chat.text, /Chatting is disabled.*not submitted/s);
+    assert.equal(await log(), '', 'nothing was submitted');
+    // a prefilled field: type_text clears it first, so the old value says nothing about what is sent
+    await page.fill('#x', 'hello');
+    const dt = await run(ctx, 'type_text', { ref: 'e9501', text: '/dt pikachu', submit: true });
+    assert.equal(dt.isError, undefined, dt.text);
+    assert.match(dt.text, /and pressed Enter/);
+    assert.equal(await log(), '[sent:/dt pikachu]');
+    // " " is the space bar: it toggles a focused checkbox
+    await page.focus('#cb');
+    const space = await run(ctx, 'press_key', { key: ' ' });
+    assert.equal(space.isError, undefined, space.text);
+    assert.equal(await page.isChecked('#cb'), true);
+    // "Control++" is Control plus the "+" key (no TypeError from an empty part)
+    await page.focus('#plain');
+    const plus = await run(ctx, 'press_key', { key: 'Control++' });
+    assert.equal(plus.isError, undefined, plus.text);
+    assert.equal((await run(ctx, 'press_key', { key: 'ctrl++' })).isError, undefined);
   });
 
   it('battle_state renders the battle with tool names, next-step hint and log cursor state', async () => {

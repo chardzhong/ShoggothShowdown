@@ -25,6 +25,7 @@ import {
   CHAT_DISABLED,
   FORFEIT_DISABLED,
   LADDER_DISABLED,
+  PAGE_COMMANDS,
   PASSWORD_REFUSED,
   SECRET_ON_SCREEN,
   VALUE_TOO_LONG,
@@ -134,9 +135,15 @@ const TOOL_NAME_MAP: Array<[RegExp, string]> = [
   [/\bpressKey\b/g, 'press_key'],
 ];
 
+/**
+ * TOOL_NAME_MAP, leaving the page's own attribute values alone: look lists elements as
+ * `name=acceptChallenge`, which is what is on the page (not the accept_challenge tool).
+ */
+const TOOL_NAME_REPLACEMENTS: Array<[RegExp, string]> = TOOL_NAME_MAP.map(([re, name]) => [new RegExp(`(?<!name=)${re.source}`, re.flags), name]);
+
 function toolify(text: string): string {
   let out = text;
-  for (const [re, name] of TOOL_NAME_MAP) out = out.replace(re, name);
+  for (const [re, name] of TOOL_NAME_REPLACEMENTS) out = out.replace(re, name);
   return out;
 }
 
@@ -184,8 +191,10 @@ async function clientDisconnected(site: ShowdownSite): Promise<boolean> {
 
 /**
  * Wrap a handler: never throw, map site-layer names to tool names, redact secrets, cap size. An
- * error caused by a disconnected client (said so in the error, or – for tools that use the page –
- * seen on the page) tells the model to reconnect.
+ * error of a tool that uses the page and is caused by a disconnected client (said so in the error,
+ * or seen on the page) tells the model to reconnect. Tools that do not use the page ({ page: false }:
+ * the data tools, wait) never get that hint: their errors (e.g. an HTTP request whose socket
+ * "disconnected before secure TLS connection was established") say nothing about the game client.
  */
 function guard<I>(name: string, fn: (ctx: ToolContext, input: I) => Promise<ToolResult>, opts: { page?: boolean } = {}) {
   return async (ctx: ToolContext, input: I): Promise<ToolResult> => {
@@ -198,7 +207,7 @@ function guard<I>(name: string, fn: (ctx: ToolContext, input: I) => Promise<Tool
       if ((err as Error)?.name === 'AbortError') return res;
     }
     let text = toolify(res.text);
-    if (res.isError && (DISCONNECTED_TEXT.test(text) || (opts.page !== false && (await clientDisconnected(ctx.site))))) text = withReconnectHint(text);
+    if (res.isError && opts.page !== false && (DISCONNECTED_TEXT.test(text) || (await clientDisconnected(ctx.site)))) text = withReconnectHint(text);
     return { ...res, text: clipText(redact(ctx, text)) };
   };
 }
@@ -241,6 +250,9 @@ const COMMAND_TOOL: Record<string, string> = {
 
 /** Why chat_command refuses a command (it only runs read-only information commands). */
 function commandRefusal(policy: ToolPolicy, c: ParsedCommand): string | undefined {
+  if (PAGE_COMMANDS.has(c.id) && c.kind === 'readonly') {
+    return `/${c.id} opens a page instead of printing output – click the main menu's "${c.id === 'smogtours' ? 'Tournaments' : 'Friends'}" button (then look) to see it.`;
+  }
   if (c.kind === 'readonly') {
     if (c.broadcast && !policy.allowChat) {
       return `"!${c.id}" would post its output to everyone in the room, which counts as chatting (disabled). Use "/${c.id}" instead – the output is then shown only to you.`;
@@ -297,8 +309,8 @@ function lastKeyOf(key: string): string {
 
 /** The activation key a press_key key (or the last key of a combo) stands for. */
 function pressedActivationKey(key: string): ActivationKey | undefined {
-  if (key === ' ') return 'Space';
-  return activationKey(lastKeyOf(key));
+  // (normalized: " " is the space bar, and so is the last key of "Control+ ")
+  return activationKey(lastKeyOf(actions.normalizeKey(key)));
 }
 
 /** Whether a press_key key (or combo) presses Escape – with any modifiers the client closes its topmost popup. */
@@ -569,21 +581,21 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
           if (input.clear === false && el.valueTruncated) return fail(VALUE_TOO_LONG);
           const refusal = chatTextRefusal(ctx.policy, input.clear === false ? `${el.value ?? ''}${input.text}` : input.text, opts, el);
           if (refusal) return fail(refusal);
-        } else if (input.submit) {
-          // Enter in a form's input submits the form
-          const refusal = keyRefusal(ctx.policy, 'Enter', { target: el, hit: null, forfeitPopupOpen: false }, opts);
-          if (refusal) return fail(refusal);
         }
         await actions.markPopups(ctx.site.page);
-        if (el.chatBox && input.submit) {
-          // check what the box really holds right before Enter sends it
+        if (input.submit) {
+          // check what Enter really does right before pressing it, with the text in place: a chat box
+          // sends what it holds; in a form's input Enter submits the form, and a data-submitsend form
+          // sends its template filled in with the fields' new values
+          // (the element Enter acts on is the focused one: the box just typed into)
           await actions.typeText(ctx.site, input.ref, input.text, { submit: false, clear: input.clear });
-          const now = await elementContext(ctx.site, input.ref);
-          const refusal = now.el.chatBox ? (now.el.valueTruncated ? VALUE_TOO_LONG : chatTextRefusal(ctx.policy, now.el.value ?? '', opts, now.el)) : undefined;
-          if (refusal) return fail(`${refusal} (The text was typed but not sent.)`);
+          const focus = await probePage(ctx.site.page, { kind: 'focus' });
+          if (isWorkOffline(focus.target)) return fail(await workOfflineRefusal(ctx.site.page, 'Not pressing Enter on "Work offline"'));
+          const refusal = keyRefusal(ctx.policy, 'Enter', focus, opts);
+          if (refusal) return fail(`${refusal} (The text was typed but not ${focus.target?.chatBox ? 'sent' : 'submitted'}.)`);
           await actions.pressKey(ctx.site, 'Enter');
         } else {
-          await actions.typeText(ctx.site, input.ref, input.text, { submit: input.submit, clear: input.clear });
+          await actions.typeText(ctx.site, input.ref, input.text, { clear: input.clear });
         }
         const popup = await actions.newPopupText(ctx.site.page).catch(() => undefined);
         return ok(
@@ -615,7 +627,10 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
           const focus = await probePage(ctx.site.page, { kind: 'focus' });
           if (isWorkOffline(focus.target)) return fail(await workOfflineRefusal(ctx.site.page, `Not pressing ${key} on "Work offline"`));
           const refusal = keyRefusal(ctx.policy, key, focus, guardOptions(ctx));
-          if (refusal) return fail(refusal);
+          if (refusal) {
+            const left = focus.target?.chatBox && focus.target.value?.trim();
+            return fail(left ? `${refusal} (Nothing was sent; the text is still in the box – type_text replaces it, since it clears the box first by default.)` : refusal);
+          }
         }
         await actions.markPopups(ctx.site.page);
         await actions.pressKey(ctx.site, input.key);

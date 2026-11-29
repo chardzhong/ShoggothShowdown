@@ -33,7 +33,8 @@
  *    redirect hops, every committed main-frame navigation is checked as well (framenavigated, and
  *    after each member): a tab that ends up off the allowlist is reset to about:blank, and members
  *    other than navigate refuse to act on such a tab. A frame (iframe) that a redirect takes off the
- *    allowlist is removed from its page. (The redirect hop's request itself is still made.)
+ *    allowlist is removed from its page; one that is still loading (no committed document, URL "")
+ *    is checked once it commits. (The redirect hop's request itself is still made.)
  *  - Tabs opened by the executor or the page get the same config.js server override and ad blocking as
  *    the main tab, so a new tab of the client never reaches the official game server when a local one
  *    is configured.
@@ -217,7 +218,19 @@ export function urlAllowed(url: string, allowed: readonly string[]): boolean {
   return hostMatches(u.hostname, allowed);
 }
 
+/**
+ * Whether a frame's URL is that of a committed document. A frame (an iframe, or a tab opened by the
+ * page) whose first navigation has not committed yet reports '' – it is still loading, not off the
+ * allowlist; the framenavigated check looks at it once it commits.
+ */
+export function committedUrl(url: string): boolean {
+  return url !== '';
+}
+
 export const NAV_SCHEME_REFUSED = 'Navigation refused. Only http and https URLs are allowed.';
+
+/** Appended when Enter in a chat box is refused: what the box holds would go out with the next message. */
+export const CHAT_BOX_NOT_SENT = ' Nothing was sent; the text is still in the box – clear it (key "ctrl+a", then "Delete") before typing anything else.';
 
 /** The URL navigate loads: no scheme → https://; anything but http(s) refused. Throws BrowserToolError. */
 export function normalizeNavigateUrl(raw: string): string {
@@ -710,7 +723,7 @@ export class BrowserToolsetExecutor {
     on('close', () => this.removeTab(tab));
     // route handlers only see the first URL of a redirect chain: check where the tab really is
     on('framenavigated', (frame: Frame) => {
-      if (urlAllowed(frame.url(), this.allowedHosts)) return;
+      if (!committedUrl(frame.url()) || urlAllowed(frame.url(), this.allowedHosts)) return;
       const prev = tab.reset ?? Promise.resolve();
       // a frame inside the page that a redirect took off the allowlist is removed (its scripts stop with it)
       tab.reset = prev.then((): Promise<unknown> => (frame === page.mainFrame() ? this.enforceAllowlist(tab) : this.removeFrame(tab, frame))).catch(() => undefined);
@@ -830,7 +843,8 @@ export class BrowserToolsetExecutor {
   private async enforceAllowlist(tab: Tab, quiet = false): Promise<string | undefined> {
     if (tab.page.isClosed()) return undefined;
     const url = tab.page.url();
-    if (urlAllowed(url, this.allowedHosts)) return undefined;
+    // nothing committed yet (a tab the page opened, still loading): checked when it commits
+    if (!committedUrl(url) || urlAllowed(url, this.allowedHosts)) return undefined;
     tab.blockedUrl = url;
     if (!quiet && !tab.navigating) this.note(`${tab.id} ended up on ${oneLine(url, 300)}, which is not allowed (${this.hostRestriction()}); it was reset to about:blank.`);
     await tab.page.goto('about:blank', { timeout: 10_000 }).catch(() => {});
@@ -844,7 +858,8 @@ export class BrowserToolsetExecutor {
       await this.enforceAllowlist(tab);
       if (tab.page.isClosed()) continue;
       for (const f of tab.page.frames()) {
-        if (f !== tab.page.mainFrame() && !urlAllowed(f.url(), this.allowedHosts)) await this.removeFrame(tab, f);
+        // a frame that is still loading ('' – no committed document) is checked once it commits
+        if (f !== tab.page.mainFrame() && committedUrl(f.url()) && !urlAllowed(f.url(), this.allowedHosts)) await this.removeFrame(tab, f);
       }
     }
   }
@@ -856,7 +871,7 @@ export class BrowserToolsetExecutor {
   private async removeFrame(tab: Tab, frame: Frame): Promise<void> {
     if (frame.isDetached() || tab.page.isClosed()) return;
     const url = frame.url();
-    if (urlAllowed(url, this.allowedHosts)) return;
+    if (!committedUrl(url) || urlAllowed(url, this.allowedHosts)) return;
     this.note(`A frame in ${tab.id} ended up on ${oneLine(url, 300)}, which is not allowed (${this.hostRestriction()}); it was removed.`);
     const el = await withTimeout(frame.frameElement().catch(() => null), 3000, null);
     if (el) {
@@ -938,7 +953,9 @@ export class BrowserToolsetExecutor {
     const reason = keyRefusal(this.policy, key, focus, this.guardOpts);
     if (reason) {
       const where = focus.target && focus.target.tag !== 'body' ? ` with ${describeCtx(focus.target)} focused` : '';
-      throw new BrowserToolError(`${member} refused: pressing ${shown}${where} is not allowed. ${reason}`);
+      // the refused text stays in the box, and anything typed later is sent together with it
+      const left = focus.target?.chatBox && focus.target.value?.trim() ? CHAT_BOX_NOT_SENT : '';
+      throw new BrowserToolError(`${member} refused: pressing ${shown}${where} is not allowed. ${reason}${left}`);
     }
     return focus;
   }
@@ -1064,6 +1081,9 @@ export class BrowserToolsetExecutor {
     }
     const tab = this.resolveTab(input.tab_id);
     const page = tab.page;
+    if (name !== 'navigate' && name !== 'wait' && !committedUrl(page.url())) {
+      throw new BrowserToolError(`${tab.id} has not loaded a page yet (its first navigation is still pending). Use wait, or navigate it to an allowed page.`);
+    }
     if (name !== 'navigate' && name !== 'wait' && !urlAllowed(page.url(), this.allowedHosts)) {
       const url = (await this.enforceAllowlist(tab, true)) ?? page.url();
       throw new BrowserToolError(

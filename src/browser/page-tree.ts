@@ -155,10 +155,20 @@ export function browserProbe(req: ProbeRequest): unknown {
   }
 
   /**
-   * The author of a chat line written by a user (Showdown's `.chat.chatmessage-<userid>` in chat
-   * rooms, battle logs and PM windows), or null for anything else. Their text is untrusted.
+   * The author of a chat line written by another user (Showdown's `.chat.chatmessage-<userid>` in
+   * chat rooms, battle logs and PM windows), or null for anything else – your own lines included.
+   * Their text is untrusted.
    */
   const shared = (window as unknown as { __shoggoth?: { untrustedTag?: (el: Element, o?: { includeMine?: boolean }) => string | null } }).__shoggoth;
+  /** The logged-in user's id ('' for none / no client). */
+  const myUserid = (): string => {
+    try {
+      const app = (window as unknown as { app?: { user?: { get(k: string): unknown } } }).app;
+      return String(app?.user?.get('userid') ?? '');
+    } catch {
+      return '';
+    }
+  };
   /**
    * The untrusted-content tag of an element ("[chat from X – untrusted]"), or null. With the page
    * helpers (site/actions.ts authorOf) also for what the client shows without the author's name –
@@ -168,6 +178,9 @@ export function browserProbe(req: ProbeRequest): unknown {
     const cls = typeof el.className === 'string' ? el.className : '';
     const m = /(?:^|\s)chatmessage-([a-z0-9]+)/.exec(cls);
     if (m) {
+      // your own lines carry chatmessage-<your id> too: they are not untrusted (as in authorOf)
+      const me = myUserid();
+      if ((me && me === m[1]) || el.classList.contains('mine')) return null;
       const u = el.querySelector('.username');
       const raw = u?.getAttribute('data-name') || collapse(u?.textContent) || m[1]!;
       return `[chat from ${cut(collapse(raw).replace(/^[+%@*#&~☆§^]+/, '').replace(/:$/, '') || m[1]!, 40)} – untrusted]`;

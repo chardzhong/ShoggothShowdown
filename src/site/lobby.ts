@@ -75,23 +75,32 @@ async function ensureHome(site: ShowdownSite): Promise<void> {
   if (!st.visible) await clickRoomTab(site, '');
 }
 
+/** Throws the disconnected message (how to reconnect) when the client is disconnected, with or without its popup. */
+async function assertConnected(page: ShowdownSite['page'], what: string): Promise<void> {
+  const st = await connectionState(page);
+  if (st.disconnected) throw new SiteActionError(disconnectedMessage(st, what));
+}
+
 /**
  * Close the popups that are open (topmost first) with Escape / their Cancel button. Never the
- * client's "You have been disconnected" popup (Escape = "Work offline": no way back): with that
- * one shown, throws a SiteActionError that says how to reconnect.
+ * client's "You have been disconnected" popup (Escape = "Work offline": no way back): while the
+ * client is disconnected nothing is closed, and a SiteActionError says how to reconnect. (When the
+ * connection drops while another popup is open, the client only shows its reconnect popup once
+ * that popup is closed – in its place, so closing "the top popup" again would hit "Work offline".)
  */
 async function closePopups(site: ShowdownSite, max = 4): Promise<void> {
   const { page } = site;
   for (let i = 0; i < max; i++) {
     const n = await page.locator(POPUP).count();
     if (!n) return;
-    await assertNoReconnectPopup(page, 'Stopped');
+    await assertConnected(page, 'Stopped');
     const text = await page.locator(POPUP).last().innerText().catch(() => '');
     site.logger.debug(`closing popup before the next step: ${text.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(100);
     if ((await page.locator(POPUP).count()) >= n) {
-      // not dismissible with Escape: try its Cancel/OK button
+      // not dismissible with Escape (or the reconnect popup took its place): try its Cancel/OK button
+      await assertNoReconnectPopup(page, 'Stopped');
       const btn = page.locator(POPUP).last().locator('button[name=close]').first();
       if (await btn.count()) await btn.click({ timeout: 2000 }).catch(() => {});
       else return;
@@ -105,8 +114,9 @@ async function closePopup(site: ShowdownSite, popup: PopupInfo): Promise<void> {
   const loc = page.locator(popup.selector);
   if (!(await loc.count())) return;
   const conn = await connectionState(page);
-  // the popup that appeared is the client's disconnected popup: say so (and leave it open)
-  if (conn.popup?.selector === popup.selector) throw new SiteActionError(disconnectedMessage(conn, 'Stopped'));
+  // the popup that appeared is the client's disconnected popup, or closing it would make the client
+  // show that one: say so (and leave it open)
+  if (conn.disconnected) throw new SiteActionError(disconnectedMessage(conn, 'Stopped'));
   const btn = loc.locator('button[name=close]').first();
   if (await btn.count()) await btn.click({ timeout: 2000 }).catch(() => {});
   if (await loc.count()) await page.keyboard.press('Escape').catch(() => {});
