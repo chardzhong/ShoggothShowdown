@@ -197,7 +197,7 @@ interface RawScrape {
   controls: RawControls;
   log: { lines: string[]; cursor: number; omitted: number };
   endLines: string[];
-  sync: { atQueueEnd: boolean; seeking: boolean; ended: boolean; focused: boolean } | null;
+  sync: { atQueueEnd: boolean; seeking: boolean; ended: boolean; focused: boolean; isPlayer: boolean } | null;
   visible: boolean;
 }
 
@@ -302,6 +302,18 @@ function inPage(args: InPageArgs): unknown {
     return m ? Number(m[1]) : undefined;
   };
 
+  const app = (window as unknown as { app?: { rooms?: Record<string, { side?: string; battle?: { atQueueEnd?: boolean; seeking?: unknown; ended?: boolean } }>; curRoom?: { id?: string }; curSideRoom?: { id?: string } } }).app;
+  const r = app?.rooms?.[roomId];
+  const sync = r?.battle
+    ? {
+        atQueueEnd: !!r.battle.atQueueEnd,
+        seeking: r.battle.seeking !== null && r.battle.seeking !== undefined,
+        ended: !!r.battle.ended,
+        focused: app?.curRoom?.id === roomId || app?.curSideRoom?.id === roomId,
+        isPlayer: !!r.side,
+      }
+    : null;
+
   // ---- controls
   const ctrls = room.querySelector('.battle-controls');
   const has = (sel: string) => !!ctrls?.querySelector(sel);
@@ -311,7 +323,9 @@ function inPage(args: InPageArgs): unknown {
   let state: ControlsState = 'unknown';
   if (!ctrls || !ctrls.children.length) state = 'unknown';
   else if (has('button[name=saveReplay], button[name=closeAndMainMenu], button[name=closeAndRematch]')) state = 'ended';
-  else if (has('button[name=switchViewpoint]')) state = 'spectating';
+  // Players get the spectator-style playback controls (with "Switch viewpoint") while the end of
+  // the battle – or its start, before the first request – is still being animated.
+  else if (has('button[name=switchViewpoint]')) state = sync?.isPlayer && has('button[name=skipTurn], button[name=goToEnd], button[name=pause], button[name=resume]') ? 'animating' : 'spectating';
   else if (has('button[name=skipTurn], button[name=goToEnd]')) state = 'animating';
   else if (has('button[name=chooseTeamPreview]') || /How will you start the battle|rest of your team/.test(whatdoText)) state = 'team-preview';
   else if (has('.movemenu') || has('button[name=chooseMoveTarget]')) state = 'move';
@@ -327,16 +341,6 @@ function inPage(args: InPageArgs): unknown {
       .map((l) => l.trim())
       .filter(Boolean);
   };
-  const app = (window as unknown as { app?: { rooms?: Record<string, { battle?: { atQueueEnd?: boolean; seeking?: unknown; ended?: boolean } }>; curRoom?: { id?: string }; curSideRoom?: { id?: string } } }).app;
-  const r = app?.rooms?.[roomId];
-  const sync = r?.battle
-    ? {
-        atQueueEnd: !!r.battle.atQueueEnd,
-        seeking: r.battle.seeking !== null && r.battle.seeking !== undefined,
-        ended: !!r.battle.ended,
-        focused: app?.curRoom?.id === roomId || app?.curSideRoom?.id === roomId,
-      }
-    : null;
   const visible = getComputedStyle(room).display !== 'none';
   const tailLines = (count: number): string[] => {
     const out: string[] = [];
@@ -1120,7 +1124,7 @@ function fmtTeam(team: TeamIconView[]): string {
 }
 
 /** Compact text for an LLM (< ~1.5k tokens). */
-export function renderBattle(obs: BattleObservation, opts: { includeElements?: boolean; maxLogLines?: number } = {}): string {
+export function renderBattle(obs: BattleObservation, opts: { includeElements?: boolean; maxLogLines?: number; maxChars?: number } = {}): string {
   const L: string[] = [];
   const c = obs.controls;
   L.push(`Battle ${obs.roomId} | ${obs.format || 'unknown format'} | Turn ${obs.turn} | ${obs.title}`);
@@ -1129,7 +1133,7 @@ export function renderBattle(obs: BattleObservation, opts: { includeElements?: b
     s.active.forEach((p, i) => {
       L.push(`  Active${s.active.length > 1 ? ` ${i + 1}` : ''}: ${fmtActive(p as ActivePokemonDetail | null)}`);
       const d = (p as ActivePokemonDetail | null)?.details;
-      if (d) L.push(`    ${clip(d, 420)}`);
+      if (d) L.push(`    ${clip(d, 360)}`);
     });
     L.push(`  Team: ${fmtTeam(s.team)}`);
     if (s.sideConditions.length) L.push(`  Side conditions: ${s.sideConditions.join(', ')}`);
@@ -1151,7 +1155,7 @@ export function renderBattle(obs: BattleObservation, opts: { includeElements?: b
       const bits = [`    ${idx}. [${m.ref}] ${m.name}`, [m.type, m.pp].filter(Boolean).join(', ')].filter(Boolean);
       let line = bits.join(' — ');
       if (m.disabled) line += ' (DISABLED)';
-      if (m.details) line += `\n       ${clip(m.details, 220)}`;
+      if (m.details) line += `\n       ${clip(m.details, 180)}`;
       L.push(line);
     });
   }
@@ -1182,11 +1186,19 @@ export function renderBattle(obs: BattleObservation, opts: { includeElements?: b
     }
     if (anchors.length) L.push(`  Hoverable team icons: ${anchors.join(', ')}`);
   }
+  // The log gets whatever is left of a ~1.5k-token budget (most recent lines first).
   const maxLog = opts.maxLogLines ?? 30;
   if (obs.newLog.length) {
-    const lines = obs.newLog.slice(-maxLog);
+    let budget = Math.max(800, (opts.maxChars ?? 5800) - L.join('\n').length);
+    const lines: string[] = [];
+    for (let i = obs.newLog.length - 1; i >= 0 && lines.length < maxLog; i--) {
+      const line = `  ${clip(obs.newLog[i], 140)}`;
+      if (line.length + 1 > budget && lines.length >= 5) break;
+      budget -= line.length + 1;
+      lines.unshift(line);
+    }
     L.push(`Log${obs.newLog.length > lines.length ? ` (last ${lines.length} of ${obs.newLog.length} new lines)` : ''}:`);
-    for (const l of lines) L.push(`  ${clip(l, 160)}`);
+    L.push(...lines);
   }
   L.push(`(logCursor ${obs.logCursor})`);
   return L.join('\n');
@@ -1217,6 +1229,7 @@ export async function waitForTurn(
   const deadline = Date.now() + timeoutMs;
   const page = site.page;
   let animatingSince: number | undefined;
+  let spectatingSince: number | undefined;
   let skipped = false;
   let candidate: { state: ControlsState; logLength: number; at: number } | undefined;
   let last: RawState | undefined;
@@ -1228,8 +1241,12 @@ export async function waitForTurn(
     const settled = !sync || (sync.atQueueEnd && !sync.seeking);
     if (st.state === 'ended' || (st.ended && settled && st.state !== 'animating')) break;
     if (st.state === 'spectating') {
-      throw new BattleActionError(`You are spectating ${id}, not playing in it – there will be no decision to make. Use observeBattle to watch it, or leaveBattle to close it.`);
-    }
+      // (briefly also seen by players at the very start of a battle, before the first request)
+      spectatingSince ??= Date.now();
+      if (Date.now() - spectatingSince > 5000 && settled && !sync?.isPlayer) {
+        throw new BattleActionError(`You are spectating ${id}, not playing in it – there will be no decision to make. Use observeBattle to watch it, or leaveBattle to close it.`);
+      }
+    } else spectatingSince = undefined;
     if (DECISION_STATES.includes(st.state) && settled) {
       // Require the same decision state twice ~150 ms apart with no new log lines (guards
       // against a request that arrives just before the turn's events are rendered).
@@ -1261,7 +1278,11 @@ export async function waitForTurn(
 async function decisionObservation(site: ShowdownSite, id: string, kind: 'move' | 'switch' | 'team-preview'): Promise<BattleObservation> {
   let obs = await observeBattle(site, id, { maxLogLines: 1 });
   const deadline = Date.now() + 8000;
-  while ((obs.controls.state === 'animating' || obs.controls.state === 'unknown') && Date.now() < deadline) {
+  const spectateDeadline = Date.now() + 3000;
+  while (
+    (obs.controls.state === 'animating' || obs.controls.state === 'unknown' || (obs.controls.state === 'spectating' && Date.now() < spectateDeadline)) &&
+    Date.now() < deadline
+  ) {
     await new Promise((r) => setTimeout(r, 200));
     obs = await observeBattle(site, id, { maxLogLines: 1 });
   }
@@ -1318,7 +1339,11 @@ async function confirmChoice(
       if (/^\[Invalid choice\]/.test(err)) {
         const cancel = page.locator(`#room-${cssId(id)} .battle-controls button[name=undoChoice]`).first();
         if (await cancel.isVisible().catch(() => false)) {
+          const n = (await readState(page, id)).logLength;
           await cancel.click({ timeout: 3000 }).catch(() => {});
+          // the server answers the /undo ("nothing to cancel"); let that arrive before returning
+          const until = Date.now() + 1000;
+          while (Date.now() < until && (await readState(page, id)).logLength === n) await new Promise((r) => setTimeout(r, 50));
           recovered = ' The pending choice was cancelled so you can choose again.';
         }
       } else recovered = ' The controls were refreshed with the updated options – observe the battle and choose again.';
@@ -1764,18 +1789,20 @@ export async function saveReplay(site: ShowdownSite, roomId?: string, opts: { ti
   if (await btn.isVisible().catch(() => false)) await btn.click({ timeout: 5000 });
   else if (obs.ended || obs.controls.state === 'ended') await typeInBattleChat(site, id, '/savereplay');
   else throw new BattleActionError('Replays can only be uploaded after the battle has ended.');
+  // Current servers answer with a popup "Your replay has been uploaded! It's available at: <a href=…>";
+  // older ones make the client upload it and show the same text with `a.replay-link`.
   const deadline = Date.now() + (opts.timeoutMs ?? 20_000);
   while (Date.now() < deadline) {
-    const link = page.locator('.ps-popup a.replay-link').first();
+    const link = page.locator('.ps-popup a.replay-link, .ps-popup a[href*="replay"]').first();
     if (await link.isVisible().catch(() => false)) {
       const href = (await link.getAttribute('href')) ?? (await link.textContent()) ?? undefined;
       await closeTopPopup(site);
-      return href ? href.trim() : undefined;
+      return href ? new URL(href.trim(), 'https://replay.pokemonshowdown.com/').href : undefined;
     }
     const popups = page.locator('.ps-popup');
     if ((await popups.count()) > popupsBefore) {
       const text = ((await popups.last().textContent()) ?? '').replace(/\s+/g, ' ').trim();
-      if (text && !/uploaded/i.test(text)) {
+      if (text && !/has been uploaded/i.test(text)) {
         site.logger.warn('Replay upload refused:', text);
         await closeTopPopup(site);
         return undefined;

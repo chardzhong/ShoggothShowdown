@@ -1,0 +1,126 @@
+{
+ "garchomp": {
+  "level": 74,
+  "sets": [
+   {
+    "role": "Fast Support",
+    "movepool": [
+     "Dragon Tail",
+     "Earthquake",
+     "Outrage",
+     "Spikes",
+     "Stealth Rock"
+    ],
+    "abilities": [
+     "Rough Skin"
+    ],
+    "teraTypes": [
+     "Ground",
+     "Steel"
+    ]
+   },
+   {
+    "role": "Setup Sweeper",
+    "movepool": [
+     "Earthquake",
+     "Fire Fang",
+     "Iron Head",
+     "Scale Shot",
+     "Stone Edge",
+     "Swords Dance"
+    ],
+    "abilities": [
+     "Rough Skin"
+    ],
+    "teraTypes": [
+     "Fire",
+     "Ground",
+     "Steel"
+    ]
+   }
+  ]
+ },
+ "venusaur": {
+  "level": 84,
+  "sets": [
+   {
+    "role": "Bulky Support",
+    "movepool": [
+     "Giga Drain",
+     "Leech Seed",
+     "Sleep Powder",
+     "Sludge Bomb",
+     "Substitute"
+    ],
+    "abilities": [
+     "Chlorophyll",
+     "Overgrow"
+    ],
+    "teraTypes": [
+     "Steel",
+     "Water"
+    ]
+   },
+   {
+    "role": "Bulky Attacker",
+    "movepool": [
+     "Earth Power",
+     "Energy Ball",
+     "Knock Off",
+     "Sleep Powder",
+     "Sludge Bomb",
+     "Synthesis",
+     "Toxic"
+    ],
+    "abilities": [
+     "Chlorophyll",
+     "Overgrow"
+    ],
+    "teraTypes": [
+     "Dark",
+     "Steel",
+     "Water"
+    ]
+   }
+  ]
+ },
+ "ogerponwellspring": {
+  "level": 76,
+  "sets": [
+   {
+    "role": "Bulky Attacker",
+    "movepool": [
+     "Encore",
+     "Ivy Cudgel",
+     "Spikes",
+     "Synthesis",
+     "U-turn",
+     "Wood Hammer"
+    ],
+    "abilities": [
+     "Water Absorb"
+    ],
+    "teraTypes": [
+     "Water"
+    ]
+   },
+   {
+    "role": "Setup Sweeper",
+    "movepool": [
+     "Horn Leech",
+     "Ivy Cudgel",
+     "Knock Off",
+     "Play Rough",
+     "Power Whip",
+     "Swords Dance"
+    ],
+    "abilities": [
+     "Water Absorb"
+    ],
+    "teraTypes": [
+     "Water"
+    ]
+   }
+  ]
+ }
+}

@@ -6,6 +6,7 @@
  * Deliberately independent of src/site/lobby.ts.
  */
 import type { ShowdownSite } from '../../src/site/site.js';
+import { stripChoiceToken } from '../../src/site/site.js';
 import type { SiteOptions } from '../../src/types.js';
 import { toID } from '../../src/config.js';
 import { quickLogin, type LocalSiteEnv } from './local-site.js';
@@ -48,29 +49,35 @@ export interface BattlePairOptions {
  * Installs a WebSocket route on the site's context and reconnects the page
  * (reload) so the route takes effect. Call before logging in.
  */
-export async function installLocalChoiceShim(site: ShowdownSite, port: number): Promise<void> {
-  const marker = site as unknown as { __shoggothChoiceShim?: boolean };
-  if (marker.__shoggothChoiceShim) return;
-  marker.__shoggothChoiceShim = true;
-  await site.context.routeWebSocket(
-    (url) => url.port === String(port),
-    (ws) => {
-      const server = ws.connectToServer();
-      ws.onMessage((msg) => {
-        if (typeof msg === 'string') {
-          const left = passthrough.get(site) ?? 0;
-          if (left > 0 && /\|\/choose /.test(msg)) passthrough.set(site, left - 1);
-          else msg = stripChoiceToken(msg);
-        }
-        server.send(msg);
-      });
-    },
-  );
-  await site.page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 });
-  await site.waitConnected();
+export async function installLocalChoiceShim(site: ShowdownSite, _port?: number): Promise<void> {
+  // ShowdownSite already strips the token for local override servers (see
+  // ShowdownSite.installLocalServerCompat); here we only add the test hooks
+  // (letNextChoicesThrough / fakeSaveReplayReply) through its wire filter.
+  site.localWireFilter = (msg: string) => {
+    const reply = replayReplies.get(site);
+    if (/^[^|]*\|\/savereplay\b/.test(msg)) {
+      return { reply: reply ?? '|popup|Replays cannot be uploaded from a local test server.' };
+    }
+    const left = passthrough.get(site) ?? 0;
+    if (left > 0 && /\|\/choose /.test(msg)) {
+      passthrough.set(site, left - 1);
+      return msg;
+    }
+    return stripChoiceToken(msg);
+  };
 }
 
 const passthrough = new WeakMap<ShowdownSite, number>();
+const replayReplies = new WeakMap<ShowdownSite, string>();
+
+/**
+ * Test aid: answer this site's `/savereplay` with `reply` (a server message such as
+ * `|popup||html|<p>Your replay has been uploaded!…`) instead of sending it to the local
+ * server – whose /savereplay would POST the battle log to the official login server.
+ */
+export function fakeSaveReplayReply(site: ShowdownSite, reply: string): void {
+  replayReplies.set(site, reply);
+}
 
 /**
  * Test aid: let the next `count` /choose messages of this site reach the local server
@@ -82,9 +89,7 @@ export function letNextChoicesThrough(site: ShowdownSite, count = 1): void {
 }
 
 /** "room|/choose move 1|2.40a717e18f56ab5c" → "room|/choose move 1|2" (other messages unchanged). */
-export function stripChoiceToken(msg: string): string {
-  return msg.replace(/^([^|\n]*\|\/choose [^\n]*\|\d+)\.[0-9a-f]+$/, '$1');
-}
+export { stripChoiceToken };
 
 /** Open a local-env site with the choice shim installed. */
 export async function openLocalPlayer(env: LocalSiteEnv, opts: Partial<SiteOptions> = {}): Promise<ShowdownSite> {

@@ -17,7 +17,7 @@ export interface LocalServer {
   stop(): Promise<void>;
 }
 
-const MARKER = '// --- shoggoth local test overrides ---';
+const MARKER = '// --- shoggoth local test overrides v2 ---';
 
 export function psRoot(): string {
   return path.dirname(require.resolve('pokemon-showdown/package.json'));
@@ -33,7 +33,7 @@ export function ensureLocalConfig(root = psRoot()): void {
   const base = readFileSync(path.join(root, 'config', 'config-example.js'), 'utf8');
   writeFileSync(
     cfgPath,
-    `${base}\n${MARKER}\nexports.bindaddress = '127.0.0.1';\nexports.noguestsecurity = true;\nexports.nothrottle = true;\nexports.subprocesses = 0;\nexports.repl = false;\nexports.crashguard = true;\nexports.reportbattles = false;\nexports.reportbattlejoins = false;\n`,
+    `${base}\n${MARKER}\nexports.bindaddress = '127.0.0.1';\nexports.noguestsecurity = true;\nexports.nothrottle = true;\nexports.subprocesses = 0;\nexports.repl = false;\nexports.crashguard = true;\nexports.reportbattles = false;\nexports.reportbattlejoins = false;\nexports.noipchecks = true;\n`,
   );
 }
 

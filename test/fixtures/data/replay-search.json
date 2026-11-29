@@ -1,0 +1,50 @@
+[
+ {
+  "uploadtime": 1792278866,
+  "id": "smogtours-gen8ou-981429",
+  "format": "[Gen 8] OU",
+  "players": [
+   "Player1",
+   "Player0"
+  ],
+  "rating": null,
+  "private": 0,
+  "password": null
+ },
+ {
+  "uploadtime": 1792278384,
+  "id": "smogtours-gen6ou-981425",
+  "format": "[Gen 6] OU",
+  "players": [
+   "Player2",
+   "Player0"
+  ],
+  "rating": null,
+  "private": 0,
+  "password": null
+ },
+ {
+  "uploadtime": 1761418017,
+  "id": "smogtours-gen7ou-882778",
+  "format": "[Gen 7] OU",
+  "players": [
+   "Player3",
+   "Player0"
+  ],
+  "rating": null,
+  "private": 0,
+  "password": null
+ },
+ {
+  "uploadtime": 1761417195,
+  "id": "smogtours-gen8ou-882765",
+  "format": "[Gen 8] OU",
+  "players": [
+   "Player4",
+   "Player0"
+  ],
+  "rating": null,
+  "private": 0,
+  "password": null
+ }
+]

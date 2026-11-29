@@ -55,7 +55,10 @@ export async function collectElements(page: Page, opts: CollectOptions = {}): Pr
           // tooltip anchors in the battle scene are transparent boxes but still hoverable
           if (!he.classList.contains('has-tooltip')) return false;
         }
+        if (he.closest('[aria-hidden=true]')) return false;
         const r = he.getBoundingClientRect();
+        // Showdown's autoresize keeps an off-screen clone of every chat box at left:-9999px
+        if (r.right < 0 || r.bottom < 0) return false;
         return r.width > 0 && r.height > 0;
       };
       const regionOf = (el: Element): string => {

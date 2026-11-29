@@ -1,0 +1,34 @@
+{
+ "gengar": {
+  "level": 68,
+  "moves": [
+   "hypnosis",
+   "psychic",
+   "thunderbolt"
+  ],
+  "exclusiveMoves": [
+   "explosion",
+   "explosion",
+   "megadrain",
+   "nightshade"
+  ]
+ },
+ "snorlax": {
+  "level": 69,
+  "moves": [
+   "amnesia",
+   "blizzard",
+   "bodyslam"
+  ],
+  "exclusiveMoves": [
+   "rest",
+   "selfdestruct"
+  ],
+  "comboMoves": [
+   "bodyslam",
+   "earthquake",
+   "hyperbeam",
+   "selfdestruct"
+  ]
+ }
+}

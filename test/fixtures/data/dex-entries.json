@@ -1,0 +1,457 @@
+{
+ "garchomp": {
+  "kind": "pokemon",
+  "gen": 9,
+  "name": "Garchomp",
+  "num": 445,
+  "types": [
+   "Dragon",
+   "Ground"
+  ],
+  "baseStats": {
+   "hp": 108,
+   "atk": 130,
+   "def": 95,
+   "spa": 80,
+   "spd": 85,
+   "spe": 102
+  },
+  "abilities": {
+   "0": "Sand Veil",
+   "H": "Rough Skin"
+  },
+  "weightkg": 95,
+  "heightm": 1.9,
+  "introducedGen": 4,
+  "tier": "UUBL",
+  "isNonstandard": null,
+  "baseSpecies": "Garchomp",
+  "forme": "",
+  "otherFormes": [
+   "Garchomp-Mega",
+   "Garchomp-Mega-Z"
+  ],
+  "cosmeticFormes": [],
+  "prevo": "Gabite",
+  "evo": {
+   "evoType": "",
+   "evoLevel": 48,
+   "evoItem": "",
+   "evoMove": "",
+   "evoCondition": ""
+  },
+  "evos": [],
+  "nfe": false,
+  "requiredItems": [],
+  "battleOnly": "",
+  "changesFrom": "",
+  "canGigantamax": false,
+  "requiredTeraType": "",
+  "eggGroups": [
+   "Monster",
+   "Dragon"
+  ]
+ },
+ "eevee": {
+  "kind": "pokemon",
+  "gen": 9,
+  "name": "Eevee",
+  "num": 133,
+  "types": [
+   "Normal"
+  ],
+  "baseStats": {
+   "hp": 55,
+   "atk": 55,
+   "def": 50,
+   "spa": 45,
+   "spd": 65,
+   "spe": 55
+  },
+  "abilities": {
+   "0": "Run Away",
+   "1": "Adaptability",
+   "H": "Anticipation"
+  },
+  "weightkg": 6.5,
+  "heightm": 0.3,
+  "introducedGen": 1,
+  "tier": "LC",
+  "isNonstandard": null,
+  "baseSpecies": "Eevee",
+  "forme": "",
+  "otherFormes": [
+   "Eevee-Starter"
+  ],
+  "cosmeticFormes": [],
+  "prevo": "",
+  "evo": {
+   "evoType": "",
+   "evoLevel": 0,
+   "evoItem": "",
+   "evoMove": "",
+   "evoCondition": ""
+  },
+  "evos": [
+   {
+    "name": "Vaporeon",
+    "evoType": "useItem",
+    "evoLevel": 0,
+    "evoItem": "Water Stone",
+    "evoMove": "",
+    "evoCondition": ""
+   },
+   {
+    "name": "Jolteon",
+    "evoType": "useItem",
+    "evoLevel": 0,
+    "evoItem": "Thunder Stone",
+    "evoMove": "",
+    "evoCondition": ""
+   },
+   {
+    "name": "Flareon",
+    "evoType": "useItem",
+    "evoLevel": 0,
+    "evoItem": "Fire Stone",
+    "evoMove": "",
+    "evoCondition": ""
+   },
+   {
+    "name": "Espeon",
+    "evoType": "levelFriendship",
+    "evoLevel": 0,
+    "evoItem": "",
+    "evoMove": "",
+    "evoCondition": "during the day"
+   },
+   {
+    "name": "Umbreon",
+    "evoType": "levelFriendship",
+    "evoLevel": 0,
+    "evoItem": "",
+    "evoMove": "",
+    "evoCondition": "at night"
+   },
+   {
+    "name": "Leafeon",
+    "evoType": "useItem",
+    "evoLevel": 0,
+    "evoItem": "Leaf Stone",
+    "evoMove": "",
+    "evoCondition": ""
+   },
+   {
+    "name": "Glaceon",
+    "evoType": "useItem",
+    "evoLevel": 0,
+    "evoItem": "Ice Stone",
+    "evoMove": "",
+    "evoCondition": ""
+   },
+   {
+    "name": "Sylveon",
+    "evoType": "levelExtra",
+    "evoLevel": 0,
+    "evoItem": "",
+    "evoMove": "",
+    "evoCondition": "with a Fairy-type move and two levels of Affection"
+   }
+  ],
+  "nfe": true,
+  "requiredItems": [],
+  "battleOnly": "",
+  "changesFrom": "",
+  "canGigantamax": true,
+  "requiredTeraType": "",
+  "eggGroups": [
+   "Field"
+  ]
+ },
+ "snorlaxGen2": {
+  "kind": "pokemon",
+  "gen": 2,
+  "name": "Snorlax",
+  "num": 143,
+  "types": [
+   "Normal"
+  ],
+  "baseStats": {
+   "hp": 160,
+   "atk": 110,
+   "def": 65,
+   "spa": 65,
+   "spd": 110,
+   "spe": 30
+  },
+  "abilities": {
+   "0": "No Ability"
+  },
+  "weightkg": 460,
+  "heightm": 2.1,
+  "introducedGen": 1,
+  "tier": "OU",
+  "isNonstandard": null,
+  "baseSpecies": "Snorlax",
+  "forme": "",
+  "otherFormes": [],
+  "cosmeticFormes": [],
+  "prevo": "Munchlax",
+  "evo": {
+   "evoType": "levelFriendship",
+   "evoLevel": 0,
+   "evoItem": "",
+   "evoMove": "",
+   "evoCondition": ""
+  },
+  "evos": [],
+  "nfe": false,
+  "requiredItems": [],
+  "battleOnly": "",
+  "changesFrom": "",
+  "canGigantamax": true,
+  "requiredTeraType": "",
+  "eggGroups": [
+   "Monster"
+  ]
+ },
+ "rotomwash": {
+  "kind": "pokemon",
+  "gen": 9,
+  "name": "Rotom-Wash",
+  "num": 479,
+  "types": [
+   "Electric",
+   "Water"
+  ],
+  "baseStats": {
+   "hp": 50,
+   "atk": 65,
+   "def": 107,
+   "spa": 105,
+   "spd": 107,
+   "spe": 86
+  },
+  "abilities": {
+   "0": "Levitate"
+  },
+  "weightkg": 0.3,
+  "heightm": 0.3,
+  "introducedGen": 4,
+  "tier": "UU",
+  "isNonstandard": null,
+  "baseSpecies": "Rotom",
+  "forme": "Wash",
+  "otherFormes": [],
+  "cosmeticFormes": [],
+  "prevo": "",
+  "evo": {
+   "evoType": "",
+   "evoLevel": 0,
+   "evoItem": "",
+   "evoMove": "",
+   "evoCondition": ""
+  },
+  "evos": [],
+  "nfe": false,
+  "requiredItems": [],
+  "battleOnly": "",
+  "changesFrom": "Rotom",
+  "canGigantamax": false,
+  "requiredTeraType": "",
+  "eggGroups": [
+   "Amorphous"
+  ]
+ },
+ "thunderbolt": {
+  "kind": "move",
+  "gen": 9,
+  "name": "Thunderbolt",
+  "num": 85,
+  "type": "Electric",
+  "category": "Special",
+  "basePower": 90,
+  "accuracy": 100,
+  "pp": 15,
+  "noPPBoosts": false,
+  "priority": 0,
+  "target": "normal",
+  "flags": {
+   "protect": 1,
+   "mirror": 1,
+   "metronome": 1
+  },
+  "critRatio": 1,
+  "multihit": null,
+  "recoil": null,
+  "heal": null,
+  "ohko": null,
+  "hasCrashDamage": false,
+  "isNonstandard": null,
+  "introducedGen": 1,
+  "isZ": "",
+  "isMax": false,
+  "zMovePower": 175,
+  "maxMovePower": 130,
+  "shortDesc": "10% chance to paralyze the target.",
+  "desc": "Has a 10% chance to paralyze the target."
+ },
+ "uturn": {
+  "kind": "move",
+  "gen": 9,
+  "name": "U-turn",
+  "num": 369,
+  "type": "Bug",
+  "category": "Physical",
+  "basePower": 70,
+  "accuracy": 100,
+  "pp": 20,
+  "noPPBoosts": false,
+  "priority": 0,
+  "target": "normal",
+  "flags": {
+   "contact": 1,
+   "protect": 1,
+   "mirror": 1,
+   "metronome": 1
+  },
+  "critRatio": 1,
+  "multihit": null,
+  "recoil": null,
+  "heal": null,
+  "ohko": null,
+  "hasCrashDamage": false,
+  "isNonstandard": null,
+  "introducedGen": 4,
+  "isZ": "",
+  "isMax": false,
+  "zMovePower": 140,
+  "maxMovePower": 120,
+  "shortDesc": "User switches out after damaging the target.",
+  "desc": "If this move is successful and the user has not fainted, the user switches out even if it is trapped and is replaced immediately by a selected party member. The user does not switch out if there are no unfainted party members, or if the target switched out using an Eject Button or through the effect of the Emergency Exit or Wimp Out Abilities."
+ },
+ "earthquake": {
+  "kind": "move",
+  "gen": 9,
+  "name": "Earthquake",
+  "num": 89,
+  "type": "Ground",
+  "category": "Physical",
+  "basePower": 100,
+  "accuracy": 100,
+  "pp": 10,
+  "noPPBoosts": false,
+  "priority": 0,
+  "target": "allAdjacent",
+  "flags": {
+   "protect": 1,
+   "mirror": 1,
+   "nonsky": 1,
+   "metronome": 1
+  },
+  "critRatio": 1,
+  "multihit": null,
+  "recoil": null,
+  "heal": null,
+  "ohko": null,
+  "hasCrashDamage": false,
+  "isNonstandard": null,
+  "introducedGen": 1,
+  "isZ": "",
+  "isMax": false,
+  "zMovePower": 180,
+  "maxMovePower": 130,
+  "shortDesc": "Hits adjacent Pokemon. Double damage on Dig.",
+  "desc": "Damage doubles if the target is using Dig."
+ },
+ "crunchGen3": {
+  "kind": "move",
+  "gen": 3,
+  "name": "Crunch",
+  "num": 242,
+  "type": "Dark",
+  "category": "Special",
+  "basePower": 80,
+  "accuracy": 100,
+  "pp": 15,
+  "noPPBoosts": false,
+  "priority": 0,
+  "target": "normal",
+  "flags": {
+   "contact": 1,
+   "protect": 1,
+   "mirror": 1,
+   "metronome": 1,
+   "bite": 1
+  },
+  "critRatio": 1,
+  "multihit": null,
+  "recoil": null,
+  "heal": null,
+  "ohko": null,
+  "hasCrashDamage": false,
+  "isNonstandard": null,
+  "introducedGen": 2,
+  "isZ": "",
+  "isMax": false,
+  "zMovePower": 160,
+  "maxMovePower": 130,
+  "shortDesc": "20% chance to lower the target's Sp. Def by 1.",
+  "desc": "Has a 20% chance to lower the target's Special Defense by 1 stage."
+ },
+ "leftovers": {
+  "kind": "item",
+  "gen": 9,
+  "name": "Leftovers",
+  "num": 234,
+  "introducedGen": 2,
+  "isNonstandard": null,
+  "megaStone": null,
+  "zMove": null,
+  "zMoveType": "",
+  "itemUser": [],
+  "onPlate": "",
+  "onMemory": "",
+  "onDrive": "",
+  "flingPower": 10,
+  "naturalGift": null,
+  "isPokeball": false,
+  "shortDesc": "At the end of every turn, holder restores 1/16 of its max HP.",
+  "desc": "At the end of every turn, holder restores 1/16 of its max HP."
+ },
+ "charizarditex": {
+  "kind": "item",
+  "gen": 9,
+  "name": "Charizardite X",
+  "num": 660,
+  "introducedGen": 6,
+  "isNonstandard": null,
+  "megaStone": {
+   "Charizard": "Charizard-Mega-X"
+  },
+  "zMove": null,
+  "zMoveType": "",
+  "itemUser": [
+   "Charizard"
+  ],
+  "onPlate": "",
+  "onMemory": "",
+  "onDrive": "",
+  "flingPower": 0,
+  "naturalGift": null,
+  "isPokeball": false,
+  "shortDesc": "If held by a Charizard, this item allows it to Mega Evolve into Mega Charizard X.",
+  "desc": "If held by a Charizard, this item allows it to Mega Evolve into Mega Charizard X."
+ },
+ "roughskin": {
+  "kind": "ability",
+  "gen": 9,
+  "name": "Rough Skin",
+  "num": 24,
+  "introducedGen": 3,
+  "isNonstandard": null,
+  "rating": 2.5,
+  "shortDesc": "Pokemon making contact with this Pokemon lose 1/8 of their max HP.",
+  "desc": "Pokemon making contact with this Pokemon lose 1/8 of their maximum HP, rounded down."
+ }
+}

@@ -1,0 +1,36 @@
+{
+ "venusaur": {
+  "level": 84,
+  "sets": [
+   {
+    "role": "Staller",
+    "movepool": [
+     "gigadrain",
+     "leechseed",
+     "sleeppowder",
+     "sludgebomb",
+     "substitute"
+    ],
+    "abilities": [
+     "Chlorophyll",
+     "Overgrow"
+    ]
+   },
+   {
+    "role": "Bulky Attacker",
+    "movepool": [
+     "earthquake",
+     "energyball",
+     "knockoff",
+     "sleeppowder",
+     "sludgebomb",
+     "synthesis"
+    ],
+    "abilities": [
+     "Chlorophyll",
+     "Overgrow"
+    ]
+   }
+  ]
+ }
+}

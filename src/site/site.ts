@@ -74,6 +74,11 @@ export async function installEvalShim(target: BrowserContext | Page): Promise<vo
   if ('evaluate' in target) await target.evaluate(EVAL_SHIM).catch(() => {});
 }
 
+/** Remove the official client's telemetry suffix from a `/choose …|<rqid>.<hex>` message (local servers only). */
+export function stripChoiceToken(msg: string): string {
+  return msg.replace(/^([^|\n]*\|\/choose [^\n]*\|\d+)\.[0-9a-f]+$/, '$1');
+}
+
 export class ShowdownSite {
   readonly logger: Logger;
   /** Recent console output of the client (it logs protocol traffic as `<<`/`>>`). */
@@ -141,7 +146,47 @@ export class ShowdownSite {
         const resp = await route.fetch();
         await route.fulfill({ response: resp, body: (await resp.text()) + override });
       });
+      await this.installLocalServerCompat(options.serverOverride);
     }
+  }
+
+  /**
+   * Optional hook (tests) to inspect/alter what the page sends to a *local override server*.
+   * Return a string to forward (possibly modified), or `{ reply }` to answer the page
+   * locally instead of forwarding. Never used for the official server.
+   */
+  localWireFilter?: (msg: string) => string | { reply: string };
+
+  /**
+   * LOCAL-SERVER COMPATIBILITY (only when `serverOverride` points at a local server).
+   *
+   * 1. play.pokemonshowdown.com's client appends an interaction-telemetry token to every
+   *    `/choose …|<rqid>` (`|<rqid>.<hex>`). The open-source server compares the rqid
+   *    literally and rejects every choice, so we strip the token on the wire to the LOCAL
+   *    server. Nothing is changed for the official server, and the page is not modified.
+   * 2. `/savereplay` on a local server makes that server upload to the official replay
+   *    service; we answer it locally instead.
+   */
+  private async installLocalServerCompat(o: ServerOverride): Promise<void> {
+    const port = String(o.port);
+    const isLocalHost = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+    if (!isLocalHost(o.host)) return;
+    await this.context.routeWebSocket(
+      (url) => isLocalHost(url.hostname) && url.port === port,
+      (ws) => {
+        const server = ws.connectToServer();
+        ws.onMessage((msg) => {
+          if (typeof msg !== 'string') return server.send(msg);
+          let out: string | { reply: string } = msg;
+          if (this.localWireFilter) out = this.localWireFilter(msg);
+          else if (/^[^|\n]*\|\/savereplay\b/.test(msg)) {
+            out = { reply: '|popup|Replays cannot be uploaded from a local test server.' };
+          } else out = stripChoiceToken(msg);
+          if (typeof out === 'string') server.send(out);
+          else ws.send(out.reply);
+        });
+      },
+    );
   }
 
   /** (Re)load the client. */

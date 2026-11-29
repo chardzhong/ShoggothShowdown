@@ -1,0 +1,131 @@
+{
+ "dex": {
+  "Garchomp": {
+   "TankChomp": {
+    "moves": [
+     "Earthquake",
+     "Dragon Tail",
+     "Stealth Rock",
+     "Spikes"
+    ],
+    "ability": "Rough Skin",
+    "item": "Rocky Helmet",
+    "nature": "Impish",
+    "teraType": "Ghost",
+    "evs": {
+     "hp": 252,
+     "def": 216,
+     "spe": 40
+    }
+   },
+   "Swords Dance": {
+    "moves": [
+     "Swords Dance",
+     "Scale Shot",
+     "Earthquake",
+     "Fire Fang"
+    ],
+    "ability": "Rough Skin",
+    "item": "Loaded Dice",
+    "nature": "Jolly",
+    "teraType": "Fire",
+    "evs": {
+     "atk": 252,
+     "spd": 4,
+     "spe": 252
+    }
+   }
+  },
+  "Great Tusk": {
+   "Offensive Utility": {
+    "moves": [
+     "Headlong Rush",
+     "Ice Spinner",
+     "Rapid Spin",
+     "Close Combat"
+    ],
+    "ability": "Protosynthesis",
+    "item": "Heavy-Duty Boots",
+    "nature": "Jolly",
+    "teraType": "Fighting",
+    "evs": {
+     "atk": 252,
+     "def": 4,
+     "spe": 252
+    }
+   },
+   "Defensive": {
+    "moves": [
+     "Headlong Rush",
+     "Ice Spinner",
+     "Rapid Spin",
+     "Stealth Rock"
+    ],
+    "ability": "Protosynthesis",
+    "item": "Rocky Helmet",
+    "nature": "Jolly",
+    "teraType": "Water",
+    "evs": {
+     "hp": 252,
+     "atk": 4,
+     "spe": 252
+    }
+   },
+   "Bulk Up": {
+    "moves": [
+     "Bulk Up",
+     "Headlong Rush",
+     "Ice Spinner",
+     "Rapid Spin"
+    ],
+    "ability": "Protosynthesis",
+    "item": "Booster Energy",
+    "nature": "Jolly",
+    "teraType": "Steel",
+    "evs": {
+     "hp": 252,
+     "atk": 4,
+     "spe": 252
+    }
+   },
+   "Choice Scarf": {
+    "moves": [
+     "Headlong Rush",
+     "Close Combat",
+     "Ice Spinner",
+     "Rapid Spin"
+    ],
+    "ability": "Protosynthesis",
+    "item": "Choice Scarf",
+    "nature": "Jolly",
+    "teraType": "Ground",
+    "evs": {
+     "atk": 252,
+     "def": 4,
+     "spe": 252
+    }
+   }
+  }
+ },
+ "stats": {
+  "Garchomp": {
+   "Showdown Usage": {
+    "level": 100,
+    "moves": [
+     "Earthquake",
+     "Swords Dance",
+     "Scale Shot",
+     "Stealth Rock"
+    ],
+    "item": "Loaded Dice",
+    "ability": "Rough Skin",
+    "nature": "Jolly",
+    "evs": {
+     "atk": 252,
+     "spd": 4,
+     "spe": 252
+    }
+   }
+  }
+ }
+}
