@@ -157,7 +157,7 @@ describe('serve (local server)', { timeout: 420_000 }, () => {
       // 4. a non-random format (random teams, but not a Random Battle): rejected, with the reply
       await humanChallenges(human, 'gen9hackmonscup');
       const fmt = await until('the format reply', async () => (await botLines(human)).find((l) => /I only play/.test(l)));
-      assert.equal(fmt, 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.');
+      assert.equal(fmt, 'I only play two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of) – challenge me again in one of those.');
       assert.match(log(), new RegExp(`Rejecting ${HUMAN}'s challenge \\(gen9hackmonscup\\): gen9hackmonscup is not an allowed format\\.`));
       await until('the hackmons challenge to be gone', async () => !((await listChallenges(human)) as ChallengeInfo[]).some((c) => toID(c.user) === BOT_ID && c.direction === 'outgoing' && c.state === 'sent'));
 
@@ -275,7 +275,7 @@ describe('serve (local server)', { timeout: 420_000 }, () => {
       assert.equal(games.length, 1, 'the swapped battles were never handed to the agent');
       assert.match(log(), /started battle-gen9challengecup1v1-\d+ \(gen9challengecup1v1\), which is not an allowed format/);
       const fmtReply = await until('the format reply', async () => (await botLines(human, BOT2_ID)).find((l) => /I only play/.test(l)));
-      assert.equal(fmtReply, 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.');
+      assert.equal(fmtReply, 'I only play two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of) – challenge me again in one of those.');
       // F3: the best-of swap (custom rules on an allowed format) got the "untick Best-of" reply
       await until('the "untick Best-of" reply', async () => (await botLines(human, BOT2_ID)).some((l) => /^Please untick "Best-of"/.test(l)));
       assert.ok(!log().includes(PASS), 'the passphrase is never logged');
@@ -475,6 +475,73 @@ describe('serve (local server)', { timeout: 420_000 }, () => {
     } finally {
       ac.abort();
       for (const p of players) await p.close().catch(() => {});
+    }
+  });
+
+  it('L2/E1 in the real loop: with --games 1, a battle whose connection drops is taken up again after the reconnect and finished before serve stops (one game)', async () => {
+    const BOT6 = `Bot6${suffix}`;
+    const BOT6_ID = toID(BOT6);
+    const HUM6 = `Hum6${suffix}`;
+    const cfg: ServeConfig = { username: BOT6, passphrase: PASS, anyone: false, authMinutes: 60, formats: ['random'], games: 1, maxCostPerGameUsd: 1, quiet: false };
+    const logs: string[] = [];
+    const log = () => logs.join('\n');
+    const human = await openLocalPlayer(env);
+    await login(human, HUM6);
+    const ac = new AbortController();
+    let online = false;
+    const starts: GameStart[] = [];
+    const client = createServeClient({ username: BOT6, openSite: () => env.open() });
+    const run = runServe(cfg, {
+      client,
+      log: (t) => logs.push(t),
+      signal: ac.signal,
+      onOnline: () => (online = true),
+      playGame: async (g) => {
+        starts.push(g);
+        if (starts.length === 1) {
+          // part 1: the battle runs, then the bot's connection drops (a network blip)
+          await waitForTurn(g.site, g.roomId, { timeoutMs: 30_000 });
+          await g.site.page.evaluate(() => (window as unknown as { app: { socket: { close(): void } } }).app.socket.close());
+          await g.site.page.locator('.ps-popup').filter({ hasText: 'You have been disconnected' }).first().waitFor({ timeout: 10_000 });
+          return { costUsd: 0.1, steps: 1, stopReason: 'error', error: 'Stopped waiting for your turn: the client is disconnected from the game server, so nothing you do in it reaches the server.' };
+        }
+        // part 2, after serve reconnected: the bot is a player again; the human gives up
+        await waitForTurn(g.site, g.roomId, { timeoutMs: 60_000 });
+        await send(human, '/forfeit', g.roomId);
+        await until('the battle to end', async () => (await client.battle(g.roomId)).ended, 30_000);
+        return { result: `${BOT6} won (you won)`, costUsd: 0.2, steps: 2, stopReason: 'end_turn' };
+      },
+    });
+    try {
+      await until('the sixth bot to be online', async () => online, 90_000);
+      await sendChat(human, `pm-${BOT6_ID}`, PASS);
+      await until('the passphrase to be accepted', async () => log().includes(`${HUM6} sent the passphrase: they may play for 60 minutes.`));
+      await send(human, `/challenge ${BOT6_ID}, gen9randombattle`);
+      const r = await Promise.race([run, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('serve did not stop within 180 s')), 180_000))]);
+      // the old loop stopped for --games right after part 1, with the battle unfinished and its timer off
+      assert.equal(r.stopReason, 'games');
+      assert.equal(starts.length, 2, 'taken up again before --games stopped serve');
+      const room = starts[0]!.roomId;
+      assert.deepEqual(starts.map((g) => [g.roomId, g.game, !!g.resumed]), [
+        [room, 1, false],
+        [room, 1, true],
+      ]);
+      assert.deepEqual(r.games.map((g) => [g.game, !!g.continued, g.result ?? null]), [
+        [1, true, null],
+        [1, false, `${BOT6} won (you won)`],
+      ]);
+      assert.match(log(), new RegExp(`${room} is not over yet, but the client lost its connection: it is played to the end once the client is back online\\.`));
+      assert.match(log(), /The client lost its connection to the server; reconnecting…/);
+      assert.ok(!/left unfinished|timer is off/.test(log()), log());
+      assert.ok((await observeBattle(human, room, { maxLogLines: 1 })).ended, 'the battle was played to its end');
+      assert.ok(!log().includes(PASS), 'the passphrase is never logged');
+    } catch (e) {
+      console.error(`--- serve log ---\n${log()}`);
+      throw e;
+    } finally {
+      ac.abort();
+      await run.catch(() => undefined);
+      await human.close().catch(() => {});
     }
   });
 

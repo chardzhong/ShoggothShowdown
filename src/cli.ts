@@ -45,6 +45,7 @@ import {
   createServeClient,
   describeAccess,
   howToPlay,
+  operatorText,
   passphraseProblem,
   renderServeSummary,
   runServe,
@@ -376,8 +377,9 @@ plays every battle it accepts, one at a time. While it waits, only the harness r
 messages and challenges about once a second and makes no API calls. It is online only while this runs.
 
 How people play it: on play.pokemonshowdown.com, log in with a registered name, then "Find a user" → NAME →
-"Chat": send the passphrase as a private message → "Challenge" → choose a 1-vs-1 Random Battle format (or
-one of --formats), leave "Best-of" unticked → "Challenge".
+"Chat": send the passphrase as a private message → "Challenge" → choose a two-player Random Battle format
+such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1 or Challenge Cup; or one of
+--formats), leave "Best-of" unticked → "Challenge".
 Showdown only delivers private messages to registered names: for a passphrase, NAME must be a registered
 account (its password in $PS_PASSWORD, with PS_USERNAME unset or NAME; register it in the client's Options
 menu, then log out of it there). The passphrase must come from a registered name too (autoconfirmed users
@@ -404,7 +406,8 @@ Who may play (one of these is required):
   --from USER[,USER…]    only these users (with a passphrase: they must also have sent it)
   --anyone               neither: anyone who finds the name may play, at your API cost
   --auth-minutes N       how long a correct passphrase lets its sender play (default ${DEFAULT_AUTH_MINUTES}); a battle that
-                         started in time is always played to its end
+                         started in time is always played to its end. Authorizations (and lockouts) live
+                         only in the running process: after a restart, everyone sends the passphrase again
 
 Account:
   --username NAME        the name to play under (default $PS_USERNAME; required); an unregistered name needs
@@ -412,13 +415,16 @@ Account:
 
 Games:
   --formats LIST         allowed formats: comma-separated Random Battle format ids (they contain "random")
-                         and/or "random" (default: random – any 1-vs-1 Random Battle format); serve's browser
-                         has no teams, so other formats cannot be named; challenges in other formats,
+                         and/or "random" (default: random – any two-player Random Battle format); serve's
+                         browser has no teams, so other formats cannot be named; challenges in other formats,
                          4-player (Free-For-All, Multi) and best-of formats, and custom rules (a ticked
                          "Best-of") are rejected
-  --games N              stop after N battles (default: no limit)
+  --games N              stop after N battles (default: no limit; a battle taken up again after a lost
+                         connection is still one game, and it is finished before serve stops)
   --max-cost-per-game USD  the agent's cost cap for one battle (default ${DEFAULT_MAX_COST_PER_GAME_USD}); a battle Claude
-                         leaves unfinished is played out by the harness's heuristic player
+                         leaves unfinished is played out by the harness's heuristic player. A battle taken
+                         up again after a lost connection (at most 3 times) gets a fresh agent, with a
+                         fresh cap and a fresh --max-game-minutes
   --max-game-minutes N   the longest Claude plays one battle (default ${DEFAULT_MAX_GAME_MINUTES}); the heuristic player then
                          finishes it
   --max-cost USD         stop once the games together cost USD (the battle in progress is finished first)
@@ -445,7 +451,8 @@ format that is not allowed is forfeited by the harness, never played. The name i
 While a battle runs, Showdown's own "Block Challenges" option is on (challengers are told "The user 'NAME'
 is not accepting challenges right now."), and when the opponent has not moved for 2 minutes while Claude's
 choice is in, the harness turns the battle timer on. A battle the name is still playing when serve starts
-(the server puts it back in), or one whose connection was lost while it ran, is played to the end first.
+(the server puts it back in), or one whose connection was lost while it ran, is played to the end first
+(--games and --max-cost wait for it).
 Battle rooms the bot only watches are closed before challenges are allowed again (a player there could
 seat it with /addplayer), and invitations to join a battle are rejected: it only plays its challenger.
 The passphrase never reaches the model or the logs: a PM window whose log shows it is cleared as soon as
@@ -455,6 +462,9 @@ counts the name as disconnected: the harness turns the battle timer on and one f
 says so, and the battle is normally lost on time once the name's disconnection time runs out (300 s in a
 challenge, counted while it owes a choice), unless serve is started again with the same name before
 that (it then plays the battle to the end). To keep a battle, stop between battles (e.g. with --games).
+With --local the test server stops together with serve, so a battle in progress ends with it (the line
+posted says so); to try a restart, run "shoggoth local-server PORT --autoconfirm" separately and serve
+with --server-port PORT. A restart also forgets every authorization: players send the passphrase again.
 To keep it running after you log out, start it with setsid and a log file (see the README).
 Exit status: 0 stopped (signal, --games or --max-cost); 1 fatal error (cannot open the browser, log in or
 stay online, or the Anthropic API refuses every request: a bad key, no credit, an unknown --model; the
@@ -686,7 +696,7 @@ export function formatsOf(v: Values): string[] | undefined {
     if (!id) throw new CliError(`--formats: "${f}" is not a format id.`);
     if (!out.includes(id)) out.push(id);
   }
-  if (!out.length) throw new CliError('--formats needs a comma-separated list of format ids and/or "random" (any 1-vs-1 Random Battle format), e.g. --formats random or --formats gen9randombattle,gen9ou.');
+  if (!out.length) throw new CliError('--formats needs a comma-separated list of format ids and/or "random" (any two-player Random Battle format), e.g. --formats random or --formats gen9randombattle,gen9ou.');
   return out;
 }
 
@@ -976,7 +986,7 @@ function parseServe(v: Values, env: NodeJS.ProcessEnv, notices: string[], verbos
   const unplayable = formats.find((f) => NOT_ONE_VS_ONE_FORMAT.test(f));
   if (unplayable) {
     throw new CliError(
-      `--formats ${unplayable}: serve only plays 1-vs-1 single battles, and this is a 4-player (Free-For-All, Multi) or best-of format ` +
+      `--formats ${unplayable}: serve only plays two-player single battles, and this is a 4-player (Free-For-All, Multi) or best-of format ` +
         '(a challenge battle in a 4-player format waits for more players; the later games of a series would not be played).',
     );
   }
@@ -1370,7 +1380,7 @@ async function finishLeftBattles(
   try {
     open = await (c.deps.activeBattles ?? activeBattles)(site);
   } catch (err) {
-    c.io.err(`[harness] Could not check whether Claude's unfinished battles (${pending.map((b) => b.roomId).join(', ')}) are still open: ${errorText(err)}`);
+    c.io.err(`[harness] Could not check whether Claude's unfinished battles (${pending.map((b) => b.roomId).join(', ')}) are still open: ${operatorText(err)}`);
     return { battles, left, finished };
   }
   const observe = c.deps.observeBattle ?? ((s: ShowdownSite, roomId: string) => observeBattle(s, roomId, { maxLogLines: 1 }));
@@ -1400,15 +1410,12 @@ async function finishLeftBattles(
       c.io.err(`[harness] ${b.roomId} was finished by the harness's heuristic player (not Claude): ${result}.`);
     } catch (err) {
       if (c.signal.aborted) break;
-      finished.push({ roomId: b.roomId, error: errorText(err) });
-      c.io.err(`[harness] The heuristic player could not finish ${b.roomId}: ${errorText(err)}`);
+      // (for the operator: the site layer's advice for the model – "click Reconnect, then take a fresh observation" – is left out)
+      finished.push({ roomId: b.roomId, error: operatorText(err) });
+      c.io.err(`[harness] The heuristic player could not finish ${b.roomId}: ${operatorText(err)}`);
     }
   }
   return { battles, left, finished };
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message || err.name : String(err);
 }
 
 /**
@@ -1471,7 +1478,7 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
         steps: run.steps,
         stopReason,
         ...(harness?.result !== undefined ? { harnessFinished: true } : {}),
-        ...(run.error || harness?.error ? { error: red(run.error ?? harness?.error ?? '') } : {}),
+        ...(run.error || harness?.error ? { error: red(operatorText(run.error ?? harness?.error ?? '')) } : {}),
         ...(fatal ? { fatal } : {}),
       };
     };
@@ -1484,6 +1491,8 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
         client,
         playGame,
         maxFailures: c.deps.serveMaxFailures,
+        // serve --local: the test server stops together with serve, so a battle still running at the stop ends with it
+        serverStopsWithServe: o.server.kind === 'local',
         // on the official server a passphrase only counts from a registered name (a local server has no accounts)
         ...(target.localPort === undefined ? { senderRegistered: c.deps.senderRegistered ?? ((u: string) => new SiteData(client.site, { logger: c.logger('site', 'warn') }).registered(u)) } : {}),
         log: say,

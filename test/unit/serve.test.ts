@@ -35,8 +35,13 @@ import {
   DEFAULT_MAX_COST_PER_GAME_USD,
   GLOBAL_LOCKOUT_ATTEMPTS,
   GLOBAL_LOCKOUT_MS,
+  LATE_ACCEPT_MS,
+  LOCKOUT_ATTEMPTS,
   LOCKOUT_MS,
   MAX_RESUMES_PER_BATTLE,
+  REJOIN_GRACE_MS,
+  RESUME_WAIT_MS,
+  SERVER_STOPPED_BATTLE_TEXT,
   PASSPHRASE_ENV,
   PM_IDLE_CLOSE_MS,
   PassphraseGate,
@@ -50,6 +55,7 @@ import {
   passphraseProblem,
   STOPPED_BATTLE_TEXT,
   operatorText,
+  otherPlayer,
   renderGameLine,
   renderServeSummary,
   replyText,
@@ -64,6 +70,7 @@ import {
   type ServeConfig,
   type ServeDeps,
 } from '../../src/serve.js';
+import { disconnectedMessage } from '../../src/site/actions.js';
 import { clearPrivateMessages, pmWindowsMatching, readPrivateMessages, sendPrivateMessage, type PrivateMessage } from '../../src/site/lobby.js';
 import type { ChallengeInfo } from '../../src/site/observe.js';
 import { ShowdownSite, installEvalShim, launchBrowser, resolveSiteOptions } from '../../src/site/site.js';
@@ -73,6 +80,7 @@ import { LOCAL_CONFIG_OVERRIDES, psRoot, serverPreloadSource } from '../../src/d
 import { FakeAnthropic, lastToolResults, resultText, text, toolUse } from '../helpers/fake-anthropic.js';
 
 const PASS = 'open-sesame-42';
+const toIDForTest = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
 const MIN = 60_000;
 const fixture = (name: string) => readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8');
 
@@ -338,7 +346,7 @@ describe('replies', () => {
   it('are fixed texts adapted to the formats and minutes', () => {
     assert.equal(replyText('accepted', cfg), 'Passphrase accepted – challenge me to a Random Battle within 60 minutes.');
     assert.equal(replyText('not-authorized', cfg), 'To play me, first send me the passphrase in a private message, then challenge me to a Random Battle.');
-    assert.equal(replyText('format', cfg), 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.');
+    assert.equal(replyText('format', cfg), 'I only play two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of) – challenge me again in one of those.');
     assert.equal(
       replyText('rules', cfg),
       'Please untick "Best-of" and any other extra rules – I only play single games with the standard rules. Challenge me again without them.',
@@ -348,7 +356,7 @@ describe('replies', () => {
     assert.equal(replyText('accepted', { formats: ['gen9ou'], authMinutes: 1 }), 'Passphrase accepted – challenge me to a gen9ou battle within 1 minute.');
     assert.equal(
       replyText('format', { formats: ['random', 'gen9ou'], authMinutes: 5 }),
-      'I only play these formats: 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of), gen9ou – challenge me again in one of those.',
+      'I only play these formats: two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of), gen9ou – challenge me again in one of those.',
     );
     assert.equal(formatPhrase(['random', 'gen9ou']), 'a Random Battle or a gen9ou battle');
     assert.equal(replyText('invite', cfg), 'I only accept challenges, not invitations to join a battle – challenge me to a Random Battle.');
@@ -376,7 +384,7 @@ describe('replies', () => {
     const how = howToPlay({ username: 'ShoggothBot', passphrase: PASS, formats: ['random'], authMinutes: 60 }, 'play.pokemonshowdown.com');
     assert.match(how, /"Find a user", type ShoggothBot/);
     assert.match(how, /send the passphrase as a private message/);
-    assert.match(how, /choose a 1-vs-1 Random Battle format \(e\.g\. \[Gen 9\] Random Battle; not Free-For-All, Multi or Best-of\), leave "Best-of" unticked/);
+    assert.match(how, /choose a two-player Random Battle format \(e\.g\. \[Gen 9\] Random Battle or \[Gen 9\] Random Doubles Battle; not 1v1, Challenge Cup, Free-For-All, Multi or Best-of\), leave "Best-of" unticked/);
     assert.match(how, /While ShoggothBot is in a battle, Showdown says it is not accepting challenges right now/);
     // U1: on the official server only registered names can send the passphrase (and get replies)
     assert.match(
@@ -758,12 +766,12 @@ describe('parseCli: serve', () => {
       usage(['--username', 'B', '--formats', f], env, /^--formats [a-z0-9, ]+: serve's browser has no teams, so it can only play Random Battle formats \(use --formats random, or ids that contain "random", such as gen9randombattle\)\.$/);
     }
     assert.deepEqual(serve(['--username', 'B', '--formats', 'random,gen9randombattle,gen9randomdoublesbattle']).options.formats, ['random', 'gen9randombattle', 'gen9randomdoublesbattle']);
-    assert.match(HELP.serve!, /serve's browser\s+has no teams, so other formats cannot be named/);
+    assert.match(HELP.serve!, /serve's\s+browser\s+has no teams, so other formats cannot be named/);
   });
 
   it('F2: --formats cannot name a 4-player or best-of format; F6: --max-game-minutes (default 60)', () => {
     for (const f of ['gen9freeforallrandombattle', 'random,gen9multirandombattle', 'gen9chimera1v1randombattlebo5']) {
-      usage(['--username', 'B', '--formats', f], env, /serve only plays 1-vs-1 single battles, and this is a 4-player \(Free-For-All, Multi\) or best-of format/);
+      usage(['--username', 'B', '--formats', f], env, /serve only plays two-player single battles, and this is a 4-player \(Free-For-All, Multi\) or best-of format/);
     }
     assert.equal(serve(['--username', 'B']).options.maxGameMinutes, 60);
     assert.equal(serve(['--username', 'B', '--max-game-minutes', '25']).options.maxGameMinutes, 25);
@@ -1114,7 +1122,7 @@ describe('the serve loop (fakes)', () => {
     assert.deepEqual(c.sent, [
       ['carol', 'Passphrase accepted – challenge me to a Random Battle within 60 minutes.'],
       ['Bob', 'To play me, first send me the passphrase in a private message, then challenge me to a Random Battle.'],
-      ['Carol', 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.'],
+      ['Carol', 'I only play two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of) – challenge me again in one of those.'],
       ['Mallory', 'To play me, first send me the passphrase in a private message, then challenge me to a Random Battle.'],
     ]);
     assert.match(r.log, /Mallory sent a PM that is not the passphrase\./);
@@ -1623,7 +1631,7 @@ describe('the serve loop (fakes)', () => {
       assert.ok(c.log.includes(`forfeit:${k.room}`), `forfeited by the harness: ${what} ${c.log.join(',')}`);
       assert.match(r.log, new RegExp(`Alice's challenge started ${k.room} \\(.*\\), which is not an allowed format \\(the challenge was changed after it was checked\\): forfeiting it without playing\\.`));
       // F3: custom rules on an allowed format get the "untick Best-of" reply
-      assert.deepEqual(c.sent.at(-1), ['Alice', k.rules ? replyText('rules', config()) : 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.'], what);
+      assert.deepEqual(c.sent.at(-1), ['Alice', k.rules ? replyText('rules', config()) : 'I only play two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of) – challenge me again in one of those.'], what);
     }
     // an allowed room without custom rules is played as before
     const ok = new FakeClient();
@@ -1895,7 +1903,7 @@ describe('the serve loop (fakes)', () => {
       if (n === 1) nr.list.push(challenge('Alice'));
       if (n === 3) ac.abort();
     });
-    assert.match(rr.log, /Accepted Alice's challenge, but no battle room opened within 30 s \(the challenger may have cancelled it\); waiting for challenges again\./);
+    assert.match(rr.log, /Accepted Alice's challenge, but no battle room opened within 30 s yet \(the challenger may have cancelled it\); if its battle still starts within 5 minutes, it is played\. Waiting for challenges again\./);
     assert.ok(!/Challenge someone/.test(rr.log));
     assert.equal(operatorText(new Error('No battle. Take a fresh observation (element refs have changed).')), 'No battle.');
   });
@@ -1962,7 +1970,7 @@ describe('the serve loop (fakes)', () => {
     let plays = 0;
     const r = await serveWith(
       c,
-      config({ games: 2 }),
+      config({ games: 1 }),
       (n) => {
         if (n === 1) c.list.push(challenge('Alice'));
       },
@@ -1985,7 +1993,18 @@ describe('the serve loop (fakes)', () => {
     assert.match(r.log, /battle-gen9randombattle-1 is not over yet, but the client lost its connection: it is played to the end once the client is back online\./);
     assert.ok(!/is not over yet; its battle timer could not be turned on/.test(r.log), r.log);
     assert.deepEqual(c.log.filter((l) => /^(accept:|leave:|reconnect)/.test(l)), ['accept:Alice', 'reconnect', 'leave:battle-gen9randombattle-1']);
-    assert.equal(r.results[1], 'Game 2 vs Alice in gen9randombattle: ShoggothBot won (you won) – ~$1.00, 9 API calls (resumed: it was already in progress)');
+    // L2/E1: one battle in two parts is one game (same number); --games 1 waited for the second part
+    assert.equal(
+      r.results[0],
+      'Game 1 vs Alice in gen9randombattle: not over yet – ~$0.40, 5 API calls (Claude stopped: Stopped waiting for your turn: the client is disconnected; ' +
+        'connection lost – the battle goes on, resumed under the same game number, once the client is back online)',
+    );
+    assert.equal(r.results[1], 'Game 1 vs Alice in gen9randombattle: ShoggothBot won (you won) – ~$1.00, 9 API calls (resumed: it was already in progress)');
+    assert.deepEqual(r.games.map((g) => g.game), [1, 1]);
+    assert.equal(r.result?.stopReason, 'games');
+    assert.deepEqual(r.result?.games.map((g) => [g.game, !!g.continued]), [[1, true], [1, false]]);
+    assert.match(renderServeSummary(r.result!), /^Served 1 game – ~\$1\.40 in all \(the number of games \(--games\) was reached\)\./);
+    assert.ok(!/timer is off|left unfinished/.test(r.log), r.log);
 
     // the client is back online already when the game ends (it reconnected by itself), but the heuristic finish gave up on the disconnect
     const quick = new FakeClient();
@@ -1993,7 +2012,7 @@ describe('the serve loop (fakes)', () => {
     let qp = 0;
     const rq = await serveWith(
       quick,
-      config({ games: 2 }),
+      config({ games: 1 }),
       (n) => {
         if (n === 1) quick.list.push(challenge('Alice'));
       },
@@ -2252,6 +2271,286 @@ describe('the serve loop (fakes)', () => {
     assert.equal((r.error as ServeFatalError).result?.games.length, 1);
     assert.equal(c.log.at(-1), 'close');
   });
+
+  it('L1: otherPlayer names the side that is not the bot (before its first request the bot is drawn on the far side)', () => {
+    assert.equal(otherPlayer({ you: { player: 'Alice' }, opponent: { player: 'ShoggothBot' } }, 'ShoggothBot'), 'Alice', 'before the request: p1 near, the bot (p2) far');
+    assert.equal(otherPlayer({ you: { player: 'ShoggothBot' }, opponent: { player: 'Alice' } }, 'Shoggoth Bot'), 'Alice', 'after it (compared by id)');
+    assert.equal(otherPlayer({ you: { player: '' }, opponent: { player: 'ShoggothBot' } }, 'ShoggothBot'), undefined, 'the near name not shown yet');
+    assert.equal(otherPlayer({ you: { player: 'Alice' }, opponent: { player: '' } }, 'ShoggothBot'), undefined, 'the far name not shown yet');
+    assert.equal(otherPlayer({ you: { player: 'Carol' }, opponent: { player: 'Alice' } }, 'ShoggothBot'), undefined, 'neither side is the bot');
+    assert.equal(otherPlayer({ opponent: { player: 'Alice' } }, 'ShoggothBot'), 'Alice', 'a view without the near side');
+    assert.equal(otherPlayer({ opponent: { player: 'ShoggothBot' } }, 'ShoggothBot'), undefined);
+    assert.equal(otherPlayer(undefined, 'ShoggothBot'), undefined);
+  });
+
+  it('L1: a battle read right after the accept, before the bot\'s first request (the bot is still the far side), is played against the challenger, not forfeited', async () => {
+    /** The first look at the new battle shows it as the client draws it before the bot's first request: p1 near, the bot (p2) far. */
+    class PreRequest extends FakeClient {
+      constructor(readonly near: string) {
+        super();
+      }
+      private early = new Set<string>();
+      override async accept(user: string, check: (c: ChallengeInfo) => string | undefined) {
+        await super.accept(user, check);
+        this.early.add(this.rooms.at(-1)!);
+      }
+      override async battle(room: string) {
+        const obs = await super.battle(room);
+        if (!this.early.delete(room)) return obs;
+        return { ...obs, you: { player: this.near }, opponent: { player: 'ShoggothBot' }, controls: { ...obs.controls, state: 'spectating' } } as Obs;
+      }
+    }
+    const c = new PreRequest('Alice');
+    c.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    const r = await serveWith(c, config({ games: 1 }), (n) => {
+      if (n === 1) c.list.push(challenge('Alice'));
+    });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(r.games.map((g) => [g.roomId, g.opponent]), [['battle-gen9randombattle-1', 'Alice']]);
+    assert.ok(!c.log.some((l) => l.startsWith('forfeit:')), c.log.join(','));
+    assert.ok(!/not against Alice|invitation/.test(r.log), r.log);
+    assert.ok(!c.sent.some(([, m]) => /invitations/.test(m)));
+
+    // the near side (p1) is someone else: an invitation swapped in after the check – forfeited, never played
+    const o = new PreRequest('Carol');
+    o.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    const ro = await serveWith(o, config(), (n, ac) => {
+      if (n === 1) o.list.push(challenge('Alice'));
+      if (n === 3) ac.abort();
+    });
+    assert.equal(ro.games.length, 0);
+    assert.ok(o.log.includes('forfeit:battle-gen9randombattle-1'), o.log.join(','));
+    assert.match(ro.log, /Alice's challenge started battle-gen9randombattle-1 against Carol, not against Alice/);
+    assert.deepEqual(o.sent.at(-1), ['Alice', replyText('invite', config())]);
+  });
+
+  it('L3: an accepted challenge whose battle room opens after the wait is still played (not taken for another client\'s battle); one against someone else is not', async () => {
+    /** The server starts the battle late: the room shows only when the test releases it (first before the bot's first request). */
+    class SlowStart extends FakeClient {
+      held: string[] = [];
+      override async accept(user: string, check: (c: ChallengeInfo) => string | undefined) {
+        await super.accept(user, check);
+        this.held.push(this.rooms.pop()!);
+      }
+      release(spectating: boolean) {
+        const room = this.held.shift()!;
+        this.rooms.push(room);
+        const obs = this.obs.get(room)!;
+        this.obs.set(room, { ...obs, controls: { ...obs.controls, state: spectating ? 'spectating' : 'move' } } as Obs);
+        return room;
+      }
+    }
+    const at = REJOIN_GRACE_MS / 1000 + 10;
+    const c = new SlowStart();
+    c.pms.push({ userid: 'alice', name: 'Alice', text: PASS }, { userid: 'bob', name: 'Bob', text: PASS });
+    let room = '';
+    const r = await serveWith(c, config({ games: 1 }), (n) => {
+      if (n === at) c.list.push(challenge('Alice'));
+      if (n === at + 3) room = c.release(true);
+      // while the late battle still shows the pre-request controls, another challenge is turned down as busy
+      if (n === at + 4) c.list.push(challenge('Bob'));
+      // the bot's first request is in: the battle shows its controls
+      if (n === at + 6) c.obs.set(room, inProgress({ opponent: { player: 'Alice' } }));
+    });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.match(r.log, /Accepted Alice's challenge, but no battle room opened within 30 s yet/);
+    assert.deepEqual(r.games.map((g) => [g.roomId, g.opponent, !!g.resumed]), [['battle-gen9randombattle-1', 'Alice', false]]);
+    assert.deepEqual(c.timers, [], 'no timer: it is played');
+    assert.ok(!/not started by this serve run/.test(r.log), r.log);
+    assert.match(r.log, /battle-gen9randombattle-1 vs Alice is the battle of the challenge accepted earlier \(its room opened late\): playing it\./);
+    assert.match(r.log, /Rejecting Bob's challenge \(gen9randombattle\): a battle is already running\./);
+    assert.equal(r.result?.stopReason, 'games');
+
+    // a late room whose opponent is not the challenger is still another battle (another client of the name …)
+    const f = new SlowStart();
+    f.seatedOpponent = 'Tom9133';
+    f.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    const rf = await serveWith(f, config(), (n, ac) => {
+      if (n === at) f.list.push(challenge('Alice'));
+      if (n === at + 3) f.release(false);
+      if (n === at + 8) ac.abort();
+    });
+    assert.equal(rf.games.length, 0);
+    assert.ok(!f.log.some((l) => l.startsWith('forfeit:')), f.log.join(','));
+    assert.deepEqual(f.timers, ['battle-gen9randombattle-1:on']);
+    assert.match(rf.log, /battle-gen9randombattle-1 vs Tom9133 was not started by this serve run/);
+
+    // the claim runs out: a battle against the challenger much later is not that accept's
+    const x = new SlowStart();
+    x.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    const rx = await serveWith(x, config(), (n, ac) => {
+      if (n === at) x.list.push(challenge('Alice'));
+      if (n === at + LATE_ACCEPT_MS / 1000 + 5) x.release(false);
+      if (n === at + LATE_ACCEPT_MS / 1000 + 40) ac.abort();
+    });
+    assert.equal(rx.games.length, 0);
+    assert.match(rx.log, /vs Alice was not started by this serve run/);
+  });
+
+  it('L2/E1: --games and --max-cost wait for a battle whose connection was lost (it is finished first); a reconnect that keeps failing does not hold serve forever', async () => {
+    class Dropping extends FakeClient {
+      reconnectFails = 0;
+      override async reconnect() {
+        this.log.push('reconnect');
+        if (this.reconnectFails-- > 0) throw new Error('Clicked "Reconnect" (the page reloaded), but the client is still NOT connected to the game server.');
+        this.isDisconnected = false;
+        this.failTimer = false;
+      }
+    }
+    const drop = (c: Dropping) => {
+      c.isDisconnected = true;
+      c.failTimer = true;
+      return { costUsd: 0.4, steps: 5, stopReason: 'error', error: 'Stopped waiting for your turn: the client is disconnected from the game server, so nothing you do in it reaches the server.' };
+    };
+    // --max-cost reached by the first part: the battle is still played to the end
+    const m = new Dropping();
+    m.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    let mp = 0;
+    const rm = await serveWith(
+      m,
+      config({ maxCostUsd: 0.3 }),
+      (n) => {
+        if (n === 1) m.list.push(challenge('Alice'));
+      },
+      async (g) => {
+        if (++mp === 1) return drop(m);
+        m.obs.set(g.roomId, ended('ShoggothBot', true));
+        return { result: 'ShoggothBot won (you won)', costUsd: 1, steps: 9, stopReason: 'end_turn' };
+      },
+    );
+    assert.equal(rm.error, undefined, String(rm.error));
+    assert.deepEqual(rm.games.map((g) => [g.game, g.roomId, !!g.resumed]), [
+      [1, 'battle-gen9randombattle-1', false],
+      [1, 'battle-gen9randombattle-1', true],
+    ]);
+    assert.equal(rm.result?.stopReason, 'max-cost');
+    assert.ok(!/left unfinished|timer is off/.test(rm.log), rm.log);
+
+    // the client cannot get back online: after RESUME_WAIT_MS the --games stop applies (the hand-off still tries to reconnect)
+    const k = new Dropping();
+    k.reconnectFails = 1000;
+    k.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    let clockAtStop = 0;
+    const rk = await serveWith(
+      k,
+      config({ games: 1 }),
+      (n, _ac, clock) => {
+        if (n === 1) k.list.push(challenge('Alice'));
+        clockAtStop = clock;
+      },
+      async () => drop(k),
+    );
+    assert.equal(rk.error, undefined, String(rk.error));
+    assert.equal(rk.result?.stopReason, 'games');
+    assert.ok(clockAtStop >= RESUME_WAIT_MS, `stopped after ${clockAtStop} ms`);
+    assert.equal(rk.games.length, 1);
+  });
+
+  it('E1: stopped while the battle waits to be taken up again (the client is offline): the hand-off reconnects first, then turns the timer on and posts the line', async () => {
+    class Dropping extends FakeClient {
+      override async reconnect() {
+        await super.reconnect();
+        this.failTimer = false;
+      }
+    }
+    const c = new Dropping();
+    c.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    let played = false;
+    const r = await serveWith(
+      c,
+      config(),
+      (n, ac) => {
+        if (n === 1) c.list.push(challenge('Alice'));
+        else if (played) ac.abort();
+      },
+      async () => {
+        played = true;
+        c.isDisconnected = true;
+        c.failTimer = true;
+        return { costUsd: 0.4, steps: 5, stopReason: 'error', error: 'Stopped waiting for your turn: the client is disconnected from the game server, so nothing you do in it reaches the server.' };
+      },
+    );
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(c.log.filter((l) => /^(reconnect|close)$/.test(l)), ['reconnect', 'close']);
+    assert.deepEqual(c.timers, ['battle-gen9randombattle-1:on']);
+    assert.deepEqual(c.said, [['battle-gen9randombattle-1', STOPPED_BATTLE_TEXT]]);
+    assert.equal(r.result?.games[0]?.leftUnfinished, true);
+    assert.equal(r.result?.games[0]?.timerOff, undefined);
+    assert.match(r.log, /The client is offline: reconnecting to hand the unfinished battle over…/);
+  });
+
+  it('E2: with a game server that stops together with serve (serve --local), a battle in progress ends with it: no timer, its own line, and the summary says so', async () => {
+    const c = new FakeClient();
+    c.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    const r = await serveWith(
+      c,
+      config(),
+      (n) => {
+        if (n === 1) c.list.push(challenge('Alice'));
+      },
+      async (g, ac) => {
+        c.obs.set(g.roomId, inProgress({ opponent: { player: 'Alice' } }));
+        ac.abort();
+        return { costUsd: 0.3, steps: 4, stopReason: 'aborted' };
+      },
+      { serverStopsWithServe: true },
+    );
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(c.timers, []);
+    assert.deepEqual(c.said, [['battle-gen9randombattle-1', SERVER_STOPPED_BATTLE_TEXT]]);
+    assert.match(r.log, /battle-gen9randombattle-1 vs Alice ends with the local test server \(serve --local stops it\)\./);
+    assert.ok(!/wins on time|timer is on/.test(r.log), r.log);
+    assert.equal(r.result?.games[0]?.serverStopped, true);
+    assert.match(renderServeSummary(r.result!), /Game 1 vs Alice in gen9randombattle: interrupted – .*\(battle-gen9randombattle-1 ended with the local test server \(serve --local stops it\)\)$/);
+    assert.doesNotMatch(SERVER_STOPPED_BATTLE_TEXT, /^[/!]|\*\*|__|~~|\|\||`|:\/\//);
+  });
+
+  it('E3: the operator log and the game line leave out the reconnect advice meant for the model; long errors are cut at a sentence or word', () => {
+    const ref = disconnectedMessage({ popup: { text: 'You have been disconnected – possibly because the server was restarted.', selector: '.ps-popup', reconnectRef: 'e130' } }, 'Stopped waiting for your turn');
+    const noRef = disconnectedMessage({ popup: undefined }, 'Could not turn the battle timer on');
+    assert.equal(
+      operatorText(new Error(ref)),
+      'Stopped waiting for your turn: the client is disconnected from the game server, so nothing you do in it reaches the server. The client shows: "You have been disconnected – possibly because the server was restarted.".',
+    );
+    assert.equal(operatorText(new Error(noRef)), 'Could not turn the battle timer on: the client is disconnected from the game server, so nothing you do in it reaches the server.');
+    assert.equal(operatorText(new Error('No battle. take a fresh observation.')), 'No battle.');
+    const g = {
+      game: 1,
+      roomId: 'battle-gen9randombattle-1',
+      opponent: 'Alice',
+      format: 'gen9randombattle',
+      costUsd: 0.4,
+      steps: 5,
+      stopReason: 'error',
+      continued: true,
+      error: operatorText(new Error(ref)),
+    };
+    const line = renderGameLine(g);
+    assert.equal(
+      line,
+      'Game 1 vs Alice in gen9randombattle: not over yet – ~$0.40, 5 API calls (Claude stopped: Stopped waiting for your turn: the client is disconnected from the game server, ' +
+        'so nothing you do in it reaches the server. …; connection lost – the battle goes on, resumed under the same game number, once the client is back online)',
+    );
+    // no sentence end: cut at a word, never mid-word
+    const words = renderGameLine({ ...g, continued: false, error: 'word '.repeat(60).trim() });
+    assert.match(words, /Claude stopped: (word ){30,}word…\)$/);
+  });
+
+  it('E6: a wrong PM that both locks its sender out and starts the pause still tells that sender (and logs the lockout)', async () => {
+    const c = new FakeClient();
+    for (const u of ['GuessE9017', 'GuessF9017', 'GuessH9017']) for (let i = 0; i < LOCKOUT_ATTEMPTS; i++) c.pms.push({ userid: toIDForTest(u), name: u, text: `my best guess number ${i}` });
+    for (let i = 0; i < LOCKOUT_ATTEMPTS; i++) c.pms.push({ userid: 'guessg9017', name: 'GuessG9017', text: `my best guess number ${i}` });
+    const r = await serveWith(c, config(), (n, ac) => {
+      if (n === 1) ac.abort();
+    });
+    assert.match(r.log, /Warning: 20 wrong passphrases from all users within 15 minutes/);
+    assert.match(r.log, /GuessG9017 sent a PM that is not the passphrase – 5 wrong ones within 15 minutes: ignoring their PMs for 15 minutes\./);
+    assert.deepEqual(
+      c.sent.filter(([u]) => u === 'guessg9017').map(([, m]) => m),
+      [replyText('locked', config())],
+    );
+    assert.equal(c.sent.length, 4, 'every user who was locked out is told once');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2376,6 +2675,40 @@ describe('main serve (fakes injected)', () => {
       assert.match(r.out, /Game 1 vs Alice in gen9randombattle: ShoggothBot won \(you won\) – ~\$5\.01, 12 API calls \(Claude stopped \(max_cost\); the harness's heuristic player finished it\)/);
       assert.ok(client.log.includes('leave:battle-gen9randombattle-1'), 'the finished room is left');
     }
+  });
+
+  it('E3: a heuristic finish that stopped on a lost connection is reported without the advice meant for the model; the battle goes on as the same game', async () => {
+    const client = new FakeClient();
+    client.pms.push({ userid: 'alice', name: 'Alice', text: PASS });
+    let pushed = false;
+    let finishes = 0;
+    const r = await serveMain(['--games', '1'], {
+      client,
+      tick: () => {
+        if (!pushed) {
+          pushed = true;
+          client.list.push(challenge('Alice'));
+        }
+      },
+      run: async () => runResult({ stopReason: 'max_cost', totalCostUsd: 0.5, battles: [{ roomId: client.rooms[0]!, url: 'u' }] }),
+      heuristic: async (roomId) => {
+        if (++finishes === 1) {
+          throw new Error(
+            disconnectedMessage({ popup: { text: 'You have been disconnected.', selector: '.ps-popup', reconnectRef: 'e130' } }, `Stopped waiting for your turn in ${roomId}`),
+          );
+        }
+        return ended('ShoggothBot', true) as Pick<BattleObservation, 'ended'>;
+      },
+    });
+    assert.equal(r.code, 0, r.err);
+    assert.match(
+      r.err,
+      /\[harness\] The heuristic player could not finish battle-gen9randombattle-1: Stopped waiting for your turn in battle-gen9randombattle-1: the client is disconnected from the game server, so nothing you do in it reaches the server\. The client shows: "You have been disconnected\."\.\n/,
+    );
+    assert.ok(!/Click the popup|fresh observation|Work offline|about a minute to come back/.test(r.err + r.out), r.err);
+    assert.match(r.out, /^Game 1 vs Alice in gen9randombattle: not over yet – .*connection lost – the battle goes on, resumed under the same game number/m);
+    assert.match(r.out, /^Game 1 vs Alice in gen9randombattle: ShoggothBot won \(you won\) – .*\(resumed: it was already in progress; Claude stopped \(max_cost\); the harness's heuristic player finished it\)$/m);
+    assert.match(r.out, /^Served 1 game – ~\$1\.00 in all \(the number of games \(--games\) was reached\)\./m);
   });
 
   it('Ctrl-C during a battle: the agent is aborted, nothing is finished or left, exit 0 with the summary', async () => {

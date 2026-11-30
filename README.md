@@ -144,7 +144,7 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 | `--accept [USER]` | Accept the next challenge(s), only from USER if given. |
 | `--ladder` | Play ladder games. Implies `--allow-ladder`; on the official server it also prints a notice about bot identification. |
 | `--games N`, `--format F` | Number of battles (default 1), format id (default `gen9randombattle`). |
-| `--formats LIST` | Only play these formats: comma-separated format ids and/or `random` (any 1-vs-1, single-game format whose id contains "random": gen9randombattle, gen9randomdoublesbattle, gen8randombattle, …; not the 4-player Free-For-All and Multi formats or best-of "…boN" ones). Challenges in other formats or with custom rules are refused by the tools and the page guard; `--format` must be one of them. Default: any format. |
+| `--formats LIST` | Only play these formats: comma-separated format ids and/or `random` (any two-player, single-game format whose id contains "random": gen9randombattle, gen9randomdoublesbattle, gen8randombattle, …; not the 4-player Free-For-All and Multi formats or best-of "…boN" ones). Challenges in other formats or with custom rules are refused by the tools and the page guard; `--format` must be one of them. Default: any format. |
 | `--username U`, `--password P` | Account (default `$PS_USERNAME` / `$PS_PASSWORD`). Prefer the environment: arguments are visible in process lists. `$PS_PASSWORD` is used for `--username` too, unless `$PS_USERNAME` names a different account (a notice says so; for a password from `.env`, see [Configuration](#configuration)). |
 | `--model M`, `--effort E` | Model (default `claude-opus-5-5`), effort `low`/`medium`/`high`/`xhigh`/`max` (default `medium`). |
 | `--max-cost USD`, `--max-steps N` | Stop when the estimated spend reaches USD / after N API calls (default 400). |
@@ -224,8 +224,10 @@ at it by rewriting the client's `config.js` in the browser; nothing is changed o
 passphrase in a private message and challenge it to a Random Battle; Claude plays each battle it accepts,
 one at a time. While it waits only the harness runs: it reads private messages and challenges about once
 a second and makes **no API calls**. The bot is online only while the process runs.
-`--formats`, default `random`, means any 1-vs-1 Random Battle format: Free-For-All and Multi (4 players)
-and best-of series are not played. Only Random Battle formats can be named there: serve's browser has no
+`--formats`, default `random`, means any two-player Random Battle format, singles or doubles ([Gen 9]
+Random Battle, [Gen 9] Random Doubles Battle, older generations …): Free-For-All and Multi (4 players)
+and best-of series are not played, and neither are Showdown's "1v1" and "Challenge Cup" formats (they are
+not Random Battle formats). Only Random Battle formats can be named there: serve's browser has no
 teams, so the client could not accept a challenge in a format that needs one.
 
 ```bash
@@ -247,7 +249,8 @@ registered name ("Choose name" → the name, then its password; only registered 
 passphrase: to register one, choose a name, then Options (the gear) → "Register", free), click "Find a user",
 type the bot's name, click "Chat" and send the passphrase as a private message (the bot answers
 "Passphrase accepted – challenge me to a Random Battle within 60 minutes."), then click "Challenge", choose
-a 1-vs-1 Random Battle format (e.g. [Gen 9] Random Battle), leave "Best-of" unticked and click "Challenge".
+a two-player Random Battle format (e.g. [Gen 9] Random Battle or [Gen 9] Random Doubles Battle; not "[Gen 9]
+1v1" or "Challenge Cup 1v1"), leave "Best-of" unticked and click "Challenge".
 While the bot is in a battle, Showdown answers a challenge with "The user 'ShoggothBot' is not accepting
 challenges right now.": challenge it again when that battle is over. On a local test server (`--local`,
 `--server-port`), step 1 is: in a browser on the same machine, open `http://localhost:PORT/` (it opens the
@@ -280,7 +283,9 @@ names cannot be taken by others) or `--anyone`, but it cannot send replies (they
 * A passphrase: a user may play once they send the bot a private message whose text, trimmed, is exactly
   the passphrase (case-sensitive, compared in constant time). It lets them play for `--auth-minutes`
   (default 60) from their last correct passphrase; a battle that started in time is always played to its
-  end. Every PM of 12 or more characters on one line that is not the passphrase, from a user who is not
+  end. Authorizations (and lockouts) live only in the running process: when serve is restarted, everyone
+  has to send the passphrase again (a battle the restarted serve resumes is still played to its end).
+  Every PM of 12 or more characters on one line that is not the passphrase, from a user who is not
   authorized at the moment, counts as a wrong one, chat included; shorter chat or several lines do not
   count, and neither does anything a user who is authorized right now writes ("good luck, have fun!", "gg,
   that was fun"): they know the passphrase. After 5 wrong ones within 15 minutes, that user's
@@ -306,14 +311,15 @@ names cannot be taken by others) or `--anyone`, but it cannot send replies (they
 **What the harness does with a challenge**: it accepts it only from an authorized user (and one in `--from`),
 as a plain challenge (an invitation to join a battle that is already running – a player's `/addplayer` for
 the bot – is rejected with "I only accept challenges, not invitations to join a battle – challenge me to a
-Random Battle."), in an allowed format (`--formats`, default `random`: any 1-vs-1 Random Battle format; unknown formats,
+Random Battle."), in an allowed format (`--formats`, default `random`: any two-player Random Battle format; unknown formats,
 4-player formats (Free-For-All, Multi) and best-of formats are rejected, even when `--formats` names one,
 and so are custom rules such as a ticked "Best-of"), while no other battle runs. Otherwise it clicks Reject
 and answers once per user and reason every 10 minutes (never with `--quiet`): "To play me, first send me
 the passphrase in a private message, then challenge me to a Random Battle.", "Too many messages that were
 not the passphrase – I'm ignoring your private messages for 15 minutes. After that, send me the passphrase
-on its own.", "I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me
-again in one of those.", "Please untick "Best-of" and any other extra rules – I only play single games with
+on its own.", "I only play two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random
+Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of) – challenge me again in one of
+those.", "Please untick "Best-of" and any other extra rules – I only play single games with
 the standard rules. Challenge me again without them." or "I'm in a battle right now – challenge me again
 when it is over.". Users not in `--from` and wrong passphrases get no answer. These replies are fixed texts
 the harness types into the PM box, not model output; chat stays off for the model (unless `--allow-chat`).
@@ -332,9 +338,15 @@ battle (a passphrase too) is read and answered when the battle is over. When the
 while Claude's choice is in, the harness turns the battle timer on, so an opponent who left loses on time
 instead of keeping the bot in the battle. Claude plays one battle for at most `--max-game-minutes` (default
 60); the heuristic player then finishes it. If the connection drops during a battle, the harness reconnects
-and a fresh agent plays it to the end (up to 3 times per battle). A battle the bot is still a player in
-right after the client logged in (within 30 s: after a restart the server puts the name back into its
-battles) is played to the end first by a fresh agent, the same way; one still not over after that gets its
+and a fresh agent plays it to the end (up to 3 times per battle). That is still one game: its parts share
+the game number ("Game 1 … not over yet (… connection lost – the battle goes on …)", then "Game 1 …
+(resumed …)"), `--games` and `--max-cost` wait for it, and challenges are turned down as busy meanwhile;
+each part gets a fresh agent, so `--max-cost-per-game` and `--max-game-minutes` start over (`--max-cost`
+still counts every part). If the battle room of an accepted challenge does not open within 30 s (a slow
+server), the challenge's claim is kept: a battle against that challenger that starts within the next 5
+minutes is still played (and challenges are turned down as busy once it shows). A battle the bot is still
+a player in right after the client logged in (within 30 s: after a restart the server puts the name back
+into its battles) is played to the end first by a fresh agent, the same way; one still not over after that gets its
 timer turned on, and challenges are turned down as busy until it ends. Any other battle the name is a
 player in – one in a format that is not allowed, one that shows up later (another client of the name, or a
 player who seated the bot with `/addplayer`) – is never played and never forfeited: its timer is turned on
@@ -395,9 +407,9 @@ identifiable as a bot: the official client's interaction telemetry is left untou
 | `--username NAME` | The name to play under (default `$PS_USERNAME`; required). Its password comes from `$PS_PASSWORD`, as for `play`. |
 | `--passphrase-env VAR` | Read the passphrase from `$VAR` instead of `$SHOGGOTH_PASSPHRASE`. |
 | `--from USER[,USER…]`, `--anyone`, `--auth-minutes N` | Who may play (see above). |
-| `--formats LIST` | Allowed formats: Random Battle format ids (they contain `random`) and/or `random` (default `random`: any 1-vs-1 Random Battle format). Other formats (serve's browser has no teams), 4-player and best-of formats are refused (exit 2). |
-| `--games N` | Stop after N battles (default: no limit). |
-| `--max-cost-per-game USD`, `--max-cost USD` | The agent's cost cap per battle (default 5); stop once all games together cost USD (the battle in progress is finished first). |
+| `--formats LIST` | Allowed formats: Random Battle format ids (they contain `random`) and/or `random` (default `random`: any two-player Random Battle format). Other formats (serve's browser has no teams), 4-player and best-of formats are refused (exit 2). |
+| `--games N` | Stop after N battles (default: no limit). A battle taken up again after a lost connection counts once, and is finished first. |
+| `--max-cost-per-game USD`, `--max-cost USD` | The agent's cost cap per battle (default 5; each part of a battle taken up again after a lost connection gets its own); stop once all games together cost USD (the battle in progress is finished first). |
 | `--max-game-minutes N` | The longest Claude plays one battle (default 60); the heuristic player then finishes it. |
 | `--quiet` | Send no replies. |
 | `--model M`, `--effort E`, `--max-steps N`, `--no-browser-toolset`, `--show-thinking` | The agent, as for `play`. |
@@ -414,7 +426,12 @@ none with `--quiet`), and the name loses once its disconnection time runs out (3
 counted only while it owes a choice). `serve` started again with the same name before that plays the
 battle to the end (the server puts the name back into it). If the timer cannot be turned on, the server
 forfeits the battle after an hour offline. The summary lists such a game as `interrupted` and names the
-room as left unfinished. To keep a battle, stop between battles (for example with `--games`). A challenge
+room as left unfinished. To keep a battle, stop between battles (for example with `--games`). With
+`--local` the test server stops together with serve, so a battle in progress ends with it: the line posted
+is "Sorry – this test server stops together with me, so the battle ends here.", no timer is turned on, and
+the summary says the battle "ended with the local test server"; to try a restart, start the server
+separately (`shoggoth local-server PORT --autoconfirm`) and serve with `--server-port PORT`. A restart
+forgets every authorization: the players send the passphrase again. A challenge
 whose Accept is being clicked when the stop comes is not accepted; one accepted a moment before is
 reported as `interrupted` and handed over the same way.
 Exit codes: `0` stopped (a signal, `--games` or `--max-cost`); `1` fatal error (the browser cannot be

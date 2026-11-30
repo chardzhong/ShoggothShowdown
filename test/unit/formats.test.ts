@@ -76,7 +76,7 @@ describe('formatAllowed / formatRefusal', () => {
     assert.equal(formatRefusal(DEFAULT_POLICY, 'gen9ou', 'challenge'), undefined);
   });
 
-  it('"random" means any 1-vs-1, single-game format whose id contains "random"', () => {
+  it('"random" means any two-player, single-game format whose id contains "random"', () => {
     for (const f of ['gen9randombattle', 'gen9randomdoublesbattle', 'gen8randombattle', 'gen9babyrandombattle', '[Gen 9] Random Battle', 'Random Battle', 'GEN9RANDOMBATTLE']) {
       assert.equal(formatAllowed(RANDOM, f), true, f);
     }
@@ -88,7 +88,7 @@ describe('formatAllowed / formatRefusal', () => {
     assert.equal(formatAllowed({ allowedFormats: ['gen9multirandombattle'] }, 'gen9multirandombattle'), true, 'named explicitly (play/mcp): allowed');
   });
 
-  it('F2: the "random" token covers exactly the 1-vs-1, single-game random formats of the installed server', () => {
+  it('F2: the "random" token covers exactly the two-player, single-game random formats of the installed server', () => {
     const req = createRequire(import.meta.url);
     const { Dex } = req(path.join(psRoot(), 'dist', 'sim', 'dex.js')) as { Dex: { formats: { all(): Array<{ id: string; gameType: string; ruleset?: string[] }> } } };
     let checked = 0;
@@ -119,7 +119,7 @@ describe('formatAllowed / formatRefusal', () => {
 
   it('the refusal says which formats are allowed and what to do instead', () => {
     const acc = formatRefusal(RANDOM, 'gen9ou', 'accept challenges')!;
-    assert.match(acc, /only allows these formats: any 1-vs-1 Random Battle format \(format ids containing "random", e\.g\. gen9randombattle; not Free-For-All, Multi or best-of "boN" formats\)/);
+    assert.match(acc, /only allows these formats: any two-player Random Battle format \(format ids containing "random", e\.g\. gen9randombattle or gen9randomdoublesbattle; not Free-For-All, Multi or best-of "boN" formats\)/);
     assert.match(acc, /"gen9ou" is not one of them\. Reject that challenge instead \(its Reject button, or reject_challenge\)\./);
     assert.match(formatRefusal(OU, 'gen9randombattle', 'challenge')!, /only allows these formats: gen9ou\. You may only challenge in them\. "gen9randombattle" is not one of them\. Challenge in one of those formats instead/);
     assert.match(formatRefusal(RANDOM, 'gen9randombattle@@@Best of = 3', 'challenge')!, /has custom rules \(after "@@@"\), which are not allowed/);
@@ -127,7 +127,7 @@ describe('formatAllowed / formatRefusal', () => {
     assert.match(formatRefusal(RANDOM, 'gen9ou', 'search the ladder')!, /Choose one of those formats first/);
     assert.equal(
       describeAllowedFormats(['random', 'gen9ou', 'GEN9OU']),
-      'any 1-vs-1 Random Battle format (format ids containing "random", e.g. gen9randombattle; not Free-For-All, Multi or best-of "boN" formats), gen9ou',
+      'any two-player Random Battle format (format ids containing "random", e.g. gen9randombattle or gen9randomdoublesbattle; not Free-For-All, Multi or best-of "boN" formats), gen9ou',
     );
   });
 });
@@ -135,7 +135,7 @@ describe('formatAllowed / formatRefusal', () => {
 describe('chat commands under a format restriction', () => {
   it('/challenge USER, FORMAT (and its aliases, wrapped too) is checked; "/challenge USER" only opens the draft form', () => {
     for (const t of ['/challenge Friend, gen9ou', '/chal Friend, gen9ou', '/chall friend,gen9ou', '/msgroom lobby, /challenge Friend, gen9ou', '/challenge Friend, gen9randombattle@@@Best of = 3']) {
-      assert.match(chatTextRefusal(RANDOM, t) ?? '', /only allows these formats: any 1-vs-1 Random Battle format/, t);
+      assert.match(chatTextRefusal(RANDOM, t) ?? '', /only allows these formats: any two-player Random Battle format/, t);
     }
     for (const t of ['/challenge Friend, gen9randombattle', '/challenge Friend, [Gen 9] Random Battle', '/challenge Friend', '/chal Friend']) {
       assert.equal(chatTextRefusal(RANDOM, t), undefined, t);
@@ -318,7 +318,7 @@ describe('tools refuse before touching the page', () => {
     const ctx = createToolContext({ site: fakeSite(), policy: { allowedFormats: ['random'] } });
     const none = await run(ctx, 'challenge', { user: 'Friend' });
     assert.equal(none.isError, true);
-    assert.match(none.text, /only allows these formats: any 1-vs-1 Random Battle format.*Pass format \(e\.g\. "gen9randombattle"\)/);
+    assert.match(none.text, /only allows these formats: any two-player Random Battle format.*Pass format \(e\.g\. "gen9randombattle"\)/);
     const ou = await run(ctx, 'challenge', { user: 'Friend', format: 'gen9ou' });
     assert.match(ou.text, /"gen9ou" is not one of them\. Challenge in one of those formats instead/);
     const ok = await run(ctx, 'challenge', { user: 'Friend', format: 'gen9randombattle' });
@@ -340,11 +340,11 @@ describe('tools refuse before touching the page', () => {
 describe('prompts, MCP text and the CLI', () => {
   it('the goal message and the MCP instructions state the allowed formats', () => {
     const g = goalMessage({ goal: 'x', allowLadder: false, allowChat: false, allowedFormats: ['random'] });
-    assert.match(g, /Only play these formats: any 1-vs-1 Random Battle format \(format ids containing "random", e\.g\. gen9randombattle; not Free-For-All, Multi or best-of "boN" formats\)\. Reject challenges in other formats/);
+    assert.match(g, /Only play these formats: any two-player Random Battle format \(format ids containing "random", e\.g\. gen9randombattle or gen9randomdoublesbattle; not Free-For-All, Multi or best-of "boN" formats\)\. Reject challenges in other formats/);
     assert.doesNotMatch(goalMessage({ goal: 'x', allowLadder: false, allowChat: false }), /Only play these formats/);
-    assert.match(describePolicy({ ...DEFAULT_POLICY, allowedFormats: ['gen9ou', 'random'] }), /formats restricted to gen9ou, any 1-vs-1 Random Battle format .*\(no custom rules\)/);
+    assert.match(describePolicy({ ...DEFAULT_POLICY, allowedFormats: ['gen9ou', 'random'] }), /formats restricted to gen9ou, any two-player Random Battle format .*\(no custom rules\)/);
     assert.match(describePolicy(DEFAULT_POLICY), /any format/);
-    assert.match(mcpInstructions({ ...DEFAULT_POLICY, allowedFormats: ['random'] }), /- Only play these formats: any 1-vs-1 Random Battle format.*challenge, accept_challenge and find_battle refuse them/);
+    assert.match(mcpInstructions({ ...DEFAULT_POLICY, allowedFormats: ['random'] }), /- Only play these formats: any two-player Random Battle format.*challenge, accept_challenge and find_battle refuse them/);
     assert.doesNotMatch(mcpInstructions(DEFAULT_POLICY), /Only play these formats/);
   });
 

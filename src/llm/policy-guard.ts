@@ -102,7 +102,7 @@ export function opponentRefusal(policy: ToolPolicy, user: string, verb: string):
 // ---------------------------------------------------------------------------
 
 /**
- * The allowedFormats token that stands for every 1-vs-1, single-game random-battle format (format ids
+ * The allowedFormats token that stands for every two-player, single-game random-battle format (format ids
  * containing "random", see isOneVsOneRandomFormat).
  */
 export const RANDOM_FORMATS_TOKEN = 'random';
@@ -114,7 +114,7 @@ export const RANDOM_FORMATS_TOKEN = 'random';
  */
 export const NOT_ONE_VS_ONE_FORMAT = /freeforall|multi|bo\d+$/;
 
-/** Whether a format id is a 1-vs-1, single-game random-battle format (contains "random", not NOT_ONE_VS_ONE_FORMAT). */
+/** Whether a format id is a two-player, single-game random-battle format (contains "random", not NOT_ONE_VS_ONE_FORMAT). */
 export function isOneVsOneRandomFormat(id: string): boolean {
   return id.includes('random') && !NOT_ONE_VS_ONE_FORMAT.test(id);
 }
@@ -130,7 +130,7 @@ function formatIds(format: string): string[] {
  * Whether `format` (a format id or shown name, e.g. "gen9randombattle" or "[Gen 9] Random Battle") may be
  * played under the policy's allowedFormats: always without a restriction; with one, the format must be
  * named there (compared by toID; the client reads an id without a generation as gen 9) or be a
- * 1-vs-1, single-game random-battle format (id containing "random"; not Free-For-All, Multi or a built-in
+ * two-player, single-game random-battle format (id containing "random"; not Free-For-All, Multi or a built-in
  * best-of "…boN", see isOneVsOneRandomFormat) when the list has the token "random". A format with
  * custom rules ("FORMAT@@@rules") and an empty or unreadable format are never allowed under a restriction.
  */
@@ -150,7 +150,8 @@ export function formatAllowed(policy: Pick<ToolPolicy, 'allowedFormats'>, format
 }
 
 /** What the "random" token allows, in words. */
-export const RANDOM_FORMATS_WORDS = 'any 1-vs-1 Random Battle format (format ids containing "random", e.g. gen9randombattle; not Free-For-All, Multi or best-of "boN" formats)';
+export const RANDOM_FORMATS_WORDS =
+  'any two-player Random Battle format (format ids containing "random", e.g. gen9randombattle or gen9randomdoublesbattle; not Free-For-All, Multi or best-of "boN" formats)';
 
 /** The allowed formats in words (RANDOM_FORMATS_WORDS for "random", "gen9ou"). */
 export function describeAllowedFormats(allowed: readonly string[]): string {

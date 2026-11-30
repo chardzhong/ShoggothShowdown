@@ -8,9 +8,10 @@
  * one serve cannot play: 4-player, best-of, custom rules), or because a battle is already running. An
  * accepted battle is played by a fresh Claude agent (`ServeDeps.playGame`, built by the CLI); then the
  * room is left and the loop waits again. A battle the bot is still a player in that this run has a claim
- * to (one it accepted whose connection was lost, or one the server put the name back into right after a
- * login: a restart) is played to the end first, the same way; any other battle of the name (another
- * client of it, a player's /addplayer) is never played or forfeited, only timed out. While a battle runs,
+ * to (one it accepted whose connection was lost – still the same game, which --games and --max-cost wait
+ * for –, or one the server put the name back into right after a login: a restart) is played to the end
+ * first, the same way; any other battle of the name (another client of it, a player's /addplayer) is never
+ * played or forfeited, only timed out. While a battle runs,
  * Showdown's own "Block Challenges" option turns new challenges down, and the battle timer is turned on
  * when the opponent stops moving; battle rooms the bot only watches are closed before challenges are
  * allowed again. While idle it keeps the client healthy: it reopens a dead browser, reconnects a lost
@@ -122,6 +123,16 @@ export const API_FAILURE_GAMES = 3;
 export const REJOIN_GRACE_MS = 30_000;
 /** How often one served battle is taken up again after the connection was lost while it ran. */
 export const MAX_RESUMES_PER_BATTLE = 3;
+/**
+ * How long a battle whose connection was lost while it ran keeps --games and --max-cost from stopping serve
+ * (it is taken up again once the client is back online; after this long it no longer waits for that).
+ */
+export const RESUME_WAIT_MS = 10 * 60_000;
+/**
+ * An accepted challenge whose battle room did not show within the wait (`battleStartMs`): a battle against
+ * that challenger that shows up within this long afterwards is still the accepted one, and it is played.
+ */
+export const LATE_ACCEPT_MS = 5 * 60_000;
 /** Reads of a battle that just started, 250 ms apart, until its opponent's name is shown (else it is not played). */
 const OPPONENT_READS = 60;
 /** How the site layer says that the client lost its connection (disconnectedMessage), e.g. in the heuristic finish's error. */
@@ -129,6 +140,8 @@ const DISCONNECTED_ERROR = /the client is disconnected from the game server/;
 /** The one line the harness posts in a battle it has to leave unfinished when it is stopped (fixed text, never model output). */
 export const STOPPED_BATTLE_TEXT =
   "Sorry – I'm being stopped and cannot finish this battle now. The battle timer is on: if I'm not back within a few minutes, you win on time.";
+/** The same, when the game server is a local test server that stops together with serve (`serve --local`): the battle ends with it. */
+export const SERVER_STOPPED_BATTLE_TEXT = 'Sorry – this test server stops together with me, so the battle ends here.';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -227,6 +240,7 @@ export type PassphraseVerdict =
 /**
  * Per-user authorizations from correct passphrases, the per-user lockout after repeated wrong ones,
  * and a budget shared by all users (wrong ones from many names pause every comparison for a while).
+ * In memory only: a restarted serve has forgotten them all (players send the passphrase again).
  */
 export class PassphraseGate {
   private readonly authorized = new Map<string, number>();
@@ -442,9 +456,14 @@ export function formatPhrase(formats: readonly string[]): string {
   return ids.map((id) => (id === RANDOM_FORMATS_TOKEN ? 'a Random Battle' : `a ${id} battle`)).join(' or ');
 }
 
-const RANDOM_IN_WORDS = '1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of)';
+/**
+ * (Not "1v1": Showdown's own "1v1" formats – "[Gen 9] 1v1", "[Gen 9] Challenge Cup 1v1" – are a different
+ * thing, and none of them is a Random Battle format serve plays.)
+ */
+const RANDOM_IN_WORDS =
+  'two-player Random Battle formats such as [Gen 9] Random Battle or [Gen 9] Random Doubles Battle (not 1v1, Challenge Cup, Free-For-All, Multi or Best-of)';
 
-/** "1-vs-1 Random Battle formats (…)", "these formats: gen9ou, 1-vs-1 Random Battle formats (…)". */
+/** "two-player Random Battle formats such as … (…)", "these formats: gen9ou, two-player Random Battle formats …". */
 function formatsInWords(formats: readonly string[]): string {
   const ids = [...new Set(formats.map((f) => toID(f)).filter(Boolean))];
   if (ids.length === 1 && ids[0] === RANDOM_FORMATS_TOKEN) return RANDOM_IN_WORDS;
@@ -687,7 +706,7 @@ export function createServeClient(o: ServeClientOptions): ServeClient {
 
 /** A battle the loop accepted (or found still in progress), handed to ServeDeps.playGame. */
 export interface GameStart {
-  /** 1-based number of the game in this serve run. */
+  /** 1-based number of the game (battle) in this serve run: a battle taken up again after a lost connection keeps its number. */
   game: number;
   roomId: string;
   /** The challenger. */
@@ -716,7 +735,10 @@ export interface GameOutcome {
   fatal?: string;
 }
 
-/** One served game in the summary. */
+/**
+ * One served game (or one part of it) in the summary. `game` numbers the battles: a battle taken up again
+ * after the connection was lost while it ran keeps its number (one record per part, each with its cost).
+ */
 export interface GameRecord extends GameOutcome {
   game: number;
   roomId: string;
@@ -724,10 +746,14 @@ export interface GameRecord extends GameOutcome {
   format: string;
   /** It was already in progress when the loop found it. */
   resumed?: boolean;
+  /** The connection was lost while it ran, before the battle was over: it is taken up again (resumed) once the client is back online. */
+  continued?: boolean;
   /** serve stopped while it was still running: it was never forfeited, and its timer was turned on (see timerOff). */
   leftUnfinished?: boolean;
   /** It was left unfinished, and its battle timer could not be turned on. */
   timerOff?: boolean;
+  /** It was left unfinished, and the game server stopped together with serve (`serve --local`): the battle ended with it. */
+  serverStopped?: boolean;
 }
 
 export type ServeStopReason = 'signal' | 'games' | 'max-cost' | 'fatal';
@@ -785,6 +811,11 @@ export interface ServeDeps {
    * as unregistered). Unset: no check (a local test server has no accounts).
    */
   senderRegistered?(user: string): Promise<boolean>;
+  /**
+   * The game server stops together with serve (`serve --local` started it): a battle still running at the stop
+   * ends with the server, so the hand-off turns no timer on and posts SERVER_STOPPED_BATTLE_TEXT instead.
+   */
+  serverStopsWithServe?: boolean;
   /** Called once the client is open and logged in. */
   onOnline?(): void;
 }
@@ -818,9 +849,26 @@ function errorText(err: unknown): string {
   return raw.split('\n')[0]!.replace(/\x1b\[[0-9;]*m/g, '').trim() || raw;
 }
 
-/** The site layer's advice for the model ("reconnect again", "take a fresh observation" …), which serve's operator log leaves out. */
-const MODEL_HINTS =
-  /\s*(?:The server may be down or restarting: wait a little, then reconnect again\.|Nothing you do in the client reaches the server until then\.|Take a fresh observation[^.]*\.|Challenge someone, accept a challenge or search for a battle first, then wait again\.)/g;
+/**
+ * The site layer's advice for the model ("reconnect again", "take a fresh observation", what to click in the
+ * disconnected popup …), which serve's operator log leaves out: serve reconnects by itself.
+ */
+const MODEL_HINTS = new RegExp(
+  '\\s*(?:' +
+    [
+      'The server may be down or restarting: wait a little, then reconnect again\\.',
+      'Nothing you do in the client reaches the server until then\\.',
+      // disconnectedMessage (site/actions.ts)
+      'Click the popup\'s "(?:Reconnect|Retry)" button \\(ref [^)]*\\), or reload the page, then take a fresh observation\\.',
+      'Reload the page to reconnect, then take a fresh observation\\.',
+      'Do not press Escape or "Work offline" – that removes the only reconnect prompt\\.',
+      'In a battle with the timer on you have only about a minute to come back before you lose\\.',
+      'Take a fresh observation[^.]*\\.',
+      'Challenge someone, accept a challenge or search for a battle first, then wait again\\.',
+    ].join('|') +
+    ')',
+  'gi',
+);
 
 /** errorText for the operator: without the hints meant for the model. */
 export function operatorText(err: unknown): string {
@@ -828,25 +876,67 @@ export function operatorText(err: unknown): string {
   return t.replace(MODEL_HINTS, '').trim() || t;
 }
 
+/** `text` on one line, cut at the last sentence end (else word boundary) at or before `max` characters, with "…". */
+function clip(text: string, max: number): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (t.length <= max) return t;
+  const head = t.slice(0, max);
+  const sentence = head.search(/[.!?]\s[^.!?]*$/);
+  if (sentence >= max / 2) return `${head.slice(0, sentence + 1)} …`;
+  const space = head.lastIndexOf(' ');
+  return `${(space >= max / 2 ? head.slice(0, space) : head).replace(/[\s,;:–-]+$/, '')}…`;
+}
+
 /** "Game 2 vs USER in gen9randombattle: USER won (you lost) – ~$1.84, 63 API calls". */
 export function renderGameLine(g: GameRecord): string {
-  const result = g.result ?? (g.stopReason === 'aborted' ? 'interrupted' : 'no result');
+  const result = g.result ?? (g.stopReason === 'aborted' ? 'interrupted' : g.continued ? 'not over yet' : 'no result');
   const notes: string[] = [];
-  const error = g.error ? g.error.replace(/\s+/g, ' ').slice(0, 160) : '';
+  const error = g.error ? clip(g.error, 160) : '';
   if (g.resumed) notes.push('resumed: it was already in progress');
   if (g.harnessFinished) notes.push(`Claude stopped (${g.stopReason}${error ? `: ${error}` : ''}); the harness's heuristic player finished it`);
   else if (error) notes.push(`Claude stopped: ${error}`);
+  // (unless serve stopped before that: then the note below says what became of it)
+  if (g.continued && !g.leftUnfinished) notes.push('connection lost – the battle goes on, resumed under the same game number, once the client is back online');
   if (g.leftUnfinished) {
     notes.push(
-      g.timerOff
-        ? `${g.roomId} left unfinished, never forfeited; its battle timer is off (the server forfeits it after an hour offline)`
-        : `${g.roomId} left unfinished: its battle timer is on, never forfeited, but normally lost on time`,
+      g.serverStopped
+        ? `${g.roomId} ended with the local test server (serve --local stops it)`
+        : g.timerOff
+          ? `${g.roomId} left unfinished, never forfeited; its battle timer is off (the server forfeits it after an hour offline)`
+          : `${g.roomId} left unfinished: its battle timer is on, never forfeited, but normally lost on time`,
     );
   }
   return (
     `Game ${g.game} vs ${g.opponent} in ${g.format}: ${result} – ~$${g.costUsd.toFixed(2)}, ${g.steps} API call${g.steps === 1 ? '' : 's'}` +
     `${notes.length ? ` (${notes.join('; ')})` : ''}`
   );
+}
+
+/** The number of battles among the records (the parts of a battle taken up again share its game number). */
+export function battleCount(games: readonly Pick<GameRecord, 'game'>[]): number {
+  return new Set(games.map((g) => g.game)).size;
+}
+
+/**
+ * The other player's name in a battle `username` plays: the side whose name is not the bot's. Until the bot's
+ * first request the client draws p1 on the near side and p2 on the far side (an accepted challenge seats the
+ * bot as p2, so it is then the far side); after it, the bot is the near side. Undefined while that cannot be
+ * told: a name not shown yet (the bot's own name on the far side, the near one still missing), or both sides
+ * shown and neither (or each) is the bot. A view without the near side (`you` unset) names the far side.
+ */
+export function otherPlayer(view: { you?: { player?: string }; opponent?: { player?: string } } | undefined, username: string): string | undefined {
+  const me = toID(username);
+  const far = view?.opponent?.player?.trim() ?? '';
+  const near = view?.you?.player?.trim() ?? '';
+  const farIsMe = !!far && toID(far) === me;
+  const nearIsMe = !!near && toID(near) === me;
+  if (far && near) {
+    if (nearIsMe && !farIsMe) return far;
+    if (farIsMe && !nearIsMe) return near;
+    return undefined;
+  }
+  // only one name shown: the far one, unless it is the bot itself (before its first request; the near one is still missing)
+  return far && !farIsMe ? far : undefined;
 }
 
 /** The summary printed when serve stops. */
@@ -859,7 +949,9 @@ export function renderServeSummary(r: ServeResult): string {
         : r.stopReason === 'fatal'
           ? `stopped by a fatal error: ${r.error ?? 'unknown'}`
           : 'stopped';
-  const lines = [`Served ${r.games.length} game${r.games.length === 1 ? '' : 's'} – ~$${r.totalCostUsd.toFixed(2)} in all (${why}).`];
+  // a battle taken up again after a lost connection is one game, in several parts
+  const n = battleCount(r.games);
+  const lines = [`Served ${n} game${n === 1 ? '' : 's'} – ~$${r.totalCostUsd.toFixed(2)} in all (${why}).`];
   for (const g of r.games) lines.push(`  ${renderGameLine(g)}`);
   return lines.join('\n');
 }
@@ -915,6 +1007,27 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
   };
   /** How often each served battle was taken up again after the connection was lost while it ran. */
   const resumes = new Map<string, number>();
+  /**
+   * Served battles whose connection was lost while they ran, waiting to be taken up again (room → since when):
+   * meanwhile --games and --max-cost do not stop serve (the battle in progress is finished first), and new
+   * challenges are turned down as busy. Dropped once the battle is taken up again, has ended, is no longer
+   * open, was given up, or after RESUME_WAIT_MS.
+   */
+  const pendingResume = new Map<string, number>();
+  /**
+   * Accepted challenges whose battle room did not show within the wait: a new battle (not in `before`) against
+   * that challenger within LATE_ACCEPT_MS is still the accepted one (`user`: the challenger's id).
+   */
+  const lateAccepts: Array<{ user: string; format: string; before: Set<string>; at: number }> = [];
+  /** Rooms taken as the battle of such an accept, until it is played. */
+  const lateRooms = new Map<string, (typeof lateAccepts)[number]>();
+  /** A room that may be the battle of an accept whose room showed late (it is new since that accept). */
+  const lateClaim = (room: string) => lateAccepts.some((e) => !e.before.has(room));
+  /** Forget the claims that ran out. */
+  const expireClaims = () => {
+    for (const [room, since] of [...pendingResume]) if (now() - since >= RESUME_WAIT_MS) pendingResume.delete(room);
+    for (let i = lateAccepts.length - 1; i >= 0; i--) if (now() - lateAccepts[i]!.at >= LATE_ACCEPT_MS) lateAccepts.splice(i, 1);
+  };
   /** Users whose draft / sent challenge could not be dismissed (logged once, until it works). */
   const outgoingFailed = new Set<string>();
   /** Battle rooms in progress that the loop does not play (logged once). */
@@ -1124,12 +1237,16 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
           queued.push([m.userid, 'locked']);
           break;
         case 'paused-now':
-          // (this wrong one may have locked its sender out as well)
           lockLogged.delete(m.userid);
           log(
             `Warning: ${GLOBAL_LOCKOUT_ATTEMPTS} wrong passphrases from all users within ${LOCKOUT_WINDOW_MS / 60_000} minutes – someone may be guessing it: ` +
               `no passphrase is checked for ${GLOBAL_LOCKOUT_MS / 60_000} minutes (users already authorized can still play). Consider a longer passphrase.`,
           );
+          // this wrong one may have locked its sender out as well: they are told so, as with 'locked-now'
+          if (gate.lockedUntil(m.userid, now()) !== undefined) {
+            log(`${who} sent a PM that is not the passphrase – ${LOCKOUT_ATTEMPTS} wrong ones within ${LOCKOUT_WINDOW_MS / 60_000} minutes: ignoring their PMs for ${LOCKOUT_MS / 60_000} minutes.`);
+            queued.push([m.userid, 'locked']);
+          }
           break;
         case 'accepted': {
           lockLogged.delete(m.userid);
@@ -1231,25 +1348,56 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
    * again in the next round). Looked for after every reopen, reconnect or login, else every LEFTOVER_CHECK_MS.
    */
   const findLeftover = async (): Promise<Omit<GameStart, 'game' | 'site'> | undefined> => {
-    const due = leftoverDue;
+    expireClaims();
+    // a battle waiting to be taken up again, or an accept whose room showed late: looked for every round
+    const due = leftoverDue || pendingResume.size > 0 || lateAccepts.length > 0;
     if (!due && now() - lastLeftoverCheck < LEFTOVER_CHECK_MS) return undefined;
     leftoverDue = false;
     // right after a login the server may still be putting the name back into its battles: look again in 5 s
     lastLeftoverCheck = due ? now() - LEFTOVER_CHECK_MS + 5_000 : now();
-    for (const room of await client.openBattles()) {
+    const open = await client.openBattles();
+    // one waiting to be taken up again that is no longer open (once the server had time to put the name back) has ended
+    for (const room of [...pendingResume.keys()]) if (!open.includes(room) && now() >= rejoinUntil) pendingResume.delete(room);
+    for (const room of open) {
       const obs = await client.battle(room).catch(() => undefined);
-      if (!obs || obs.ended || obs.controls.state === 'spectating') continue;
+      if (!obs) continue;
+      if (obs.ended) {
+        pendingResume.delete(room);
+        continue;
+      }
+      if (obs.controls.state === 'spectating') {
+        // before the bot's first request in it (right after a reconnect, or a battle that just started): again next round
+        if (pendingResume.has(room) || lateClaim(room)) leftoverDue = true;
+        continue;
+      }
       if (givenUp.has(room)) {
         // played once already (or not this run's), not over: it must end on the timer
+        pendingResume.delete(room);
         if (!obs.timer.on) await turnTimerOn(room);
         continue;
       }
-      const opponent = obs.opponent?.player?.trim() || 'the opponent';
+      const named = otherPlayer(obs, config.username);
+      const opponent = named || 'the opponent';
+      /** The accept whose room showed late that this battle belongs to (it is then a new battle, not a resumed one). */
+      let late = lateRooms.get(room);
       if (!adoptable.has(room)) {
         if (now() < rejoinUntil) {
           // the server put the name back into it when this client logged in: a battle of an earlier run
           adoptable.add(room);
-        } else {
+        } else if (lateClaim(room)) {
+          // new since an accept whose room did not show in time: it is that battle if it is against that challenger
+          if (!named) {
+            leftoverDue = true;
+            continue;
+          }
+          const i = lateAccepts.findIndex((e) => !e.before.has(room) && e.user === toID(named));
+          if (i >= 0) {
+            late = lateAccepts.splice(i, 1)[0]!;
+            lateRooms.set(room, late);
+            adoptable.add(room);
+          }
+        }
+        if (!adoptable.has(room)) {
           givenUp.add(room);
           const on = await turnTimerOn(room);
           if (!foreignLogged.has(room)) {
@@ -1262,16 +1410,29 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
           continue;
         }
       }
-      const format = await verifyStarted(room, opponent, formatFromRoomId(room) ?? obs.format ?? '', { leftover: true });
-      if (!format) continue;
+      // the battle of an accept is checked like one that started at once (a format that is not allowed is forfeited)
+      const format = late
+        ? await verifyStarted(room, opponent, late.format)
+        : await verifyStarted(room, opponent, formatFromRoomId(room) ?? obs.format ?? '', { leftover: true });
+      if (!format) {
+        pendingResume.delete(room);
+        lateRooms.delete(room);
+        continue;
+      }
       if (uncleared.size) {
         // like an accepted challenge, it waits while a PM window still shows the passphrase (the clear is retried every round)
         leftoverDue = true;
         if (!holdLogged) {
           holdLogged = true;
-          log(`Not resuming ${room} yet: the passphrase is still shown in the PM window with ${[...uncleared].join(', ')}, and no battle starts until it is cleared.`);
+          log(`Not ${late ? 'starting' : 'resuming'} ${room} yet: the passphrase is still shown in the PM window with ${[...uncleared].join(', ')}, and no battle starts until it is cleared.`);
         }
         return undefined;
+      }
+      pendingResume.delete(room);
+      lateRooms.delete(room);
+      if (late) {
+        log(`${room} vs ${opponent} is the battle of the challenge accepted earlier (its room opened late): playing it.`);
+        return { roomId: room, opponent, format };
       }
       log(`${room} vs ${opponent} is still in progress (left over from an earlier run or game): playing it to the end before taking new challenges.`);
       return { roomId: room, opponent, format, resumed: true };
@@ -1309,11 +1470,20 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     const shown = new Set(received.map(challengeKey));
     for (const key of [...acceptFailures.keys()]) if (!shown.has(key)) acceptFailures.delete(key);
     if (!received.length) return undefined;
-    // a battle still running in an open room (one the loop is not playing) keeps it busy
-    let busy = false;
+    // a battle still running in an open room (one the loop is not playing) keeps it busy, and so does a served battle
+    // whose connection was lost while it ran, until it is taken up again
+    let busy = pendingResume.size > 0;
     for (const room of await client.openBattles()) {
       const obs = await client.battle(room).catch(() => undefined);
-      if (!obs || obs.ended || obs.controls.state === 'spectating') continue;
+      if (!obs || obs.ended) continue;
+      if (obs.controls.state === 'spectating') {
+        // before the bot's first request: the battle of an accept whose room opened late (or one to resume) is played next
+        if (lateClaim(room) || pendingResume.has(room)) {
+          busy = true;
+          leftoverDue = true;
+        }
+        continue;
+      }
       busy = true;
       // one the loop has not played yet is played in the next round
       if (!givenUp.has(room)) leftoverDue = true;
@@ -1399,7 +1569,13 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
       roomId = await client.waitForBattle(before, startMs, signal);
     } catch {
       if (!signal.aborted) {
-        log(`Accepted ${c.user}'s challenge, but no battle room opened within ${Math.round(startMs / 1000)} s (the challenger may have cancelled it); waiting for challenges again.`);
+        // the room may still open (the server is slow, or it shows the battle before the bot's first request): its claim is kept
+        lateAccepts.push({ user: toID(c.user), format: challengeFormatOf(c), before: new Set(before), at: now() });
+        leftoverDue = true;
+        log(
+          `Accepted ${c.user}'s challenge, but no battle room opened within ${Math.round(startMs / 1000)} s yet (the challenger may have cancelled it); ` +
+            `if its battle still starts within ${LATE_ACCEPT_MS / 60_000} minutes, it is played. Waiting for challenges again.`,
+        );
         return undefined;
       }
       // stopped right after the click: the battle may have started anyway, so find its room (it is reported and handed off)
@@ -1451,11 +1627,14 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     return { roomId, opponent, format };
   };
 
-  /** The opponent's name in a battle that just started, once the room shows it (bounded; undefined when it never does). */
+  /**
+   * The opponent's name in a battle that just started, once the room shows it (bounded; undefined when it never
+   * does): the side that is not the bot (before the bot's first request the bot is the far side, see otherPlayer).
+   */
   const startedOpponent = async (roomId: string): Promise<string | undefined> => {
     for (let i = 0; i < OPPONENT_READS && !signal.aborted; i++) {
       const obs = await client.battle(roomId).catch(() => undefined);
-      const name = obs?.opponent?.player?.trim();
+      const name = otherPlayer(obs, config.username);
       if (name) return name;
       await abortableSleep(250, signal);
     }
@@ -1530,8 +1709,11 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     }
   };
 
+  /** The game number of a battle: a battle taken up again keeps the number it had (one game in several parts). */
+  const gameNumber = (roomId: string) => games.find((g) => g.roomId === roomId)?.game ?? battleCount(games) + 1;
+
   const playOne = async (start: Omit<GameStart, 'game' | 'site'>) => {
-    const n = games.length + 1;
+    const n = gameNumber(start.roomId);
     const url = deps.roomUrl?.(start.roomId);
     log(`Game ${n}: ${start.roomId} vs ${start.opponent} (${start.format}) ${start.resumed ? 'resumed' : 'started'}${url ? ` – watch: ${url}` : ''}.`);
     // while it runs, Showdown itself turns new challenges down ("The user '…' is not accepting challenges right now.");
@@ -1548,7 +1730,7 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     try {
       outcome = await deps.playGame({ ...start, game: n, site: client.site });
     } catch (err) {
-      outcome = { costUsd: 0, steps: 0, stopReason: signal.aborted ? 'aborted' : 'error', error: errorText(err) };
+      outcome = { costUsd: 0, steps: 0, stopReason: signal.aborted ? 'aborted' : 'error', error: operatorText(err) };
     } finally {
       stopWatch.abort();
       await watching;
@@ -1556,7 +1738,8 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     const record: GameRecord = { game: n, roomId: start.roomId, opponent: start.opponent, format: start.format, ...(start.resumed ? { resumed: true } : {}), ...outcome };
     games.push(record);
     spent += outcome.costUsd;
-    (deps.result ?? log)(renderGameLine(record));
+    /** The game line (once it is known whether the battle goes on after a lost connection). */
+    const report = () => (deps.result ?? log)(renderGameLine(record));
     // an API error every game would hit (a revoked key, no credit, an unknown model): stop rather than let the heuristic
     // player play every challenger; several games in a row without a single API request count as such, too
     apiFailures = outcome.stopReason === 'error' && outcome.steps === 0 && /^Anthropic API/.test(outcome.error ?? '') ? apiFailures + 1 : 0;
@@ -1568,6 +1751,7 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     // stopped: the hand-off below turns the timer on if the battle is still running (it is never left: that would forfeit it);
     // a fatal cause found in this game is still the reason serve stops (exit 1)
     if (signal.aborted) {
+      report();
       if (fatal) throw fatalError(fatal);
       return;
     }
@@ -1586,7 +1770,10 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
         if (obs.ended) await client.leaveBattle(start.roomId);
         else if (resumed < MAX_RESUMES_PER_BATTLE && (await offline())) {
           // nobody could play it while the client was offline: once the next round has reconnected, it is taken up again
+          // (as the same game; --games and --max-cost wait for it, and challenges are turned down as busy meanwhile)
           resumes.set(start.roomId, resumed + 1);
+          pendingResume.set(start.roomId, now());
+          record.continued = true;
           leftoverDue = true;
           log(`${start.roomId} is not over yet, but the client lost its connection: it is played to the end once the client is back online.`);
         } else {
@@ -1601,13 +1788,14 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
     } catch (err) {
       log(`Could not leave ${start.roomId}: ${operatorText(err)}`);
     }
+    report();
     await client.dismissCancelled().catch(() => {});
     if (fatal) throw fatalError(fatal);
   };
 
   /** A battle that started just as serve was stopped: reported as interrupted, never played (the hand-off turns its timer on). */
   const recordInterrupted = (start: Omit<GameStart, 'game' | 'site'>) => {
-    const record: GameRecord = { game: games.length + 1, roomId: start.roomId, opponent: start.opponent, format: start.format, costUsd: 0, steps: 0, stopReason: 'aborted' };
+    const record: GameRecord = { game: gameNumber(start.roomId), roomId: start.roomId, opponent: start.opponent, format: start.format, costUsd: 0, steps: 0, stopReason: 'aborted' };
     games.push(record);
     log(`Game ${record.game}: ${start.roomId} vs ${start.opponent} (${start.format}) started just as serve was stopped; it is not played.`);
     (deps.result ?? log)(renderGameLine(record));
@@ -1617,24 +1805,73 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
    * serve stops (Ctrl-C, --games, --max-cost, a fatal error) while the bot is still a player in a running
    * battle: it is never forfeited or left. Its timer is turned on (so it ends: serve started again with this
    * name in time plays it to the end, else the opponent wins on time), one fixed line in the battle says so
-   * (none with --quiet), and the summary names the room. Every step is bounded.
+   * (none with --quiet), and the summary names the room. A client that lost its connection while such a battle
+   * ran reconnects first. With a game server that stops together with serve (`serve --local`) the battle ends
+   * with it: no timer, and SERVER_STOPPED_BATTLE_TEXT instead. Every step is bounded.
    */
   const handOff = async () => {
     if (client.gone()) return;
     const step = deps.stopStepMs ?? 10_000;
+    const local = !!deps.serverStopsWithServe;
+    const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    /** Served battles that may still be running: one waiting to be taken up again, and the one that was being played. */
+    const unfinished = new Set(pendingResume.keys());
+    const last = games.at(-1);
+    if (last && last.result === undefined) unfinished.add(last.roomId);
+    if (!local && unfinished.size && (await withTimeout(client.disconnected(), step, 'checking the connection').catch(() => false))) {
+      // offline, nothing can be turned on or posted: reconnect (and log in) first; the server then puts the name back into its battles
+      log('The client is offline: reconnecting to hand the unfinished battle over…');
+      try {
+        await withTimeout(client.reconnect(), 3 * step, 'reconnecting');
+        if (toID(await withTimeout(client.currentName(), step, 'reading the name')) !== toID(config.username)) {
+          await withTimeout(client.login(), 3 * step, 'logging in');
+        }
+        for (const until = Date.now() + step; Date.now() < until; await pause(250)) {
+          const open = await withTimeout(client.openBattles(), step, 'listing the battle rooms').catch(() => [] as string[]);
+          if ([...unfinished].every((r) => open.includes(r))) break;
+        }
+      } catch (err) {
+        log(`Could not reconnect: ${operatorText(err)}`);
+      }
+    }
     let rooms: string[];
     try {
       rooms = await withTimeout(client.openBattles(), step, 'listing the battle rooms');
     } catch {
       return;
     }
+    const look = (room: string) => withTimeout(client.battle(room), step, 'looking at the battle').catch(() => undefined);
     for (const room of rooms) {
       // only a battle this run played or would play is handed off: one that is not this run's (another client of the name …)
       // or that it never plays (a format that is not allowed) keeps the timer findLeftover turned on
-      const ours = games.some((g) => g.roomId === room) || (!givenUp.has(room) && (adoptable.has(room) || now() < rejoinUntil));
-      if (!ours) continue;
-      const obs = await withTimeout(client.battle(room), step, 'looking at the battle').catch(() => undefined);
+      const claimed = games.some((g) => g.roomId === room) || (!givenUp.has(room) && (adoptable.has(room) || now() < rejoinUntil));
+      const late = !claimed && !givenUp.has(room) && lateClaim(room);
+      if (!claimed && !late) continue;
+      let obs = await look(room);
+      // right after a reconnect (or before the first request of a battle that opened late) the bot's own battle shows the
+      // spectator controls until its request comes: wait for it, briefly
+      if (unfinished.has(room) || late) {
+        for (const until = Date.now() + step; obs && !obs.ended && obs.controls.state === 'spectating' && Date.now() < until; ) {
+          await pause(250);
+          obs = await look(room);
+        }
+      }
       if (!obs || obs.ended || obs.controls.state === 'spectating') continue;
+      const named = otherPlayer(obs, config.username);
+      // the battle of an accept whose room opened late: only if it is against that challenger
+      if (late && !lateAccepts.some((e) => !e.before.has(room) && e.user === toID(named ?? ''))) continue;
+      const opponent = named || 'the opponent';
+      if (local) {
+        // the test server stops with serve: the battle ends with it (a timer would change nothing)
+        if (!config.quiet) await withTimeout(client.sendBattleMessage(room, SERVER_STOPPED_BATTLE_TEXT), step, 'posting the line').catch(() => {});
+        for (const g of games) {
+          if (g.roomId !== room) continue;
+          g.leftUnfinished = true;
+          g.serverStopped = true;
+        }
+        log(`${room} vs ${opponent} ends with the local test server (serve --local stops it).`);
+        continue;
+      }
       let on = obs.timer.on;
       if (!on) {
         on = await withTimeout(client.setTimer(room, true), step, 'turning the battle timer on').then(
@@ -1651,7 +1888,6 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
         g.leftUnfinished = true;
         if (!on) g.timerOff = true;
       }
-      const opponent = obs.opponent?.player?.trim() || 'the opponent';
       log(
         on
           ? `${room} is left unfinished (never forfeited): its battle timer is on, so ${opponent} wins on time unless serve is started again with this name within a few minutes (it then plays the battle to the end).`
@@ -1663,11 +1899,14 @@ export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<Se
   let stopReason: ServeStopReason = 'signal';
   try {
     while (!signal.aborted) {
-      if (config.games !== undefined && games.length >= config.games) {
+      expireClaims();
+      // a battle whose connection was lost while it ran is finished first (it is taken up again once the client is back online)
+      const resuming = pendingResume.size > 0;
+      if (!resuming && config.games !== undefined && battleCount(games) >= config.games) {
         stopReason = 'games';
         break;
       }
-      if (config.maxCostUsd !== undefined && spent >= config.maxCostUsd) {
+      if (!resuming && config.maxCostUsd !== undefined && spent >= config.maxCostUsd) {
         stopReason = 'max-cost';
         log(`Stopping: the --max-cost budget ($${config.maxCostUsd}) is used up (~$${spent.toFixed(2)}).`);
         break;
@@ -1717,10 +1956,11 @@ export function describeAccess(config: Pick<ServeConfig, 'passphrase' | 'from' |
   return 'anyone';
 }
 
-/** "a 1-vs-1 Random Battle format (e.g. [Gen 9] Random Battle; …)", "one of these formats: gen9ou, …". */
+/** "a two-player Random Battle format (e.g. [Gen 9] Random Battle; …)", "one of these formats: gen9ou, …". */
 function formatChoice(formats: readonly string[]): string {
   const ids = [...new Set(formats.map((f) => toID(f)).filter(Boolean))];
-  const random = 'a 1-vs-1 Random Battle format (e.g. [Gen 9] Random Battle; not Free-For-All, Multi or Best-of)';
+  const random =
+    'a two-player Random Battle format (e.g. [Gen 9] Random Battle or [Gen 9] Random Doubles Battle; not 1v1, Challenge Cup, Free-For-All, Multi or Best-of)';
   if (ids.length === 1) return ids[0] === RANDOM_FORMATS_TOKEN ? random : ids[0]!;
   return `one of these formats: ${ids.map((id) => (id === RANDOM_FORMATS_TOKEN ? random : id)).join(', ')}`;
 }

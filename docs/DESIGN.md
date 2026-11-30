@@ -622,7 +622,8 @@ export class PassphraseGate { onMessage(user, text, now): 'accepted' | 'wrong' |
   lockedUntil(user, now); paused(now); pausedUntil(now); revoke(user) }
   // 5 wrong from one user within 15 min → their PMs ignored for 15 min; 20 wrong from all users within 15 min → no PM compared
   // for 15 min ('paused'; authorized users are still compared: they renew, and still play); chat shorter than 12 characters or
-  // on several lines is not an attempt, and nothing a user authorized right now writes is ('chat')
+  // on several lines is not an attempt, and nothing a user authorized right now writes is ('chat'); all of it lives in memory
+  // only: a restarted serve has forgotten every authorization and lockout
 export function servePlayable(format: string): boolean;   // not a 4-player or best-of format (NOT_ONE_VS_ONE_FORMAT), whatever --formats says
 export function decideChallenge(config: DecisionConfig, challenge: IncomingChallenge, now: number, busy: boolean): ChallengeDecision;
   // accept, or reject with reason 'not-listed' | 'locked' | 'paused' | 'not-authorized' | 'invite' | 'format' | 'rules' | 'busy'
@@ -641,6 +642,10 @@ export interface ServeClient { site; open(); reopen(); close(); gone(); disconne
   battle(roomId) /* ended, controls, you, opponent, format, timer, logCursor */; setTimer(roomId, on); sendBattleMessage(roomId, text);
   leaveBattle(roomId); customRules(roomId); forfeitBattle(roomId); closePrivateWindow(user) }
 export function createServeClient(o: { username; password?; openSite(): Promise<ShowdownSite> }): ServeClient;   // the lobby / battle macros
+export function otherPlayer(view: { you?, opponent }, username: string): string | undefined;   // the side whose name is not the bot's
+  // (before the bot's first request the client draws p1 near and p2 far, and an accepted challenge seats the bot as p2:
+  // the far side is then the bot itself); undefined while a name is missing or neither side is the bot
+export function battleCount(games): number;   // distinct game numbers: the parts of a battle taken up again share one
 export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<ServeResult>;   // throws ServeFatalError
 export class ServeFatalError extends Error { result?: ServeResult }   // the games so far (stopReason 'fatal', error); none if open() failed
 ```
@@ -655,14 +660,16 @@ left (the observation's `spectator`, else `controls.state` "spectating", and nei
 name – waited for up to 2 s –: a player there could seat it with `/addplayer` once challenges are not
 blocked) and then `blockChallenges(false)`; a recovery after a "Problem:" line is
 logged as "Back to normal"; operator log lines carry only an error's first line, without ANSI codes or the
-site layer's hints for the model, `operatorText`), new PMs (PassphraseGate; every PM that shows the
+site layer's hints for the model, `operatorText` – also disconnectedMessage's popup advice; the CLI uses it for
+the heuristic finish's errors and `GameOutcome.error` –), new PMs (PassphraseGate; every PM that shows the
 passphrase – whatever its verdict: locked out, paused, not in `--from` – and every PM window whose log shows
 it anywhere (`pmWindowsShowing` / `pmWindowsMatching`: the log's whole text, so "/me" lines, nested lines
 and links that readPrivateMessages skips or splits count too, never judged as attempts) is cleared from its
 window with "/clear" after the batch was judged and before the replies; a failed clear is retried every
 round, and no battle is accepted or resumed while one is pending; `clearPrivateMessages` closes popups and
 shows the main menu first; a locked-out user gets the `locked` reply with the minutes left, also for a PM
-sent while locked out; a PM during a pause gets the `paused` reply with the minutes left (logged once per
+sent while locked out, and also when the wrong PM that locked them out was the one that started the pause
+('paused-now'); a PM during a pause gets the `paused` reply with the minutes left (logged once per
 user and pause); a reply refused because the user is unregistered ("cannot be PMed") is logged once in words;
 with `--from`, PMs from other users are only checked for the passphrase to clear it, never counted; with
 `ServeDeps.senderRegistered` – the CLI sets it on the official server, from the public profile
@@ -682,11 +689,17 @@ played. The battle that started is checked again
 (the server accepts whatever is pending): a room without a readable format (a best-of series' room), with
 custom rules, with unreadable custom rules or in a format that is not allowed (or not `servePlayable`) is
 forfeited by the harness (`forfeitBattle`), answered with the `rules` reply (an allowed format with custom
-rules) or the `format` reply, and never handed to `playGame`. Then the battle's opponent (the far side's
-name, read until it shows, ≤ 15 s) must be the challenger: otherwise – an invitation swapped in after the
+rules) or the `format` reply, and never handed to `playGame`. Then the battle's opponent (`otherPlayer`: the
+side whose name is not the bot's – right after the accept, before the bot's first request, the bot is still
+drawn on the far side –, read until it shows, ≤ 15 s) must be the challenger: otherwise – an invitation swapped in after the
 check would seat the bot in someone else's battle – it is forfeited the same way, with the `invite` reply
 (an unreadable name: the `failed` reply). `GameStart.opponent` is the name the battle shows, and the room
-becomes one this run may play (`adoptable`).
+becomes one this run may play (`adoptable`). An accept whose room does not show within `battleStartMs`
+(30 s; `waitForBattleStart` skips a room that still shows the pre-request spectator controls) keeps its claim
+for `LATE_ACCEPT_MS` (5 min, `lateAccepts`: the challenger and the rooms open before the accept): a new room
+whose `otherPlayer` is that challenger is adopted (checked like an accepted battle: a format that is not
+allowed is forfeited) and played as a new game, not treated as another client's; while such a room is
+still before its first request it counts as busy, and the leftover check runs every round.
 Before the challenges, in the round after a reopen, reconnect or login (and 5 s later again, while the
 server is still putting the name back into its rooms; else every 30 s, and in the next round when the busy
 check finds such a room) the loop looks for a battle the bot is still a player in that
@@ -706,7 +719,11 @@ same `logCursor`). Afterwards (unless stopped) the battle rooms the bot only wat
 may have opened one), then `blockChallenges(false)` at once, then the room – if it is
 still open: the agent may have closed it – is left only if it has ended (never a running battle); one still
 running while the client is disconnected (or gone) is taken up again once the next round has reconnected
-(`MAX_RESUMES_PER_BATTLE`, 3, times per room; nobody could move for the bot meanwhile); any other one still
+(`MAX_RESUMES_PER_BATTLE`, 3, times per room; nobody could move for the bot meanwhile). It keeps its game
+number (`GameRecord.continued` on the part that was cut off; `battleCount` counts battles for `--games` and
+the summary), and while it waits (`pendingResume`, until it is taken up, has ended, is no longer open after
+the rejoin grace, or `RESUME_WAIT_MS`, 10 min) the `--games` / `--max-cost` stops wait, the leftover check
+runs every round and challenges are busy; any other one still
 running gets its timer turned on and keeps the loop busy until it ends (never adopted again), and cancelled
 challenges are dismissed. A `GameOutcome.fatal` (the CLI sets it for `persistentApiError`), or `API_FAILURE_GAMES` (3) games in a row
 whose agent stopped on an Anthropic API error before its first request (`stopReason` 'error', 0 steps), is a
@@ -721,9 +738,14 @@ never count as busy (none of this runs once the signal has aborted). Errors back
 ≤ 5 min) and 30 in a row are a ServeFatalError; every ServeFatalError after the client was opened carries
 the games played so far (`result`, stopReason 'fatal', `error`; the CLI reports them and exits 1 even
 when Ctrl-C came while serve was stopping). When the loop stops for any reason, a battle the bot still plays
-(one this run played, accepted or would adopt) is never forfeited or left: its timer is turned on, `STOPPED_BATTLE_TEXT` is posted in it (not with `--quiet`, and
+(one this run played, accepted or would adopt, or a late accept's battle against its challenger) is never
+forfeited or left: a client that is disconnected while such a battle may still run (one waiting to be
+resumed, or the game that was being played) reconnects and logs in first (bounded), the room's pre-request
+spectator controls are waited out (≤ 10 s), its timer is turned on, `STOPPED_BATTLE_TEXT` is posted in it (not with `--quiet`, and
 only if the timer is on), and its `GameRecord.leftUnfinished` is set (`timerOff` too if the timer could not
-be turned on; each step bounded, 10 s); then the client closes. The browser closing makes the server count
+be turned on; each step bounded, 10 s); then the client closes. With `ServeDeps.serverStopsWithServe` (the CLI
+sets it for `serve --local`, whose test server stops with it) no timer is turned on: `SERVER_STOPPED_BATTLE_TEXT`
+is posted instead and the record gets `serverStopped` ("ended with the local test server"). The browser closing makes the server count
 the name as disconnected, so such a battle is normally lost on time (a challenge's 300 s disconnection
 bank, counted while a choice is due) unless serve is back in time. The passphrase is
 never logged and never given to the model: the CLI passes it as `credentials.secrets` (agent, tools,
@@ -773,7 +795,8 @@ after Ctrl-C; after the time cap it does). A run that stopped on a `persistentAp
 401, 403 or 404, or a credit-balance error) gives the outcome `fatal`, so serve stops after that game.
 `--formats` naming a 4-player or best-of format is a usage error. On the official server it passes `senderRegistered`
 (`SiteData.registered`, or `CliDeps.senderRegistered` in tests); not for a local server, which has no
-accounts. `serve --local` starts its local server with `autoconfirm`. Exit codes: 0 stopped (signal,
+accounts. `serve --local` starts its local server with `autoconfirm` and passes `serverStopsWithServe` (that
+server stops with serve). The heuristic finish's errors and `GameOutcome.error` go through `operatorText`. Exit codes: 0 stopped (signal,
 `--games`, `--max-cost`), 1 fatal (ServeFatalError: the summary of its `result`, or the JSON with
 `stopReason` "fatal" and `error`, is printed first), 2 usage or configuration. Tests inject
 `CliDeps.createServeClient` / `servePollMs` / `serveMaxFailures` (and `createAgent`, `openSite` …).
