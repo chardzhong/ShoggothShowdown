@@ -11,7 +11,7 @@ import { BROWSER_MEMBERS } from '../../src/browser/toolset.js';
 import { NetworkError, SiteData } from '../../src/data/site-data.js';
 import { SYSTEM_PROMPT, goalMessage } from '../../src/llm/prompt.js';
 import { DEFAULT_POLICY, createAgentState, runTool, toolInputJsonSchema, type ToolContext } from '../../src/llm/tool-types.js';
-import { chatTextRefusal, createToolContext, createTools, parseCommand, toolByName } from '../../src/llm/tools.js';
+import { chatTextRefusal, createToolContext, createTools, parseCommand, startedBattleRefusal, toolByName } from '../../src/llm/tools.js';
 import { REF_ATTR } from '../../src/site/refs.js';
 import { ShowdownSite, installEvalShim, launchBrowser, resolveSiteOptions } from '../../src/site/site.js';
 import { silentLogger } from '../../src/util/logger.js';
@@ -188,6 +188,15 @@ describe('policy enforcement (before touching the page)', () => {
     assert.match(r2.text, /only accept challenges from these users/);
   });
 
+  it('POL-1: with allowNewBattles false, challenge, accept_challenge and find_battle are refused before the page is touched', async () => {
+    const ctx = createToolContext({ site: fakeSite(), policy: { allowNewBattles: false, allowLadder: true, allowedOpponents: ['Opp'], allowedFormats: ['random'] } });
+    for (const [name, input] of [['challenge', { user: 'Opp', format: 'gen9randombattle' }], ['accept_challenge', { from: 'Opp' }], ['accept_challenge', {}], ['find_battle', { format: 'gen9randombattle' }]] as const) {
+      const r = await run(ctx, name, input);
+      assert.equal(r.isError, true, name);
+      assert.match(r.text, /This session plays only the battle it was given: you may not challenge, accept or search for another battle/, name);
+    }
+  });
+
   it('forfeit restrictions and local-server replay refusal', async () => {
     const ctx = createToolContext({ site: fakeSite(), policy: { allowForfeit: false } });
     assert.match((await run(ctx, 'forfeit')).text, /Forfeiting is disabled/);
@@ -285,6 +294,25 @@ describe('element-level guards and battle rendering (real page)', () => {
   });
   after(async () => {
     await browser?.close();
+  });
+
+  it('FMT-2: startedBattleRefusal checks the battle that started (room format, custom rules, best-of rooms) and has the harness forfeit it', async () => {
+    // the client's battle step queues (what the server sent); there is no real battle to forfeit here, which the refusal says
+    const queues = {
+      'battle-gen9randombattle-1': ['|gen|9', '|tier|[Gen 9] Random Battle', '|c|~|/raw <div class="infobox"><details class="readmore" open><summary><strong>1 custom rule:</strong></summary> fake</details></div>'],
+      'battle-gen9randombattle-2': ['|gen|9', '|tier|[Gen 9] Random Battle (Best-of-3)', '|raw|<div class="infobox"><details class="readmore" open><summary><strong>1 custom rule:</strong></summary> Best of = 3</details></div>'],
+      'battle-gen9challengecup1v1-3': ['|tier|[Gen 9] Challenge Cup 1v1'],
+    };
+    await page.setContent(`<!doctype html><body><script>window.app = { rooms: Object.fromEntries(Object.entries(${JSON.stringify(queues)}).map(([k, q]) => [k, { battle: { stepQueue: q } }])) };</script></body>`);
+    const random = { site, policy: { ...DEFAULT_POLICY, allowedFormats: ['random'] } };
+    assert.equal(await startedBattleRefusal(random, 'battle-gen9randombattle-1'), undefined, 'allowed: no custom rules (a user\'s chat line is not the server\'s box)');
+    assert.match(
+      (await startedBattleRefusal(random, 'battle-gen9randombattle-2')) ?? '',
+      /^The battle that started \(battle-gen9randombattle-2: gen9randombattle, custom rules: Best of = 3\) is not in a format the operator allows .*: the challenge was changed after it was checked\. Do not play in that room; the harness could not forfeit it/,
+    );
+    assert.match((await startedBattleRefusal(random, 'battle-gen9challengecup1v1-3')) ?? '', /\(battle-gen9challengecup1v1-3: gen9challengecup1v1\) is not in a format/);
+    assert.match((await startedBattleRefusal(random, 'game-bestof3-gen9randombattle-4')) ?? '', /\(game-bestof3-gen9randombattle-4: not a single battle\)/);
+    assert.equal(await startedBattleRefusal({ site, policy: DEFAULT_POLICY }, 'battle-gen9challengecup1v1-3'), undefined, 'no restriction: nothing to check');
   });
 
   const r = (n: number) => `${REF_ATTR}="e${9000 + n}"`;

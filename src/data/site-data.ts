@@ -2074,6 +2074,17 @@ export class SiteData {
     return formatUser(json, name);
   }
 
+  /**
+   * Whether `name` is a registered account on pokemonshowdown.com (read-only: its public profile JSON).
+   * Unregistered names answer 404, or 200 with `registertime: 0` when they have ladder ratings.
+   */
+  async registered(name: string): Promise<boolean> {
+    const id = toID(name);
+    if (!id) return false;
+    const json = (await this.getJson(`${this.urls.main}/users/${id}.json`, { allowStatus: [404] })) as UserJson | null;
+    return (json?.registertime ?? 0) > 0;
+  }
+
   async searchReplays(opts: ReplaySearchOptions = {}): Promise<string> {
     const params = new URLSearchParams();
     const user = opts.user ? toID(opts.user) : '';

@@ -14,6 +14,10 @@ Two ways for an LLM to use it:
 2. **MCP server** – `shoggoth mcp` exposes the tool registry (page primitives + Showdown shortcuts +
    site data) over the Model Context Protocol so any MCP client can drive the same browser.
 
+`shoggoth serve` (src/serve.ts) keeps the Claude agent online under one name: a harness loop that makes
+no API calls while idle lets people who sent it a passphrase in a private message challenge it (Random
+Battles by default) and runs a fresh agent for each accepted battle.
+
 ```
 src/
   types.ts            shared contracts (observations, elements, ToolResult, SiteOptions, …)
@@ -34,7 +38,9 @@ src/
                       disconnected); renderSiteObservation()
     lobby.ts          UI macros outside battles: login, selectFormat, searchBattle, cancelSearch,
                       challenge, accept/reject/cancel challenge, waitForBattleStart, rooms,
-                      sendChat, runCommand ("/dt pikachu" → the output it produced), readChat
+                      sendChat, runCommand ("/dt pikachu" → the output it produced), readChat;
+                      for harness code: readPrivateMessages, clearPrivateMessages ("/clear"),
+                      sendPrivateMessage, dismissCancelledChallenges
     battle.ts         observeBattle() → BattleObservation; renderBattle(); waitForTurn();
                       chooseMove/chooseSwitch/chooseTeamPreview/undoChoice; inspect (hover tooltips);
                       setTimer, forfeit, saveReplay, leaveBattle, activeBattles
@@ -52,11 +58,13 @@ src/
                       (play.pokemonshowdown.com/data/sets), the server's random-battle set data,
                       ladder & user JSON (pokemonshowdown.com), replays (replay.pokemonshowdown.com)
   llm/
-    tool-types.ts     ToolPolicy, AgentState, ToolContext, ShoggothTool, runTool, AgentEvent …
+    tool-types.ts     ToolPolicy, AgentState, ToolContext, ShoggothTool, runTool, AgentEvent,
+                      CredentialsProvider (+ secretsOf / redactSecrets) …
     policy-guard.ts   the operator's policy for page-level input (chat text and commands, clicks,
-                      Enter/Space, typing, form values) – shared by tools.ts and browser/toolset.ts
+                      Enter/Space, typing, form values) – shared by tools.ts and browser/toolset.ts;
+                      formatAllowed / formatRefusal (allowedFormats)
     tools.ts          tool registry (40 tools: generic page tools, Showdown shortcuts, site data);
-                      policy (ladder/chat/opponents/forfeit) enforced in code
+                      policy (ladder/chat/opponents/formats/forfeit) enforced in code
     prompt.ts         frozen system prompt + goal message
     agent.ts          ClaudeAgent: manual tool-use loop (append-only history, browser toolset +
                       custom tools, halt rule, context editing, refusal fallback, cost/step limits,
@@ -67,8 +75,11 @@ src/
                       client warns "You might be trapped"
   mcp/server.ts       MCP stdio server exposing the tool registry (+ status/open_site)
   dev/local-server.ts runs a local Showdown server (pokemon-showdown devDependency or SHOGGOTH_PS_DIR),
-                      local-test settings applied in memory by a preload
-  cli.ts              `shoggoth play | mcp | observe | selfplay | local-server`
+                      local-test settings applied in memory by a preload (optionally: every named user
+                      autoconfirmed, so test users can PM each other)
+  serve.ts            `shoggoth serve`: passphrase gate (PassphraseGate), decideChallenge, fixed replies,
+                      ServeClient over the lobby macros, the idle loop runServe (health, backoff)
+  cli.ts              `shoggoth play | serve | mcp | observe | selfplay | local-server`
 scripts/local-server.ts  `npm run local-server -- [PORT]` (runs cli.ts local-server)
 test/
   helpers/          local-server (re-export), local-site (local server + real client tabs),
@@ -91,6 +102,7 @@ to the official server are never modified. The only wire changes are for *local*
 the official replay service. On top of that, a local server started by `dev/local-server.ts` has its
 `loginserver` pointed at an unroutable local URL. Laddering is off by default (Showdown lets players
 opt out of being matched with bots); the CLI prints a notice when it is enabled for the official server.
+`serve` never ladders, and its startup notice says that the name is identifiable as a bot.
 
 ## Ground rules for all code
 
@@ -173,6 +185,34 @@ is what play.pokemonshowdown.com serves; `client-battle.js` builds the battle co
     At the end: `button[name=instantReplay]`, `button[name=saveReplay]` (upload), `button[name=closeAndMainMenu]`.
   * The client logs protocol traffic to the console (`<<` / `>>`); `ShowdownSite.consoleLines`
     keeps the latest lines (debugging only).
+* PM windows (`[id="room-"] .pmbox .pm-window[data-userid]`, log `.pm-log > .inner`): a plain message is
+  `<div class="chat chatmessage-<sender id>">[<small>time</small>]<strong>…<span class="username"
+  data-name="NAME">NAME</span>:</strong> <em>TEXT</em></div>` (your own lines also have `mine`); "/me"
+  lines have a bullet in `<strong>`, the server's "/log" lines ("X wants to battle!") a `span.message-log`,
+  "/raw" and "/uhtml" boxes no `<strong>`. "/clear" typed into a PM box empties that window's log
+  (`MainMenuRoom.submitPM`, nothing is sent). Closing a PM window only hides it.
+* Private messages need registered names: the server only lets registered (or autoconfirmed) users send
+  them ("You must be registered to send private messages"), and refuses them to an unregistered name ("That
+  user is unregistered and cannot be PMed"); unregistered users cannot chat in battle rooms either.
+  An autoconfirmed user keeps that status on an unregistered alt (`server/chat.ts`: "autoconfirmed on
+  another alt, but not registered"), so a PM can come from an unregistered name, which anyone may take
+  once its holder leaves it. Challenges work between unregistered names. A local server has no login
+  server, so all its users are unregistered (see `autoconfirm` under `dev/local-server.ts`).
+* Accepting cannot pin the format: the client sends `/accept USERID`, and the server accepts whatever
+  challenge that user has pending when it arrives (`chat-commands/core.ts` accept → `Ladders.challenges.search`).
+  Every challenge update re-renders the PM window's challenge form, so a newer challenge's Accept button is
+  a new element. A battle in a format with custom rules shows them in a `|raw|` box the simulator adds at
+  its start, right after `|tier|` and the `|rule|` lines ("1 custom rule: Best of = 3", `sim/battle.ts`);
+  users cannot send `|raw|` lines. A best-of challenge starts a `game-bestofN-FORMAT-N` room plus one battle
+  room per game, whose `|uhtml|bestof|` header links the series; `/forfeit` in the series' room ends the
+  series and its game in progress.
+* While the PM window with a user shows a challenge draft (a `makeChallenge` form: the battle's Rematch,
+  a user card's or the PM window's Challenge, `/challenge USER`), the client holds back that user's
+  challenges in the draft's dismiss button (`data-pendingchallenge`) and shows them once it is dismissed.
+* An incoming challenge's format is the challenge form's `button[name=format]` value (custom rules stay in it
+  after `@@@`); `acceptChallenge` / `makeChallenge` read `$pmWindow.find('button[name=format]').val()`, and a
+  draft adds "Best of", "Tera Type Preview" and "Item Clause" as custom rules when ticked. The main menu's
+  `search` reads the format button of the button's own form.
 * Chat commands typed in a room's chat box are executed by the server like a human's:
   `/dt <thing>` (dex data), `/weakness <pokemon>`, `/forfeit`, `/timer on`, `/savereplay`, …
   Their output appears in that room's log. `/msgroom ROOM, TEXT` runs TEXT in another room, and
@@ -239,7 +279,7 @@ export async function cancelSearch(site): Promise<void>;
 export async function challenge(site, user: string, format?: string, opts?: { timeoutMs?: number }): Promise<void>;
 export async function cancelChallenge(site, user: string): Promise<void>;
 export async function listChallenges(site): Promise<ChallengeObservation[]>;
-export async function acceptChallenge(site, from?: string, opts?: { timeoutMs?: number }): Promise<string>;  // returns challenger name
+export async function acceptChallenge(site, from?: string, opts?: { timeoutMs?: number; check?: (c: ChallengeInfo) => string | undefined }): Promise<string>;  // returns challenger name
 export async function rejectChallenge(site, from?: string, opts?: { timeoutMs?: number }): Promise<void>;
 export async function waitForBattleStart(site, opts?: { timeoutMs?: number; signal?: AbortSignal; ignore?: string[] }): Promise<string>; // new battle roomId
 export async function listRooms(site): Promise<RoomTab[]>;
@@ -249,9 +289,19 @@ export async function sendChat(site, roomId: string, message: string): Promise<v
 export async function runCommand(site, roomId: string, command: string, opts?: { timeoutMs?: number; quietMs?: number }): Promise<string>; // new log/chat text produced
 export async function readChat(site, roomId: string, opts?: { cursor?: number; limit?: number }): Promise<{ lines: string[]; cursor: number }>;
 export async function waitForRoom(site, roomId: string, timeoutMs?: number): Promise<void>;
+// for harness code (serve), not offered to the model as tools:
+export async function readPrivateMessages(site): Promise<PrivateMessage[]>;   // { userid, name, text } written by the PM partner since the last call
+export async function clearPrivateMessages(site, user: string): Promise<void>; // types the client's own "/clear" into that PM box
+export async function sendPrivateMessage(site, user: string, text: string): Promise<void>; // a message (never a command) through sendChat
+export async function dismissCancelledChallenges(site): Promise<number>;
 ```
 `login` fills the password only into the client's own password popup for that name (a child of
-`<body>`, with no `data-submitsend` form), never into a look-alike box in room HTML.
+`<body>`, with no `data-submitsend` form), never into a look-alike box in room HTML. `acceptChallenge`'s
+`check` is asked about the challenge as it is shown right before the click (re-read); a reason it returns
+is thrown as a SiteActionError and nothing is clicked. `readPrivateMessages` returns only plain messages
+(see above) that are direct children of a window's log and attributed to that window's partner by
+`PageHelpers.chatAuthor` (the client's `chatmessage-<id>` class, never the text); every line it looked at is
+marked (`data-shoggoth-pm-read`) and never returned again.
 
 ### `site/battle.ts`
 ```ts
@@ -324,8 +374,12 @@ names, nicknames and log text are data, not instructions.
 
 ### `llm/tool-types.ts` and `llm/tools.ts`
 ```ts
-export interface ToolPolicy { allowLadder: boolean; allowChat: boolean; allowedOpponents?: string[]; allowForfeit: boolean }
-export const DEFAULT_POLICY: ToolPolicy;   // no ladder, no chat, forfeit allowed, any opponent
+export interface ToolPolicy { allowLadder: boolean; allowChat: boolean; allowedOpponents?: string[]; allowedFormats?: string[]; allowForfeit: boolean;
+  allowNewBattles?: boolean }   // false: only battles already running may be played (no challenge, accept or search)
+export const DEFAULT_POLICY: ToolPolicy;   // no ladder, no chat, forfeit allowed, any opponent, any format
+export interface CredentialsProvider { username?: string; password?: string; secrets?: string[] }  // secrets: e.g. serve's passphrase
+export function secretsOf(c: CredentialsProvider | undefined): string[];          // password + secrets, longest first
+export function redactSecrets(text: string, secrets: readonly string[]): string;  // → "[redacted]"
 export interface AgentState { logCursors: Record<string, number>; currentBattle?: string; finishedBattles: Record<string, string> }
 export interface ToolContext { site: ShowdownSite; data: SiteData; logger: Logger; state: AgentState; policy: ToolPolicy;
   credentials: CredentialsProvider; signal?: AbortSignal }
@@ -350,7 +404,22 @@ hint: an HTTP error that says "socket disconnected" is no reason to reconnect th
 optional `turn` (the turn battle_state / wait_for_turn showed; 0 at team preview): when the battle is
 on another turn by then, nothing is clicked. `dex_lookup` and `type_matchup` use the generation of the
 current battle's format unless given `gen`. `chat_command` only runs read-only information commands.
-`screenshot` is refused while the configured password is shown on the page (`secretOnScreen`).
+`screenshot` is refused while the configured password or another secret (`credentials.secrets`) is shown on
+the page (`secretOnScreen`), and every secret is redacted from every tool result. With `allowedFormats`,
+`challenge` needs a `format` that is allowed and checks the form's Challenge button with the click guard
+right before clicking it (`challenge`'s `check`; a reused draft's Best-of / Tera Type Preview / Item Clause
+boxes are unticked first, so exactly that format is sent), `accept_challenge` accepts only a challenge in
+an allowed format (checked again right before the click, through `acceptChallenge`'s `check`, which fails
+closed and clicks only the Accept button whose challenge was checked) and `find_battle` checks the format
+it is given or, without one, the one selected on the main menu. Because the server accepts whatever is
+pending, `accept_challenge` and `wait_for_battle` also check the battle that started
+(`startedBattleRefusal`: the room id's format, its custom rules from `battleCustomRules`, best-of rooms);
+one that is not allowed is forfeited and closed by the harness (`forfeitAndLeave`) and the tool fails,
+telling the model not to play there. The agent runs the same check on every battle that appears during a
+run (`BattleProbe.refuseStarted`, e.g. after an Accept click), before the turn's tool results go back, and
+adds the refusal as a harness note. With `allowNewBattles: false` (serve's agents) `challenge`,
+`accept_challenge` and `find_battle` are refused (NEW_BATTLES_DISABLED), and so are the page routes: the
+Accept / Challenge / search buttons, the battle's Rematch, `/challenge`, `/accept`, `/search FORMAT`.
 
 ### `llm/policy-guard.ts`
 The operator's policy for page-level input, shared by the generic tools (`click`, `type_text`,
@@ -368,15 +437,19 @@ export function keyTextRefusal(focus: ElementContext | null | undefined, key: st
 export function typeRefusal(policy: ToolPolicy, text: string, focus: ElementContext | null | undefined, opts?: GuardOptions): string | undefined;
 export function formInputRefusal(policy: ToolPolicy, e: ElementContext | null | undefined, value: string, opts?: GuardOptions): string | undefined;
 export function opponentRefusal(policy: ToolPolicy, user: string, verb: string): string | undefined;
+export function formatAllowed(policy: Pick<ToolPolicy, 'allowedFormats'>, format: string | null | undefined): boolean;
+export function formatRefusal(policy: Pick<ToolPolicy, 'allowedFormats'>, format: string | null | undefined, verb: string): string | undefined;
+export function describeAllowedFormats(allowed: readonly string[]): string;
 export async function probeGuard(target: Locator, req: GuardProbeRequest): Promise<GuardProbeResult>; // runs guardProbe in the page
-export async function secretOnScreen(page: Page, secret: string | undefined): Promise<boolean>;  // the password as a field value or text
+export async function secretOnScreen(page: Page, secret: string | readonly (string | undefined)[] | undefined): Promise<boolean>;  // a secret as a field value or text
 export async function workOfflineRefusal(page: Page, what?: string): Promise<string>;
 // GuardOptions = { localServer?: boolean }  (replay uploads are refused on a local test server)
 // ChatBox = { pmUser?, room?, direct? }  (an ElementContext can be passed as it is; direct: a "send" button or
 //   data-submitsend form, whose text goes to the server as it is)
 // ROOM_BOX_LOCAL_COMMANDS, PM_BOX_LOCAL_COMMANDS, PAGE_COMMANDS: see below
 // ElementContext: tag, name, type, label, pmUser, room, popupText, chatBox, inMainMenu, inLog, tournament, textEntry,
-//   password, value, valueTruncated, selectionStart/End, sendText, formSendText, submits, implicitSubmits[], workOffline
+//   password, value, valueTruncated, selectionStart/End, sendText, formSendText, submits, implicitSubmits[], workOffline,
+//   challengeFormat (the format an Accept / Challenge / search button would use, read as the client does; null if none)
 // refusal texts: LADDER_DISABLED, CHAT_DISABLED, FORFEIT_DISABLED, MATCHMAKING_DISABLED, RENAME_FORFEITS, LEAVE_FORFEITS,
 //   PASSWORD_REFUSED, VALUE_TOO_LONG, SECRET_ON_SCREEN, LOCAL_REPLAY_REFUSED, WORK_OFFLINE_REFUSED
 ```
@@ -408,6 +481,14 @@ Which policy flag governs what:
   opponent restriction.
 * `/challenge`, `/makecustomchallenge`, `/invitebattle`, `/addplayer`, `/accept` and `/acceptbattle`
   follow `allowedOpponents`.
+* `allowedFormats` (format ids compared by toID, an id without a generation read as gen 9, and/or the token
+  `random`: any format whose id contains "random"; unset = any format): `/challenge USER, FORMAT` (and
+  `/chal`, `/chall`, in a PM box `/challenge FORMAT`) checks FORMAT – without one it only opens the draft
+  form, whose sending is a guarded click; `/makecustomchallenge` checks its `format=` and counts any other
+  argument as custom rules; `/search FORMAT` and `/battle! FORMAT` check FORMAT; `/accept` and
+  `/acceptbattle` cannot tell which format they accept, so they are refused (with a hint to accept_challenge
+  or the Accept button); tournaments and open games are refused (matchmaking needs no restriction at all).
+  Custom rules (`FORMAT@@@rules`) and an empty or unreadable format are never allowed under a restriction.
 * `/forfeit`, tie offers, `/nick`, `/trn`, `/logout` and leaving a battle room (`/part`, `/leave`)
   follow `allowForfeit`. `/savereplay` is refused on a local test server.
 
@@ -424,7 +505,9 @@ Clicks are refused on:
 * `forfeit`, `leaveBattle`, `replacePlayer` and `logout` without `allowForfeit`;
 * `joinBattle` and the tournament box's Join / Ready! buttons without matchmaking (`allowLadder` and
   no opponent restriction);
-* Accept/Challenge for a user who is not allowed (outside a PM window: whenever `allowedOpponents` is set);
+* Accept/Challenge for a user who is not allowed (outside a PM window: whenever `allowedOpponents` is set),
+  and – with `allowedFormats` – for a `challengeFormat` that is not allowed or cannot be read; the `search`
+  button for a main-menu format that is not allowed;
 * forfeit confirmations without `allowForfeit`: in a popup whose text mentions forfeiting, only the
   controls that may confirm it – unnamed submit buttons, forfeit-labelled controls, submit inputs,
   buttons named `submit`, and Enter on any field of it. A named popup button runs the popup's own
@@ -446,7 +529,7 @@ way (with the reconnect instructions).
 ```ts
 export class BrowserToolsetExecutor {
   constructor(opts: { site: ShowdownSite; logger?: Logger; allowJavascript?: boolean; allowedHosts?: string[];
-    enableDiagnostics?: boolean; secret?: () => string | undefined; policy?: Partial<ToolPolicy> });
+    enableDiagnostics?: boolean; secret?: () => string | undefined; secrets?: () => readonly string[]; policy?: Partial<ToolPolicy> });
   definition(): BetaBrowserToolset20260801;
   run(block: { id: string; name: string; input: unknown }, signal?: AbortSignal): Promise<BetaToolResultBlockParam>;
   runBatch(blocks: Array<{ id: string; name: string; input: unknown }>, signal?: AbortSignal): Promise<BetaToolResultBlockParam[]>; // halt rule
@@ -467,8 +550,9 @@ iframe that a redirect takes off the allowlist is removed from its page. A frame
 loading (no committed document yet: its URL is "") is left alone and checked once it commits. Known limitation: the
 redirect hop's request itself is still made. New tabs get the same server override and ad blocking.
 `read_page`, `find` and `get_page_text` tag untrusted text as `observe.ts` does (`get_page_text` tags
-every line of a multi-line message); your own chat lines (`chatmessage-<your id>`) are not tagged. With `secret` (the configured password), `screenshot` and `zoom`
-are refused while it is shown on the page. Screenshots and zooms are JPEG, at viewport / region scale
+every line of a multi-line message); your own chat lines (`chatmessage-<your id>`) are not tagged. With `secret` (the configured password) or
+`secrets` (every secret of the session, e.g. serve's passphrase), `screenshot` and `zoom` are refused while one is shown on the page, and
+every secret is masked ("[redacted]") in text results (the agent masks them again). Screenshots and zooms are JPEG, at viewport / region scale
 (so coordinates read off a screenshot are viewport coordinates). `javascript_exec` is off unless
 `allowJavascript`; `file_upload` is never offered; `read_console` / `read_network` only with
 `enableDiagnostics`.
@@ -511,6 +595,50 @@ Appends `response.content` unchanged; handles `refusal`, `max_tokens`, `pause_tu
 * **Browser gone**: before every request the browser is probed; once it is disconnected or its
   context or tab is closed, the run stops with `stopReason: 'error'`.
 
+### `serve.ts`
+```ts
+export function passphraseMatches(text: string, passphrase: string): boolean;   // trimmed, exact, SHA-256 digests + timingSafeEqual
+export function passphraseProblem(p: string): string | undefined;              // ≥ 12 characters, one line, no chat formatting, tabs,
+                                                                                //   runs of spaces or invisible characters …
+export class PassphraseGate { onMessage(user, text, now): 'accepted' | 'wrong' | 'not-an-attempt' | 'locked-now' | 'ignored'
+  | 'paused-now' | 'paused' | 'no-passphrase'; authorizedUntil(user); isAuthorized(user, now); lockedOut(user, now); paused(now); revoke(user) }
+  // 5 wrong from one user within 15 min → their PMs ignored for 15 min; 20 wrong from all users within 15 min → no PM compared
+  // for 15 min (authorized users still play); chat shorter than 12 characters or on several lines is not an attempt
+export function decideChallenge(config: DecisionConfig, challenge: IncomingChallenge, now: number, busy: boolean): ChallengeDecision;
+  // accept, or reject with reason 'not-listed' | 'locked' | 'not-authorized' | 'format' | 'busy' (checked in that order)
+export function replyText(kind: 'accepted' | 'not-authorized' | 'locked' | 'unregistered' | 'format' | 'busy', config): string;   // fixed texts
+export class ReplyLimiter { take(user, kind, now): boolean }                    // one per user and kind per 10 min
+export interface ServeClient { site; open(); reopen(); close(); gone(); disconnected(); reconnect(); currentName(); login();
+  readPrivateMessages(); clearPrivateMessages(user); sendPrivateMessage(user, text); challenges(); accept(user, check); reject(user);
+  dismissCancelled(); cancelOutgoing(user); openBattles(); waitForBattle(ignore, timeoutMs, signal); battle(roomId); leaveBattle(roomId);
+  customRules(roomId); forfeitBattle(roomId); closePrivateWindow(user) }
+export function createServeClient(o: { username; password?; openSite(): Promise<ShowdownSite> }): ServeClient;   // the lobby / battle macros
+export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<ServeResult>;   // throws ServeFatalError
+```
+`runServe` opens the client (a failure is a ServeFatalError), then loops about once a second until the
+signal aborts, `games` battles were played or `maxCostUsd` is used up (checked between battles): health
+(reopen a dead browser, reconnect, log in again when the name was lost), new PMs (PassphraseGate; a correct
+passphrase is cleared from its window with "/clear" before anything else, and answered; with `--from`, PMs
+from other users are only checked for the passphrase to clear it, never counted; with
+`ServeDeps.senderRegistered` – the CLI sets it on the official server, from the public profile
+`users/NAME.json` – a passphrase from an unregistered name, or one whose lookup failed, authorizes nobody,
+since the authorization belongs to the name), the incoming challenges (first a challenge draft or a sent
+challenge of the bot is dismissed / cancelled with `cancelOutgoing`: serve challenges nobody, and a draft
+makes the client hold back that user's challenges; then decideChallenge each; all but the one to accept are
+rejected – the others that were acceptable as `busy` – with a rate-limited reply, none for `not-listed`),
+then accepting the chosen one (decided again on the challenge as shown right before the click, failing
+closed) and `waitForBattleStart` ignoring the rooms already open. The battle that started is checked again
+(the server accepts whatever is pending): a room without a readable format (a best-of series' room), with
+custom rules, with unreadable custom rules or in a format that is not allowed is forfeited by the harness
+(`forfeitBattle`), answered with the `format` reply and never handed to `playGame`.
+`ServeDeps.playGame` plays the battle; afterwards the room is left only if it has ended (never a running
+battle) and cancelled challenges are dismissed. While a battle runs the loop does not touch the page
+(PM windows and Reject buttons live on the main menu: using them would switch away from the battle room);
+challenges still waiting afterwards are decided then. While idle, PM windows without activity for 10 minutes are
+closed and finished battle rooms that are still open are left. Errors back off (2 s, doubling, ≤ 5 min)
+and 30 in a row are a ServeFatalError. The passphrase is never logged and never given to the model: the
+CLI passes it as `credentials.secrets` (agent, tools, browser toolset) and to its own redactor.
+
 ### `mcp/server.ts` and `cli.ts`
 `createMcpServer(opts)` / `runMcpStdio(opts)` register every registry tool plus `status` and
 `open_site`; every registry tool call (data tools and `wait` included) and `open_site` run one at a
@@ -538,6 +666,20 @@ started that has no result: one that ended meanwhile gets its result, one only s
 alone, and one still in progress is played to the end by the heuristic player (never after Ctrl-C);
 such a run exits 1.
 
+`serve` (`cmdServe`): `--username` (or `PS_USERNAME`) is required; the passphrase comes only from
+`$SHOGGOTH_PASSPHRASE` or `--passphrase-env VAR` (a `--passphrase` flag is refused); without a passphrase,
+`--from` or `--anyone` it is a usage error, and so is a passphrase for a name without a password on the
+official server (nobody could PM it). `--formats` defaults to `random`. Each accepted battle gets a fresh
+agent built like `play`'s (model, effort, browser toolset, the event printer, the signal) with the policy
+`{ allowLadder: false, allowChat: --allow-chat, allowForfeit: false, allowNewBattles: false,
+allowedOpponents: [challenger], allowedFormats }`, `maxCostUsd` = `--max-cost-per-game` (default 5), the
+goal from `serveGoal` and `RunExtra` `{ format, username, games: 1 }`; a battle it leaves in progress goes
+through `finishLeftBattles` (never after Ctrl-C). On the official server it passes `senderRegistered`
+(`SiteData.registered`, or `CliDeps.senderRegistered` in tests); not for a local server, which has no
+accounts. `serve --local` starts its local server with `autoconfirm`. Exit codes: 0 stopped (signal,
+`--games`, `--max-cost`), 1 fatal (ServeFatalError), 2 usage or configuration. Tests inject
+`CliDeps.createServeClient` / `servePollMs` (and `createAgent`, `openSite` …).
+
 ### `dev/local-server.ts`
 `startLocalServer({ port?, log?, timeoutMs?, root? })` → `{ port, url, process, stop() }`. The server
 (the `pokemon-showdown` devDependency, or `SHOGGOTH_PS_DIR`) is started with a `node --import`
@@ -545,7 +687,10 @@ preload that applies `LOCAL_CONFIG_OVERRIDES` (127.0.0.1, `noguestsecurity`, `no
 `loginserver: 'http://127.0.0.1:9/'`, …) to `config/config.js`'s exports in memory – the file is
 never modified, and only created from `config-example.js` when missing – and that exits the server
 when its parent goes away (its stdin pipe closes, backed by a parent-pid check), even after a
-SIGKILL.
+SIGKILL. With `autoconfirm: true` (off by default; `serve --local`, `local-server --autoconfirm`, the serve
+integration test) the preload also wraps the server's `User.prototype.handleRename` so that every named
+user is autoconfirmed, like a registered account: the server only lets registered or autoconfirmed users
+send and receive PMs, and a local server has no accounts.
 
 ## Testing
 
@@ -556,7 +701,8 @@ SIGKILL.
 * Integration tests use `startLocalSiteEnv()` (local server on a free port + real client tabs) –
   e.g. two tabs log in with different names, one challenges the other, both play a full random battle
   by clicking. The client itself loads from play.pokemonshowdown.com; site-data tests read the public
-  JSON read-only and skip checks whose host is unreachable.
+  JSON read-only and skip checks whose host is unreachable. Tests that need private messages between
+  test users (`test/integration/serve.test.ts`) start their server with `startLocalSiteEnv({ autoconfirm: true })`.
 * Unit tests for scrapers can load `test/fixtures/dom-probe/*.html` (or freshly captured fixtures)
   into a page with `page.setContent()`. Unit tests launch headless Chromium too (no Showdown server);
   without it, their browser suites are cancelled.

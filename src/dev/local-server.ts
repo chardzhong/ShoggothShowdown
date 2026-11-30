@@ -42,6 +42,13 @@ export interface LocalServerOptions {
   timeoutMs?: number;
   /** Directory of the pokemon-showdown package (default: $SHOGGOTH_PS_DIR, else the installed package). */
   root?: string;
+  /**
+   * Treat every user with a name as autoconfirmed, like a registered account on the official server
+   * (default false). The server only lets registered or autoconfirmed users send and receive private
+   * messages (and chat in battles), and a local server has no login server, so without this no test
+   * user can PM another (`serve`'s passphrase needs PMs). Applied in memory by the preload.
+   */
+  autoconfirm?: boolean;
 }
 
 /** Every config/config.js that ShoggothShowdown wrote contains a line starting with this (all versions). */
@@ -148,7 +155,22 @@ export function ensureLocalConfig(root = psRoot()): LocalConfigState {
  * 2. it applies LOCAL_CONFIG_OVERRIDES to config/config.js's exports when the server loads it (also
  *    on the server's config hot reload), without touching the file.
  */
-export function serverPreloadSource(overrides: Readonly<Record<string, unknown>> = LOCAL_CONFIG_OVERRIDES): string {
+export function serverPreloadSource(overrides: Readonly<Record<string, unknown>> = LOCAL_CONFIG_OVERRIDES, opts: { autoconfirm?: boolean } = {}): string {
+  // LocalServerOptions.autoconfirm: after every rename, a named user counts as autoconfirmed (server/users.js's User)
+  const autoconfirm = opts.autoconfirm
+    ? [
+        '  const U = exp && exp.User;',
+        "  if (typeof U === 'function' && U.prototype && typeof U.prototype.handleRename === 'function' && !U.prototype.__shoggothAutoconfirm) {",
+        '    const handleRename = U.prototype.handleRename;',
+        '    U.prototype.handleRename = function (...a) {',
+        '      const r = handleRename.apply(this, a);',
+        '      if (this.named && this.id) this.autoconfirmed = this.id;',
+        '      return r;',
+        '    };',
+        '    U.prototype.__shoggothAutoconfirm = true;',
+        '  }',
+      ]
+    : [];
   return [
     "import Module from 'node:module';",
     "import { realpathSync } from 'node:fs';",
@@ -168,14 +190,15 @@ export function serverPreloadSource(overrides: Readonly<Record<string, unknown>>
     '  const exp = load.apply(this, args);',
     '  const m = Module._cache[target];',
     "  if (m && m.exports === exp && exp && typeof exp === 'object') Object.assign(exp, overrides);",
+    ...autoconfirm,
     '  return exp;',
     '};',
   ].join('\n');
 }
 
 /** `node --import` argument for the server preload. */
-function preloadImport(): string {
-  return `data:text/javascript,${encodeURIComponent(serverPreloadSource())}`;
+function preloadImport(opts: { autoconfirm?: boolean } = {}): string {
+  return `data:text/javascript,${encodeURIComponent(serverPreloadSource(LOCAL_CONFIG_OVERRIDES, opts))}`;
 }
 
 export async function freePort(): Promise<number> {
@@ -216,7 +239,7 @@ export async function startLocalServer(opts: LocalServerOptions = {}): Promise<L
   if (opts.port !== undefined && (await portInUse(port))) {
     throw new LocalServerUnavailableError(`Port ${port} is already in use (is a server already running there?).`);
   }
-  const child = spawn(process.execPath, ['--max-old-space-size=1536', '--import', preloadImport(), 'pokemon-showdown', 'start', '--skip-build', String(port)], {
+  const child = spawn(process.execPath, ['--max-old-space-size=1536', '--import', preloadImport({ autoconfirm: opts.autoconfirm }), 'pokemon-showdown', 'start', '--skip-build', String(port)], {
     cwd: root,
     // stdin is a pipe that we never write to: the server's preload exits when it closes (we are gone)
     stdio: ['pipe', 'pipe', 'pipe'],

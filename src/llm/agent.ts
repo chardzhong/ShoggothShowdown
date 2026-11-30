@@ -67,7 +67,9 @@ import { goalMessage, systemPromptFor } from './prompt.js';
 import {
   DEFAULT_POLICY,
   createAgentState,
+  redactSecrets,
   runTool,
+  secretsOf,
   toolInputJsonSchema,
   type AgentEvent,
   type AgentRunResult,
@@ -78,7 +80,7 @@ import {
   type ToolContext,
   type ToolPolicy,
 } from './tool-types.js';
-import { createToolContext, createTools } from './tools.js';
+import { createToolContext, createTools, startedBattleRefusal } from './tools.js';
 
 export type { BetaMessageCreateParamsNonStreaming };
 
@@ -146,6 +148,11 @@ export interface BattleProbe {
   open(): Promise<string[]>;
   /** A cheap observation of one room. */
   observe(roomId: string): Promise<Pick<BattleObservation, 'ended' | 'controls'>>;
+  /**
+   * Under the policy's format restriction: why a battle that started during the run may not be played
+   * (the harness then forfeited it), else undefined. Default: startedBattleRefusal (tools.ts).
+   */
+  refuseStarted?(roomId: string): Promise<string | undefined>;
 }
 
 /** Extra per-run information for `ClaudeAgent.run`. */
@@ -830,6 +837,7 @@ export class ClaudeAgent {
     this.battleProbe = opts.battles ?? {
       open: () => activeBattles(this.site),
       observe: (roomId) => observeBattle(this.site, roomId, { maxLogLines: 1 }),
+      refuseStarted: (roomId) => startedBattleRefusal({ site: this.site, policy: this.policy }, roomId),
     };
     this.clientInstance = opts.client;
     this.dataInstance = opts.data;
@@ -944,6 +952,8 @@ export class ClaudeAgent {
       allowLadder: this.policy.allowLadder,
       allowChat: this.policy.allowChat,
       allowedOpponents: this.policy.allowedOpponents,
+      allowedFormats: this.policy.allowedFormats,
+      ...(this.policy.allowNewBattles === false ? { allowNewBattles: false } : {}),
       serverNote: notes.length ? notes.join('\n') : undefined,
       browserToolset: this.useBrowserToolset,
     });
@@ -1194,10 +1204,11 @@ export class ClaudeAgent {
   private async answerToolUses(run: RunState, toolUses: BetaToolUseBlock[]): Promise<void> {
     const fallbacks = run.fallbacks.splice(0);
     const results = await this.runCalls(toolUses, fallbacks, run);
+    // before the notes are sent: a battle in a format that is not allowed is forfeited with a note
+    await this.syncBattles(run, false);
     const content: Array<BetaToolResultBlockParam | BetaTextBlockParam> = [...results];
     if (run.notes.length) content.push({ type: 'text', text: run.notes.splice(0).join('\n') });
     this.pushMessage(run, { role: 'user', content });
-    await this.syncBattles(run, false);
   }
 
   /**
@@ -1265,7 +1276,7 @@ export class ClaudeAgent {
 
   private async runBrowserTool(block: BetaToolUseBlock): Promise<BetaToolResultBlockParam> {
     if (!this.useBrowserToolset) return errorResult(block.id, 'The browser toolset is not enabled in this session; use the other tools.');
-    this.browser ??= new BrowserToolsetExecutor({ site: this.site, logger: this.logger, policy: this.policy, secret: () => this.credentials.password });
+    this.browser ??= new BrowserToolsetExecutor({ site: this.site, logger: this.logger, policy: this.policy, secrets: () => secretsOf(this.credentials) });
     return this.browser.run({ id: block.id, name: block.name, input: block.input }, this.signal);
   }
 
@@ -1281,11 +1292,11 @@ export class ClaudeAgent {
     return toToolResultBlock(block.id, await runTool(tool, this.ctx, block.input));
   }
 
-  /** Mask the configured password if it ever shows up in a result (e.g. an input's value in read_page). */
+  /** Mask the configured password and other secrets if they ever show up in a result (e.g. an input's value in read_page). */
   private redactResult(r: BetaToolResultBlockParam): BetaToolResultBlockParam {
-    const pw = this.credentials.password;
-    if (!pw || pw.length < 3) return r;
-    const mask = (s: string) => (s.includes(pw) ? s.split(pw).join('[redacted]') : s);
+    const secrets = secretsOf(this.credentials).filter((x) => x.length >= 3);
+    if (!secrets.length) return r;
+    const mask = (s: string) => redactSecrets(s, secrets);
     if (typeof r.content === 'string') return { ...r, content: mask(r.content) };
     if (!r.content) return r;
     return { ...r, content: r.content.map((b) => (b.type === 'text' ? { ...b, text: mask(b.text) } : b)) };
@@ -1341,6 +1352,22 @@ export class ClaudeAgent {
         const over = this.state.finishedBattles[id] !== undefined || (await this.observeEnded(id)) !== undefined;
         if (over) {
           run.stale.add(id);
+          continue;
+        }
+      } else if (this.policy.allowedFormats?.length && this.battleProbe.refuseStarted) {
+        // e.g. a challenge accepted with a click, then swapped by the challenger before the server took the accept
+        let refused: string | undefined;
+        try {
+          refused = await this.battleProbe.refuseStarted(id);
+        } catch (err) {
+          this.logger.debug(`could not check the format of ${id}:`, errorMessage(err));
+        }
+        if (refused) {
+          run.stale.add(id);
+          if (this.state.currentBattle === id) this.state.currentBattle = undefined;
+          run.notes.push(`[harness] ${refused}`);
+          this.logger.warn(refused);
+          this.emit({ type: 'warning', message: refused });
           continue;
         }
       }

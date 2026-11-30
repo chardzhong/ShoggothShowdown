@@ -13,6 +13,7 @@ import {
   LADDER_DISABLED,
   LOCAL_REPLAY_REFUSED,
   MATCHMAKING_DISABLED,
+  NEW_BATTLES_DISABLED,
   LEAVE_FORFEITS,
   PAGE_COMMANDS,
   PM_BOX_LOCAL_COMMANDS,
@@ -31,6 +32,8 @@ import {
   keyInsertsText,
   keyRefusal,
   keyTextRefusal,
+  opponentAllowed,
+  opponentRefusal,
   parseCommand,
   probeGuard,
   probePage,
@@ -409,9 +412,46 @@ function ctx(over: Partial<ElementContext> = {}): ElementContext {
   return {
     tag: 'button', name: '', type: 'submit', label: '', pmUser: null, room: null, popupText: null, chatBox: false, inMainMenu: false,
     inLog: false, tournament: null, textEntry: false, password: false, value: null, valueTruncated: false, selectionStart: null,
-    selectionEnd: null, sendText: null, formSendText: null, submits: true, implicitSubmits: [], workOffline: false, ...over,
+    selectionEnd: null, sendText: null, formSendText: null, submits: true, implicitSubmits: [], workOffline: false, challengeFormat: null, ...over,
   };
 }
+
+describe('POL-1: allowNewBattles false (serve: only the battle it was given)', () => {
+  const only: ToolPolicy = { allowChat: true, allowLadder: false, allowForfeit: false, allowNewBattles: false, allowedOpponents: ['Opp'], allowedFormats: ['random'] };
+
+  it('refuses challenging, accepting and searching even for the allowed opponent, by every route', () => {
+    assert.equal(opponentAllowed(only, 'Opp'), false);
+    assert.equal(opponentRefusal(only, 'Opp', 'challenge'), NEW_BATTLES_DISABLED);
+    assert.equal(opponentRefusal(only, 'Opp', 'accept challenges from'), NEW_BATTLES_DISABLED);
+    for (const e of [
+      ctx({ name: 'makeChallenge', pmUser: 'opp', challengeFormat: 'gen9randombattle' }),
+      ctx({ name: 'acceptChallenge', pmUser: 'opp', challengeFormat: 'gen9randombattle' }),
+      ctx({ name: 'acceptChallenge', challengeFormat: 'gen9randombattle' }),
+      ctx({ name: 'closeAndRematch', room: 'battle-gen9randombattle-1' }),
+    ]) {
+      assert.equal(clickRefusal(only, e), NEW_BATTLES_DISABLED, e.name);
+    }
+    for (const text of ['/challenge Opp, gen9randombattle', '/chal Opp', '/accept Opp', '/accept', '/acceptbattle Opp', '/msgroom lobby, /challenge Opp, gen9randombattle']) {
+      assert.equal(chatTextRefusal(only, text, {}, { room: 'lobby' }), NEW_BATTLES_DISABLED, text);
+    }
+    // the PM box with the opponent: the client's own /challenge, and /accept sent as "/pm Opp, /accept"
+    for (const text of ['/challenge', '/challenge gen9randombattle', '/accept']) assert.equal(chatTextRefusal(only, text, {}, { pmUser: 'opp' }), NEW_BATTLES_DISABLED, text);
+    assert.equal(chatTextRefusal({ ...only, allowLadder: true }, '/search gen9randombattle', {}, { room: 'lobby' }), NEW_BATTLES_DISABLED);
+    assert.equal(clickRefusal({ ...only, allowLadder: true }, ctx({ name: 'search', inMainMenu: true, challengeFormat: 'gen9randombattle' })), NEW_BATTLES_DISABLED);
+  });
+
+  it('still allows playing, rejecting and cancelling', () => {
+    for (const text of ['/reject Stranger', '/cancelchallenge Opp', '/timer on', '/undo', '/choose move 1', '/dt pikachu']) {
+      assert.equal(chatTextRefusal(only, text, {}, { room: 'battle-gen9randombattle-1' }), undefined, text);
+    }
+    assert.equal(clickRefusal(only, ctx({ name: 'rejectChallenge', pmUser: 'stranger' })), undefined);
+    assert.equal(clickRefusal(only, ctx({ name: 'chooseMove', room: 'battle-gen9randombattle-1' })), undefined);
+    // unset: as before
+    const { allowNewBattles: _unused, ...before } = only;
+    assert.equal(clickRefusal(before, ctx({ name: 'makeChallenge', pmUser: 'opp', challengeFormat: 'gen9randombattle' })), undefined);
+    assert.equal(chatTextRefusal(before, '/challenge Opp, gen9randombattle', {}, { room: 'lobby' }), undefined);
+  });
+});
 
 describe('element checks', () => {
   it('clickRefusal: ladder, challenges, forfeit and send buttons', () => {

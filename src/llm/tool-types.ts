@@ -15,8 +15,19 @@ export interface ToolPolicy {
   allowChat: boolean;
   /** If set, only challenge / accept challenges from these users (compared by toID). */
   allowedOpponents?: string[];
+  /**
+   * If set, only enter battles in these formats: format ids (compared by toID) and/or the token
+   * "random" (any format whose id contains "random": gen9randombattle, gen9randomdoublesbattle, …).
+   * Challenges with custom rules ("FORMAT@@@rules") are refused then. Unset = any format.
+   */
+  allowedFormats?: string[];
   /** Allow forfeiting. Default true. */
   allowForfeit: boolean;
+  /**
+   * false: the agent may only play battles that are already running – it may not challenge, accept or
+   * search for another one (serve's agents: the harness decides every battle). Unset = allowed.
+   */
+  allowNewBattles?: boolean;
 }
 
 export const DEFAULT_POLICY: ToolPolicy = { allowLadder: false, allowChat: false, allowForfeit: true };
@@ -39,6 +50,38 @@ export function createAgentState(): AgentState {
 export interface CredentialsProvider {
   username?: string;
   password?: string;
+  /**
+   * Further secrets that must never reach the model (e.g. `serve`'s passphrase): redacted from tool
+   * output like the password, and screenshots are refused while one is shown on the page.
+   */
+  secrets?: string[];
+}
+
+/** The password and the other secrets of `credentials` (non-empty ones), longest first. */
+export function secretsOf(credentials: CredentialsProvider | undefined): string[] {
+  const all = [credentials?.password, ...(credentials?.secrets ?? [])].filter((s): s is string => typeof s === 'string' && s.length > 0);
+  return [...new Set(all)].sort((a, b) => b.length - a.length);
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * A pattern for a secret as text may show it: any run of whitespace in the secret matches any run of
+ * whitespace (the page's innerText and the text tools collapse "a  b" to "a b").
+ */
+export function secretPattern(secret: string): RegExp {
+  return new RegExp(secret.trim().split(/\s+/).map(escapeRegExp).join('\\s+'), 'g');
+}
+
+/** Replace every secret of at least 3 characters in `text` with "[redacted]" (whitespace runs matched loosely). */
+export function redactSecrets(text: string, secrets: readonly (string | undefined)[]): string {
+  let out = text;
+  const list = secrets.filter((s): s is string => typeof s === 'string' && s.trim().length >= 3).sort((a, b) => b.length - a.length);
+  for (const s of list) {
+    if (out.includes(s)) out = out.split(s).join('[redacted]');
+    out = out.replace(secretPattern(s), '[redacted]');
+  }
+  return out;
 }
 
 export interface ToolContext {

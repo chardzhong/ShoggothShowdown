@@ -48,6 +48,7 @@ import type {
   TeamIconView,
 } from '../types.js';
 import { connectionState, disconnectedMessage, ensurePageHelpers, popupCovering, type ConnectionState } from './actions.js';
+import { closeRoom, sendChat } from './lobby.js';
 import { REF_ATTR, collectElements, refSelector } from './refs.js';
 import type { ShowdownSite } from './site.js';
 
@@ -2065,6 +2066,92 @@ export async function forfeit(site: ShowdownSite, roomId?: string): Promise<void
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new BattleActionError('Typed /forfeit but the battle did not end within 15s. Observe the battle and retry.');
+}
+
+/**
+ * The best-of series a battle belongs to (its "game-bestofN-…" room id), read from the server's
+ * `|uhtml|bestof|` header line in the battle's protocol, or undefined.
+ */
+async function bestOfSeriesOf(site: ShowdownSite, roomId: string): Promise<string | undefined> {
+  return site.page
+    .evaluate((id) => {
+      const app = (window as unknown as { app?: { rooms?: Record<string, { battle?: { stepQueue?: unknown } }> } }).app;
+      const q = app?.rooms?.[id]?.battle?.stepQueue;
+      if (!Array.isArray(q)) return undefined;
+      for (const l of q) {
+        const m = /^\|uhtml\|bestof\|.*?href="\/(game-bestof\d+-[a-z0-9-]+)"/.exec(String(l ?? ''));
+        if (m) return m[1];
+      }
+      return undefined;
+    }, roomId)
+    .catch(() => undefined);
+}
+
+/**
+ * Forfeit a battle the harness must not play (e.g. one in a format the operator does not allow) and
+ * close its room. A best-of series ("game-bestofN-…", or a game of one) is forfeited as a whole with
+ * /forfeit in the series' room, which also ends its game in progress; the series' rooms are closed.
+ */
+export async function forfeitAndLeave(site: ShowdownSite, roomId: string): Promise<void> {
+  const single = roomId.startsWith('battle-');
+  const series = single ? await bestOfSeriesOf(site, roomId) : roomId;
+  if (series && (await site.page.locator(`#room-${cssId(series)}`).count())) await sendChat(site, series, '/forfeit');
+  const games = single ? [roomId] : [];
+  if (series) {
+    for (const id of await activeBattles(site).catch(() => [] as string[])) if (!games.includes(id) && (await bestOfSeriesOf(site, id)) === series) games.push(id);
+  }
+  for (const id of games) {
+    const obs = await observeBattle(site, id, { maxLogLines: 1 }).catch(() => undefined);
+    if (!obs?.ended) {
+      try {
+        await forfeit(site, id);
+      } catch (err) {
+        // a game of a series: the series' forfeit ends it (maybe not shown yet); a single battle must be forfeited here
+        if (!series && !(err instanceof BattleActionError && /already over/.test(err.message))) throw err;
+      }
+    }
+    await leaveBattle(site, id).catch(() => {});
+  }
+  if (series) await closeRoom(site, series).catch(() => {});
+}
+
+/**
+ * The custom rules of a battle – the "N custom rules: …" box the simulator adds when the battle starts
+ * in a format with "@@@" rules (e.g. "Best of = 3", "Item Clause = 1") – or undefined when it has none.
+ * Read from the battle's protocol lines as the client received them (its battle step queue, where
+ * users cannot write `|raw|` lines): waits until the battle has started (its `|tier|` line, which the
+ * simulator sends together with that box), and throws a BattleActionError when that cannot be read
+ * within `timeoutMs` (default 15 s).
+ */
+export async function battleCustomRules(site: ShowdownSite, roomId: string, opts: { timeoutMs?: number } = {}): Promise<string | undefined> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const r = await site.page.evaluate((id) => {
+      const app = (window as unknown as { app?: { rooms?: Record<string, { battle?: { stepQueue?: unknown } }> } }).app;
+      const q = app?.rooms?.[id]?.battle?.stepQueue;
+      if (!Array.isArray(q)) return { state: 'unreadable' as const, text: '' };
+      const lines = q.map((l) => String(l ?? ''));
+      if (!lines.some((l) => l.startsWith('|tier|'))) return { state: 'waiting' as const, text: '' };
+      const box = lines.find((l) => /^\|raw\|<div class="infobox"><details class="readmore"[^>]*><summary><strong>\d+ custom rules?:<\/strong><\/summary>/.test(l));
+      if (!box) return { state: 'none' as const, text: '' };
+      let text = box.slice('|raw|'.length);
+      try {
+        text = new DOMParser().parseFromString(text, 'text/html').body.textContent ?? text;
+      } catch {
+        /* keep the source */
+      }
+      return { state: 'rules' as const, text: text.replace(/\s+/g, ' ').trim() };
+    }, roomId);
+    if (r.state === 'none') return undefined;
+    if (r.state === 'rules') return r.text.replace(/^\d+ custom rules?:\s*/, '') || 'custom rules';
+    if (Date.now() > deadline) {
+      throw new BattleActionError(
+        r.state === 'unreadable' ? `Could not read the battle ${roomId} (is its room open?).` : `The battle ${roomId} did not start within ${Math.round(timeoutMs / 1000)}s.`,
+      );
+    }
+    await new Promise((res) => setTimeout(res, 250));
+  }
 }
 
 /**

@@ -27,6 +27,7 @@ import {
   type PageHelpers,
 } from './actions.js';
 import { listRoomTabs, readSearchState, scanPopups, scrapeChallenges, type ChallengeInfo, type PopupInfo } from './observe.js';
+import { refSelector } from './refs.js';
 
 export { SiteActionError } from './actions.js';
 
@@ -483,12 +484,24 @@ async function battleRoomIds(page: Page): Promise<Array<{ id: string; ended: boo
   );
 }
 
+/** The challenge form's checkboxes that add custom rules ("@@@Best of = 3", Tera Type Preview, Item Clause). */
+const DRAFT_RULE_BOXES = ['bestof', 'terapreview', 'itemclause'];
+
 /**
  * Challenge a user: "Find a user" → name → "Challenge" → pick the format in the
  * PM window's challenge form → "Challenge". Resolves when the server shows the
  * challenge as pending ("Waiting for <user>...").
+ *
+ * A draft that is already open is reused; its rule checkboxes (Best-of, Tera Type Preview, Item
+ * Clause) are unticked first, so exactly `format` is sent. `check` (e.g. the operator's guard) is asked
+ * about the form's Challenge button right before it is clicked; a reason refuses (SiteActionError).
  */
-export async function challenge(site: ShowdownSite, user: string, format?: string, opts: { timeoutMs?: number } = {}): Promise<void> {
+export async function challenge(
+  site: ShowdownSite,
+  user: string,
+  format?: string,
+  opts: { timeoutMs?: number; check?: (makeChallenge: Locator) => Promise<string | undefined> } = {},
+): Promise<void> {
   const { page } = site;
   const me = await requireNamed(site, 'challenge someone');
   const uid = toID(user);
@@ -529,9 +542,18 @@ export async function challenge(site: ShowdownSite, user: string, format?: strin
     throw new SiteActionError(`The challenge form for ${user} did not appear. ${describeChallenges(await scrapeChallenges(site))}`);
   }
   if (format) await chooseFormatWith(site, pm.locator('.challenge button[name=format]').first(), format, `the challenge to ${user}`);
+  // a reused draft may have rule boxes ticked (the client adds them to the format as custom rules)
+  for (const n of DRAFT_RULE_BOXES) {
+    const box = pm.locator(`.challenge input[name=${n}]`).first();
+    if ((await box.count()) && (await box.isVisible().catch(() => false)) && (await box.isChecked().catch(() => false))) await box.uncheck({ timeout: 3000 });
+  }
 
   await closePopups(site);
   await markPopups(page);
+  if (opts.check) {
+    const refused = await opts.check(make);
+    if (refused) throw new SiteActionError(refused);
+  }
   const battlesBefore = new Set((await battleRoomIds(page)).map((b) => b.id));
   await make.click({ timeout: 5000 });
   const timeoutMs = opts.timeoutMs ?? 10_000;
@@ -591,18 +613,50 @@ async function findIncoming(site: ShowdownSite, from: string | undefined, timeou
   }
 }
 
-/** Click Accept on an incoming challenge (from `from`, else the first). Returns the challenger's name. */
-export async function acceptChallenge(site: ShowdownSite, from?: string, opts: { timeoutMs?: number } = {}): Promise<string> {
+/**
+ * Click Accept on an incoming challenge (from `from`, else the first). Returns the challenger's name.
+ * `check` (e.g. the operator's format rule) is asked about the challenge as it is shown right before
+ * the click; when it returns a reason, nothing is clicked and a SiteActionError with that reason is thrown.
+ * With a check, it fails closed: when that challenge is no longer shown, or it changed before the click,
+ * nothing is accepted. The click goes to the very Accept button whose challenge was checked (its ref:
+ * the client renders every challenge update as a new form, so a newer challenge's button never carries
+ * it) and never waits for a newly shown one. The server still accepts whatever that user has pending
+ * when its "/accept USER" arrives, so callers check the battle that started as well.
+ */
+export async function acceptChallenge(
+  site: ShowdownSite,
+  from?: string,
+  opts: { timeoutMs?: number; check?: (challenge: ChallengeInfo) => string | undefined } = {},
+): Promise<string> {
   const { page } = site;
   await requireNamed(site, 'accept a challenge');
-  const ch = await findIncoming(site, from, opts.timeoutMs ?? 5000);
+  let ch = await findIncoming(site, from, opts.timeoutMs ?? 5000);
   await ensureHome(site);
   await closePopups(site);
+  if (opts.check) {
+    // read it again right before clicking: the challenger may have replaced or withdrawn it meanwhile
+    const now = (await scrapeChallenges(site)).find((c) => c.state === 'received' && toID(c.user) === toID(ch.user));
+    if (!now?.acceptRef) throw new SiteActionError(`${ch.user}'s challenge is no longer shown (cancelled or replaced), so nothing was accepted.`);
+    ch = now;
+    const refused = opts.check(ch);
+    if (refused) throw new SiteActionError(refused);
+  }
   const uid = toID(ch.user);
-  const btn = pmWindow(page, uid).locator('.challenge button[name=acceptChallenge]').first();
+  const checkedRef = opts.check ? ch.acceptRef : undefined;
+  // with a check: the Accept button of the challenge that was checked, else the PM window's Accept button
+  const btn = checkedRef ? page.locator(refSelector(checkedRef)) : pmWindow(page, uid).locator('.challenge button[name=acceptChallenge]').first();
   await markPopups(page);
   const battlesBefore = new Set((await battleRoomIds(page)).map((b) => b.id));
-  await btn.click({ timeout: 5000 });
+  if (checkedRef) {
+    const changed = `${ch.user}'s challenge changed before Accept could be clicked, so nothing was accepted.`;
+    if ((await btn.count()) !== 1) throw new SiteActionError(changed);
+    try {
+      await btn.click({ timeout: 1000 });
+    } catch (err) {
+      if ((await btn.count().catch(() => 0)) !== 1) throw new SiteActionError(changed);
+      throw err;
+    }
+  } else await btn.click({ timeout: 5000 });
   const deadline = Date.now() + 10_000;
   for (;;) {
     const p = await newestPopup(site);
@@ -1050,6 +1104,106 @@ export async function readChat(site: ShowdownSite, roomId: string, opts: { curso
   }
   for (const e of entries) lines.push(...e.lines);
   return { lines, cursor: read.max };
+}
+
+// ---------------------------------------------------------------------------
+// Private messages (for harness code such as `serve`; the model uses chat / the page tools)
+// ---------------------------------------------------------------------------
+
+/** A private message the other user wrote, as their PM window shows it. */
+export interface PrivateMessage {
+  /** The sender's user id (the PM window's partner). */
+  userid: string;
+  /** The sender's name as shown (without the rank symbol). */
+  name: string;
+  /** The message as shown (the rendered text, not trimmed). Untrusted: written by another user. */
+  text: string;
+}
+
+/** Attribute that marks PM log lines readPrivateMessages has already returned (or skipped). */
+export const PM_READ_ATTR = 'data-shoggoth-pm-read';
+
+/**
+ * The private messages other users wrote since the last call, read from the client's PM windows the
+ * way a human sees them (oldest first). Only plain messages written by the window's partner count –
+ * `<div class="chat chatmessage-<partner id>"><strong>…<span class="username">NAME</span>:</strong>
+ * <em>TEXT</em></div>`, a direct child of the window's log, attributed by the client from the server's
+ * protocol (PageHelpers.chatAuthor), never by the text: your own lines, server and client lines, the
+ * server's "/log" lines ("X wants to battle!"), "/me", "/raw" and "/uhtml" boxes and anything nested
+ * inside a message are skipped. Every line looked at is marked (PM_READ_ATTR), so each is returned once.
+ */
+export async function readPrivateMessages(site: ShowdownSite): Promise<PrivateMessage[]> {
+  await ensurePageHelpers(site.page);
+  return site.page.evaluate((attr) => {
+    const h = (window as unknown as { __shoggoth: PageHelpers }).__shoggoth;
+    const app = (window as unknown as { app?: { user?: { get(k: string): unknown } } }).app;
+    const me = String(app?.user?.get('userid') ?? '');
+    const out: Array<{ userid: string; name: string; text: string }> = [];
+    for (const pm of Array.from(document.querySelectorAll('[id="room-"] .pmbox .pm-window[data-userid]'))) {
+      const partner = pm.getAttribute('data-userid') ?? '';
+      const inner = pm.querySelector(':scope > .pm-log > .inner');
+      if (!partner || !inner) continue;
+      for (const el of Array.from(inner.children)) {
+        if (el.hasAttribute(attr)) continue;
+        el.setAttribute(attr, '1');
+        const a = h.chatAuthor(el);
+        if (!a || a.mine || a.userid !== partner || (me && a.userid === me)) continue;
+        const kids = Array.from(el.children);
+        const strong = kids.find((k) => k.tagName === 'STRONG');
+        const em = kids.find((k) => k.tagName === 'EM');
+        // a plain message: the sender's name in <strong> (a "/me" line has a bullet there), the text in <em>
+        if (!strong || !em || !strong.querySelector('.username')) continue;
+        out.push({ userid: a.userid, name: a.name, text: em.textContent ?? '' });
+      }
+    }
+    return out;
+  }, PM_READ_ATTR);
+}
+
+/**
+ * Clear the log of the PM window with `user` the way a human does: type the client's own "/clear" into
+ * that window's box (the client empties the log itself and sends nothing to the server).
+ */
+export async function clearPrivateMessages(site: ShowdownSite, user: string): Promise<void> {
+  const uid = toID(user);
+  if (!uid) throw new SiteActionError('clearPrivateMessages needs a user.');
+  const t = await resolveChatTarget(site, `pm-${uid}`);
+  await focusChatTarget(site, t);
+  const box = await chatBox(site, t);
+  await typeIntoChat(box, '/clear');
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const left = await site.page.evaluate((sel) => document.querySelector(sel)?.children.length ?? 0, t.logSel);
+    if (!left) return;
+    if (Date.now() > deadline) throw new SiteActionError(`Typed /clear into the PM window with ${uid}, but its log still shows ${left} line${left === 1 ? '' : 's'}.`);
+    await sleep(POLL_MS);
+  }
+}
+
+/**
+ * Send a private message to `user` through their PM window (opened through "Find a user" if needed),
+ * as a human types it. For fixed harness messages: the text may not be a command (start with "/" or "!").
+ */
+export async function sendPrivateMessage(site: ShowdownSite, user: string, text: string): Promise<void> {
+  const msg = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!msg) throw new SiteActionError('sendPrivateMessage needs a message.');
+  if (/^[/!]/.test(msg)) throw new SiteActionError('sendPrivateMessage sends messages, not commands.');
+  await sendChat(site, `pm-${toID(user)}`, msg);
+}
+
+/** Click OK on every challenge its challenger cancelled ("X cancelled the challenge."). Returns how many. */
+export async function dismissCancelledChallenges(site: ShowdownSite): Promise<number> {
+  const cancelled = (await scrapeChallenges(site)).filter((c) => c.state === 'cancelled');
+  if (!cancelled.length) return 0;
+  await ensureHome(site);
+  let n = 0;
+  for (const c of cancelled) {
+    const btn = pmWindow(site.page, toID(c.user)).locator('.challenge button[name=dismissChallenge]').first();
+    if (!(await btn.count())) continue;
+    await btn.click({ timeout: 3000 }).catch(() => {});
+    n++;
+  }
+  return n;
 }
 
 /** Wait (without clicking anything) until the client shows the given room. */

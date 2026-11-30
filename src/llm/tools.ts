@@ -18,13 +18,14 @@ import { SiteData, type LookupKind } from '../data/site-data.js';
 import * as actions from '../site/actions.js';
 import * as battle from '../site/battle.js';
 import * as lobby from '../site/lobby.js';
-import { observeSite, renderSiteObservation, type ChallengeInfo } from '../site/observe.js';
+import { observeSite, readSearchState, renderSiteObservation, type ChallengeInfo } from '../site/observe.js';
 import type { ShowdownSite } from '../site/site.js';
 import type { BattleObservation, Logger, ToolResult } from '../types.js';
 import {
   CHAT_DISABLED,
   FORFEIT_DISABLED,
   LADDER_DISABLED,
+  NEW_BATTLES_DISABLED,
   PAGE_COMMANDS,
   PASSWORD_REFUSED,
   SECRET_ON_SCREEN,
@@ -32,9 +33,14 @@ import {
   activationKey,
   chatTextRefusal,
   clickRefusal,
+  describeAllowedFormats,
+  formatAllowed,
+  formatFromRoomId,
+  formatRefusal,
   isWorkOffline,
   keyRefusal,
   keyTextRefusal,
+  newBattlesAllowed,
   opponentAllowed,
   opponentRefusal,
   parseCommand,
@@ -51,6 +57,8 @@ import {
   DEFAULT_POLICY,
   createAgentState,
   defineTool,
+  redactSecrets,
+  secretsOf,
   type AgentState,
   type CredentialsProvider,
   type ShoggothTool,
@@ -147,11 +155,9 @@ function toolify(text: string): string {
   return out;
 }
 
-/** Never let a configured password reach model-visible text. */
+/** Never let a configured password (or another configured secret) reach model-visible text. */
 function redact(ctx: ToolContext, text: string): string {
-  const pw = ctx.credentials.password;
-  if (!pw || pw.length < 3) return text;
-  return text.split(pw).join('[redacted]');
+  return redactSecrets(text, secretsOf(ctx.credentials));
 }
 
 function errorText(err: unknown): string {
@@ -236,7 +242,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 // Policy (the checks live in policy-guard.ts, shared with the browser toolset executor)
 // ---------------------------------------------------------------------------
 
-export { chatTextRefusal, clickRefusal, parseCommand, type ElementContext, type ParsedCommand } from './policy-guard.js';
+export { chatTextRefusal, clickRefusal, formatAllowed, formatRefusal, parseCommand, type ElementContext, type ParsedCommand } from './policy-guard.js';
 
 /** Tool to use instead of a game-changing chat command. */
 const COMMAND_TOOL: Record<string, string> = {
@@ -276,6 +282,40 @@ function commandRefusal(policy: ToolPolicy, c: ParsedCommand): string | undefine
 
 function guardOptions(ctx: ToolContext): GuardOptions {
   return { localServer: !!ctx.site.options.serverOverride };
+}
+
+/**
+ * Under a format restriction, the battle that actually started is checked, not only the challenge: the
+ * server accepts whatever challenge a user has pending when "/accept USER" arrives, so a challenger can
+ * swap it after the check. Its format comes from the room id (a best-of series' room has none) and its
+ * custom rules from the battle's start ("Best of = 3" …). When it is not allowed, the harness forfeits
+ * it and closes its room (the model never decides that) and the returned refusal says not to play
+ * there; undefined when it may be played, or when there is no restriction.
+ */
+export async function startedBattleRefusal(ctx: Pick<ToolContext, 'site' | 'policy'>, roomId: string): Promise<string | undefined> {
+  const allowed = ctx.policy.allowedFormats;
+  if (!allowed?.length) return undefined;
+  const fmt = formatFromRoomId(roomId);
+  let rules: string | undefined;
+  if (fmt) {
+    try {
+      rules = await battle.battleCustomRules(ctx.site, roomId);
+    } catch (err) {
+      rules = `unreadable (${errorText(err)})`;
+    }
+  }
+  if (fmt && !rules && formatAllowed(ctx.policy, fmt)) return undefined;
+  let what: string;
+  try {
+    await battle.forfeitAndLeave(ctx.site, roomId);
+    what = 'the harness forfeited it and closed the room';
+  } catch (err) {
+    what = `the harness could not forfeit it (${errorText(err)}) – leave it alone`;
+  }
+  return (
+    `The battle that started (${roomId}: ${fmt ?? 'not a single battle'}${rules ? `, custom rules: ${rules}` : ''}) is not in a format the operator ` +
+    `allows (${describeAllowedFormats(allowed)}): the challenge was changed after it was checked. Do not play in that room; ${what}.`
+  );
 }
 
 /**
@@ -530,7 +570,7 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
         full_page: z.boolean().optional().describe('Capture the whole scrollable page instead of the viewport (default false).'),
       }),
       run: guard('screenshot', async (ctx, input) => {
-        if (await secretOnScreen(ctx.site.page, ctx.credentials.password)) return fail(SECRET_ON_SCREEN);
+        if (await secretOnScreen(ctx.site.page, secretsOf(ctx.credentials))) return fail(SECRET_ON_SCREEN);
         // whatever the site layer captured (format and data) is passed on as it is
         const image = await actions.screenshot(ctx.site, { ref: input.ref, fullPage: input.full_page });
         const vp = ctx.site.page.viewportSize();
@@ -794,6 +834,13 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       schema: z.object({ format: z.string().optional().describe('Format id or shown name, e.g. "gen9randombattle" or "[Gen 9] Random Battle" (default: the selected format).') }),
       run: guard('find_battle', async (ctx, input) => {
         if (!ctx.policy.allowLadder) return fail(LADDER_DISABLED);
+        if (!newBattlesAllowed(ctx.policy)) return fail(NEW_BATTLES_DISABLED);
+        if (ctx.policy.allowedFormats?.length) {
+          // without a format, the one selected on the main menu is searched
+          const format = input.format?.trim() || (await readSearchState(ctx.site)).selectedFormat?.id;
+          const r = formatRefusal(ctx.policy, format, 'search the ladder');
+          if (r) return fail(r);
+        }
         await lobby.searchBattle(ctx.site, input.format);
         return ok(`Searching for a ${input.format ?? 'battle'} opponent on the ladder. Call wait_for_battle to wait for the match (cancel_search to stop).`);
       }),
@@ -814,15 +861,26 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       description:
         'Challenge a user to a battle like a human: "Find a user" → their user card → Challenge → pick the format → Challenge. Returns once ' +
         'the challenge is pending. Then call wait_for_battle until they accept. The user must be online; you must be logged in. The operator ' +
-        'may restrict whom you can challenge.',
+        'may restrict whom you can challenge and in which formats.',
       schema: z.object({
         user: z.string().min(1).describe('Name of the user to challenge.'),
         format: z.string().optional().describe('Format id or shown name, e.g. "gen9randombattle" (default: the format pre-selected in the challenge form).'),
       }),
       run: guard('challenge', async (ctx, input) => {
+        if (!newBattlesAllowed(ctx.policy)) return fail(NEW_BATTLES_DISABLED);
         const r = opponentRefusal(ctx.policy, input.user, 'challenge');
         if (r) return fail(r);
-        await lobby.challenge(ctx.site, input.user, input.format);
+        if (ctx.policy.allowedFormats?.length) {
+          if (!input.format?.trim()) {
+            return fail(`The operator only allows these formats: ${describeAllowedFormats(ctx.policy.allowedFormats)}. Pass format (e.g. "gen9randombattle") so it can be checked.`);
+          }
+          const f = formatRefusal(ctx.policy, input.format, 'challenge');
+          if (f) return fail(f);
+        }
+        // the form's Challenge button is checked like a direct click (its format includes the draft's rule boxes)
+        await lobby.challenge(ctx.site, input.user, input.format, {
+          check: async (make) => clickRefusal(ctx.policy, (await probeGuard(make, { kind: 'self' })).target, guardOptions(ctx)),
+        });
         return ok(`Challenge sent to ${input.user}${input.format ? ` (${input.format})` : ''}. Call wait_for_battle to wait until they accept (cancel_challenge to withdraw it).`);
       }),
     }),
@@ -842,37 +900,62 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
       description:
         'Accept an incoming challenge (the Accept button in the challenger\'s PM window) and wait briefly for the battle room. Returns the ' +
         'battle room id when it opened (then call wait_for_turn), otherwise call wait_for_battle. If several users challenge you, pass from. ' +
-        'The operator may restrict whom you can battle – reject_challenge the others.',
+        'The operator may restrict whom you can battle and in which formats – reject_challenge the others.',
       schema: z.object({ from: z.string().optional().describe('Challenger to accept (default: the first incoming challenge you are allowed to accept).') }),
       run: guard('accept_challenge', async (ctx, input) => {
+        if (!newBattlesAllowed(ctx.policy)) return fail(NEW_BATTLES_DISABLED);
         let from = input.from?.trim() || undefined;
+        const formats = ctx.policy.allowedFormats?.length ? ctx.policy.allowedFormats : undefined;
+        const formatOf = (c: ChallengeInfo) => c.formatId ?? c.format;
         if (from) {
           const r = opponentRefusal(ctx.policy, from, 'accept challenges from');
           if (r) return fail(r);
-        } else if (ctx.policy.allowedOpponents?.length) {
+        }
+        if (!from && ctx.policy.allowedOpponents?.length) {
           const deadline = Date.now() + 5000;
           let incoming: ChallengeInfo[] = [];
           for (;;) {
             incoming = ((await lobby.listChallenges(ctx.site)) as ChallengeInfo[]).filter((c) => c.direction === 'incoming' && c.state === 'received');
-            const allowed = incoming.find((c) => opponentAllowed(ctx.policy, c.user));
+            const allowed = incoming.find((c) => opponentAllowed(ctx.policy, c.user) && formatAllowed(ctx.policy, formatOf(c)));
             if (allowed) {
               from = allowed.user;
               break;
             }
             if (Date.now() > deadline) {
+              const fromAllowed = incoming.filter((c) => opponentAllowed(ctx.policy, c.user));
               return fail(
-                incoming.length
-                  ? `You may only accept challenges from ${ctx.policy.allowedOpponents.join(', ')}; the incoming challenge${incoming.length > 1 ? 's are' : ' is'} from ${incoming.map((c) => c.user).join(', ')}. Reject ${incoming.length > 1 ? 'them' : 'it'} with reject_challenge.`
-                  : `No incoming challenge from ${ctx.policy.allowedOpponents.join(', ')} yet. Wait (wait / look) and try again.`,
+                fromAllowed.length
+                  ? formatRefusal(ctx.policy, formatOf(fromAllowed[0]!), 'accept challenges')!
+                  : incoming.length
+                    ? `You may only accept challenges from ${ctx.policy.allowedOpponents.join(', ')}; the incoming challenge${incoming.length > 1 ? 's are' : ' is'} from ${incoming.map((c) => c.user).join(', ')}. Reject ${incoming.length > 1 ? 'them' : 'it'} with reject_challenge.`
+                    : `No incoming challenge from ${ctx.policy.allowedOpponents.join(', ')} yet. Wait (wait / look) and try again.`,
               );
             }
             await sleep(250, ctx.signal);
           }
+        } else if (!from && formats) {
+          // the first challenge in an allowed format
+          const deadline = Date.now() + 5000;
+          for (;;) {
+            const incoming = ((await lobby.listChallenges(ctx.site)) as ChallengeInfo[]).filter((c) => c.direction === 'incoming' && c.state === 'received');
+            const allowed = incoming.find((c) => formatAllowed(ctx.policy, formatOf(c)));
+            if (allowed) {
+              from = allowed.user;
+              break;
+            }
+            if (incoming.length && Date.now() > deadline) return fail(formatRefusal(ctx.policy, formatOf(incoming[0]!), 'accept challenges')!);
+            if (Date.now() > deadline) return fail('No incoming challenge yet. Wait (wait / look) and try again.');
+            await sleep(250, ctx.signal);
+          }
         }
         const before = await battle.activeBattles(ctx.site).catch(() => [] as string[]);
-        const who = await lobby.acceptChallenge(ctx.site, from);
+        // the format is checked again on the challenge as it is shown right before Accept is clicked
+        const check = formats ? (c: ChallengeInfo) => formatRefusal(ctx.policy, formatOf(c), 'accept challenges') : undefined;
+        const who = await lobby.acceptChallenge(ctx.site, from, check ? { check } : {});
         try {
           const roomId = await lobby.waitForBattleStart(ctx.site, { timeoutMs: 15_000, signal: ctx.signal, ignore: before });
+          const refused = await startedBattleRefusal(ctx, roomId);
+          if (refused) return fail(refused);
           ctx.state.currentBattle = roomId;
           return ok(`Accepted ${who}'s challenge. Battle started: ${roomId} (${ctx.site.roomUrl(roomId)}). Call wait_for_turn to play.`);
         } catch (err) {
@@ -910,10 +993,12 @@ export function createTools(opts: CreateToolsOptions = {}): ShoggothTool[] {
           }
           throw err;
         }
-        ctx.state.currentBattle = roomId;
         if (roomId === known) {
           return ok(`Your battle ${roomId} is still in progress (${ctx.site.roomUrl(roomId)}) – call wait_for_turn to keep playing it. A new battle is only detected once this one has ended.`);
         }
+        const refused = await startedBattleRefusal(ctx, roomId);
+        if (refused) return fail(refused);
+        ctx.state.currentBattle = roomId;
         let vs = '';
         try {
           const obs = await battle.observeBattle(ctx.site, roomId, { maxLogLines: 1 });

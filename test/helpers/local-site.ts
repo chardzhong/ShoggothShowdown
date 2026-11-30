@@ -6,7 +6,7 @@ import type { Browser } from 'playwright';
 import { ShowdownSite, launchBrowser } from '../../src/site/site.js';
 import { silentLogger } from '../../src/util/logger.js';
 import type { SiteOptions } from '../../src/types.js';
-import { startLocalServer, type LocalServer } from './local-server.js';
+import { startLocalServer, type LocalServer, type LocalServerOptions } from './local-server.js';
 
 export interface LocalSiteEnv {
   server: LocalServer;
@@ -15,8 +15,9 @@ export interface LocalSiteEnv {
   close(): Promise<void>;
 }
 
-export async function startLocalSiteEnv(): Promise<LocalSiteEnv> {
-  const server = await startLocalServer();
+/** `serverOptions` are passed to startLocalServer (e.g. { autoconfirm: true } so test users can PM each other). */
+export async function startLocalSiteEnv(serverOptions: LocalServerOptions = {}): Promise<LocalSiteEnv> {
+  const server = await startLocalServer(serverOptions);
   const browser = await launchBrowser({});
   const sites: ShowdownSite[] = [];
   return {

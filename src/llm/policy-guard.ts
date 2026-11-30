@@ -47,7 +47,7 @@ export const CHAT_DISABLED =
 export const FORFEIT_DISABLED = 'Forfeiting is disabled by the operator. Keep playing the battle to its end.';
 export const MATCHMAKING_DISABLED =
   'Tournaments and open games pair you with opponents nobody chose, which the operator\'s rules do not allow ' +
-  '(laddering is off or only certain opponents are allowed). Battle via challenges instead.';
+  '(laddering is off, or only certain opponents or formats are allowed). Battle via challenges instead.';
 export const PASSWORD_REFUSED = 'Do not type passwords. Use the login tool – the harness supplies credentials without showing them to you.';
 export const VALUE_TOO_LONG =
   'The chat box holds more text than can be checked against the operator\'s rules, so it cannot be sent or typed into. Clear it first (select all, then Delete).';
@@ -57,6 +57,9 @@ export const RENAME_FORFEITS =
 export const LEAVE_FORFEITS =
   'Leaving a battle room you play in abandons the battle (the timer then ends it), and forfeiting is disabled by the operator. ' +
   'Keep playing; leave_battle closes a battle once it is over.';
+export const NEW_BATTLES_DISABLED =
+  'This session plays only the battle it was given: you may not challenge, accept or search for another battle ' +
+  '(reject other challenges with reject_challenge or their Reject button).';
 export const WORK_OFFLINE_REFUSED =
   'That is the "Work offline" button of the client\'s disconnected popup: it closes the only reconnect prompt for good. ' +
   'Call reconnect instead (it clicks the popup\'s "Reconnect" button), then take a fresh observation – the battle timer keeps running while you are disconnected.';
@@ -71,13 +74,20 @@ export interface GuardOptions {
 // Opponents
 // ---------------------------------------------------------------------------
 
+/** Whether a new battle may be started or accepted at all (ToolPolicy.allowNewBattles). */
+export function newBattlesAllowed(policy: Pick<ToolPolicy, 'allowNewBattles'>): boolean {
+  return policy.allowNewBattles !== false;
+}
+
 export function opponentAllowed(policy: ToolPolicy, user: string): boolean {
+  if (!newBattlesAllowed(policy)) return false;
   if (!policy.allowedOpponents?.length) return true;
   const id = toID(user);
   return policy.allowedOpponents.some((u) => toID(u) === id);
 }
 
 export function opponentRefusal(policy: ToolPolicy, user: string, verb: string): string | undefined {
+  if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
   if (opponentAllowed(policy, user)) return undefined;
   const next = /^accept/.test(verb)
     ? ' Reject that challenge instead (its Reject button, or reject_challenge).'
@@ -85,6 +95,89 @@ export function opponentRefusal(policy: ToolPolicy, user: string, verb: string):
       ? ' Challenge one of them instead.'
       : '';
   return `You may only ${verb} these users: ${policy.allowedOpponents!.join(', ')}. "${user}" is not one of them.${next}`;
+}
+
+// ---------------------------------------------------------------------------
+// Formats
+// ---------------------------------------------------------------------------
+
+/** The allowedFormats token that stands for every random-battle format (format ids containing "random"). */
+export const RANDOM_FORMATS_TOKEN = 'random';
+
+/** "gen9randombattle" / "[Gen 9] Random Battle" → its id, with the client's "gen9" default for an id without a generation. */
+function formatIds(format: string): string[] {
+  const id = toID(format);
+  if (!id) return [];
+  return /^gen\d/.test(id) ? [id] : [id, `gen9${id}`];
+}
+
+/**
+ * Whether `format` (a format id or shown name, e.g. "gen9randombattle" or "[Gen 9] Random Battle") may be
+ * played under the policy's allowedFormats: always without a restriction; with one, the format must be
+ * named there (compared by toID; the client reads an id without a generation as gen 9) or be a
+ * random-battle format (id containing "random") when the list has the token "random". A format with
+ * custom rules ("FORMAT@@@rules") and an empty or unreadable format are never allowed under a restriction.
+ */
+export function formatAllowed(policy: Pick<ToolPolicy, 'allowedFormats'>, format: string | null | undefined): boolean {
+  const allowed = policy.allowedFormats;
+  if (!allowed?.length) return true;
+  const raw = String(format ?? '').trim();
+  if (!raw || raw.includes('@@@')) return false;
+  const ids = formatIds(raw);
+  if (!ids.length) return false;
+  return allowed.some((a) => {
+    const t = toID(a);
+    if (!t) return false;
+    if (t === RANDOM_FORMATS_TOKEN) return ids.some((id) => id.includes('random'));
+    return formatIds(t).some((x) => ids.includes(x));
+  });
+}
+
+/** The allowed formats in words ("any Random Battle format (format ids containing \"random\", e.g. gen9randombattle)", "gen9ou"). */
+export function describeAllowedFormats(allowed: readonly string[]): string {
+  const parts = allowed.map((a) => (toID(a) === RANDOM_FORMATS_TOKEN ? 'any Random Battle format (format ids containing "random", e.g. gen9randombattle)' : toID(a))).filter(Boolean);
+  return [...new Set(parts)].join(', ');
+}
+
+/**
+ * Why `format` is refused under the policy's allowedFormats (undefined when it is allowed). `verb` says
+ * what was attempted ("challenge", "accept challenges", "search the ladder"); the message says which
+ * formats are allowed and what to do instead.
+ */
+export function formatRefusal(policy: Pick<ToolPolicy, 'allowedFormats'>, format: string | null | undefined, verb: string): string | undefined {
+  if (formatAllowed(policy, format)) return undefined;
+  const allowed = describeAllowedFormats(policy.allowedFormats!);
+  const raw = String(format ?? '').trim();
+  const what = !raw
+    ? 'The format could not be read, so it cannot be checked.'
+    : raw.includes('@@@')
+      ? `"${raw}" has custom rules (after "@@@"), which are not allowed.`
+      : `"${raw}" is not one of them.`;
+  const next = /^accept/.test(verb)
+    ? ' Reject that challenge instead (its Reject button, or reject_challenge).'
+    : /^challenge/.test(verb)
+      ? ' Challenge in one of those formats instead (pass format, e.g. "gen9randombattle").'
+      : /ladder/.test(verb)
+        ? ' Choose one of those formats first (find_battle with format, or the main menu\'s format button).'
+        : '';
+  return `The operator only allows these formats: ${allowed}. You may only ${verb} in them. ${what}${next}`;
+}
+
+/**
+ * Format id from a battle room id ("battle-gen9randombattle-123" → "gen9randombattle"); undefined for
+ * anything else (a best-of series' room "game-bestof3-…" included).
+ */
+export function formatFromRoomId(roomId: string): string | undefined {
+  return /^battle-([a-z0-9]+)-\d+/.exec(roomId)?.[1];
+}
+
+/** /accept cannot tell which format it accepts: refused under a format restriction. */
+export function acceptCommandFormatRefusal(policy: Pick<ToolPolicy, 'allowedFormats'>, cmd: string): string | undefined {
+  if (!policy.allowedFormats?.length) return undefined;
+  return (
+    `${cmd} cannot tell which format it accepts, and the operator only allows these formats: ${describeAllowedFormats(policy.allowedFormats)}. ` +
+    'Use accept_challenge or the challenge\'s Accept button instead (both check the format).'
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +332,29 @@ function beforeComma(args: string): string {
   return (i < 0 ? args : args.slice(0, i)).trim();
 }
 
+/** The text after the first comma, untrimmed inside ('' without a comma). */
+function afterCommaRaw(args: string): string {
+  const i = args.indexOf(',');
+  return i < 0 ? '' : args.slice(i + 1);
+}
+
+/** A challenge's format argument checked against allowedFormats (none given: nothing to check here). */
+function challengeFormatRefusal(policy: ToolPolicy, format: string): string | undefined {
+  if (!policy.allowedFormats?.length || !format.trim()) return undefined;
+  return formatRefusal(policy, format.trim(), 'challenge');
+}
+
+/** /makecustomchallenge's " | "-separated "key=value" arguments (lower-case keys). */
+function customChallengeArgs(args: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const part of args.split('|')) {
+    const eq = part.indexOf('=');
+    const key = (eq < 0 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (key) out.set(key, eq < 0 ? '' : part.slice(eq + 1).trim());
+  }
+  return out;
+}
+
 /** Room ids that are battles (or best-of series): leaving one you play in abandons it. */
 function isBattleRoom(room: string): boolean {
   const r = room.trim().toLowerCase();
@@ -359,15 +475,19 @@ function clientCommandRefusal(policy: ToolPolicy, text: string): string | undefi
   const id = toID(cmd);
   switch (id) {
     case 'accept': {
+      if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
       const user = toID(target);
-      if (!user) return policy.allowedOpponents?.length ? needsUser(`/${cmd.trim()}`, policy) : undefined;
-      return opponentRefusal(policy, user, 'accept challenges from');
+      if (!user) return policy.allowedOpponents?.length ? needsUser(`/${cmd.trim()}`, policy) : acceptCommandFormatRefusal(policy, `/${cmd.trim()}`);
+      return opponentRefusal(policy, user, 'accept challenges from') ?? acceptCommandFormatRefusal(policy, `/${cmd.trim()}`);
     }
     case 'chal':
     case 'chall':
     case 'challenge': {
+      // "/challenge USER" opens the draft form (sending it is a guarded makeChallenge click); a format given here is checked
+      if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
       const user = beforeComma(target);
-      return user ? opponentRefusal(policy, user, 'challenge') : undefined;
+      if (!user) return undefined;
+      return opponentRefusal(policy, user, 'challenge') ?? challengeFormatRefusal(policy, afterCommaRaw(target));
     }
     case 'nick':
       return target ? renameRefusal(policy) : undefined;
@@ -392,7 +512,7 @@ function pmBoxRefusal(policy: ToolPolicy, text: string, opts: GuardOptions, pmUs
     const cmd = (space > 0 ? t.slice(1, space) : t.slice(1)).toLowerCase();
     const data = space > 0 ? t.slice(space + 1) : '';
     if (cmd === 'nick') return data.trim() ? renameRefusal(policy) : undefined;
-    if (cmd === 'chal' || cmd === 'chall' || cmd === 'challenge') return opponentRefusal(policy, pmUser, 'challenge');
+    if (cmd === 'chal' || cmd === 'chall' || cmd === 'challenge') return opponentRefusal(policy, pmUser, 'challenge') ?? challengeFormatRefusal(policy, data);
   }
   for (const line of t.split('\n')) {
     const l = line.trim();
@@ -407,6 +527,11 @@ function needsUser(cmd: string, policy: ToolPolicy): string {
   const users = policy.allowedOpponents!;
   const example = /^\/acc/i.test(cmd) ? ` (e.g. "${cmd} ${users[0]}")` : '';
   return `${cmd} needs a user name here: you may only battle ${users.join(', ')}, so name one of them${example}.`;
+}
+
+/** Tournaments and open games pair you with opponents (and formats) nobody chose: only without either restriction. */
+function matchmakingAllowed(policy: ToolPolicy): boolean {
+  return policy.allowLadder && newBattlesAllowed(policy) && !policy.allowedOpponents?.length && !policy.allowedFormats?.length;
 }
 
 function renameRefusal(policy: ToolPolicy): string | undefined {
@@ -459,9 +584,13 @@ function commandRefusal(policy: ToolPolicy, c: ParsedCommand, opts: GuardOptions
       return c.args ? nested(c.args) : undefined;
     }
     case 'ladder':
-      return policy.allowLadder ? undefined : LADDER_DISABLED;
+      if (!policy.allowLadder) return LADDER_DISABLED;
+      // "/search FORMAT" searches; "/search" alone only cancels the searches
+      if (!newBattlesAllowed(policy) && c.args.trim()) return NEW_BATTLES_DISABLED;
+      // "/search FORMAT" searches that format ("/search" alone cancels the searches)
+      return policy.allowedFormats?.length && c.args.trim() ? formatRefusal(policy, c.args.trim(), 'search the ladder') : undefined;
     case 'matchmaking':
-      return policy.allowLadder && !policy.allowedOpponents?.length ? undefined : MATCHMAKING_DISABLED;
+      return matchmakingAllowed(policy) ? undefined : MATCHMAKING_DISABLED;
     case 'forfeit':
       return policy.allowForfeit ? undefined : FORFEIT_DISABLED;
     case 'rename':
@@ -482,13 +611,26 @@ function commandRefusal(policy: ToolPolicy, c: ParsedCommand, opts: GuardOptions
         'which counts as chatting (disabled). Type it into the battle\'s own chat box, or use the battle tools (timer, choose_move, undo_choice …).'
       );
     case 'challenge': {
+      if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
       const user = c.id === 'makecustomchallenge' ? (/(?:^|\|)\s*user\s*=\s*([^|]*)/i.exec(c.args)?.[1] ?? '').trim() : beforeComma(c.args);
-      if (!user) return policy.allowedOpponents?.length ? needsUser(`/${c.id}`, policy) : undefined;
-      return opponentRefusal(policy, user, 'challenge');
+      const who = user ? opponentRefusal(policy, user, 'challenge') : policy.allowedOpponents?.length ? needsUser(`/${c.id}`, policy) : undefined;
+      if (who) return who;
+      if (!policy.allowedFormats?.length) return undefined;
+      if (c.id === 'makecustomchallenge') {
+        // its rules (every argument but user and format) make a custom-rules challenge
+        const args = customChallengeArgs(c.args);
+        const rules = [...args.keys()].filter((k) => k !== 'user' && k !== 'format');
+        return formatRefusal(policy, rules.length ? `${args.get('format') ?? ''}@@@${rules.join(', ')}` : (args.get('format') ?? ''), 'challenge');
+      }
+      if (c.id === 'challenge' || c.id === 'chall' || c.id === 'chal') return challengeFormatRefusal(policy, afterCommaRaw(c.args));
+      return undefined;
     }
     case 'accept': {
       // the server accepts the named user's challenge – or, when that user is not online, the PM partner's
+      if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
       const named = beforeComma(c.args);
+      const fmt = acceptCommandFormatRefusal(policy, `/${c.id}`);
+      if (fmt) return fmt;
       if (!policy.allowedOpponents?.length) return undefined;
       if (!named && !lc.pmTarget) return needsUser(`/${c.id}`, policy);
       for (const u of [named, lc.pmTarget]) {
@@ -572,6 +714,14 @@ export interface ElementContext {
   implicitSubmits: ElementContext[];
   /** The "Work offline" button of a popup (the client's disconnected popup): activating it destroys the reconnect prompt. */
   workOffline: boolean;
+  /**
+   * The format a challenge or search button would use, read as the client does: in a PM window the
+   * first `button[name=format]` of the window (its challenge form; for a draft, with the custom rules
+   * its Best-of / Tera Type Preview / Item Clause checkboxes add as "@@@…"), for a "search" button
+   * the format button of its form (the main menu's format), else the enclosing challenge / battleform
+   * form's format button. Null when there is none (refused under a format restriction).
+   */
+  challengeFormat: string | null;
 }
 
 export type GuardProbeRequest =
@@ -669,6 +819,29 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
       }
     }
     const tour = el.closest('.tournament-join, .tournament-challenge-challenge, .tournament-challenge-accept');
+    // the format the client would use for this button (MainMenuRoom.search / acceptChallenge / makeChallenge)
+    const fmtValue = (b: Element | null | undefined): string | null => {
+      if (!b) return null;
+      const v = (b as HTMLButtonElement).value;
+      return typeof v === 'string' && v ? v : null;
+    };
+    let challengeFormat: string | null = null;
+    if (name === 'search') challengeFormat = fmtValue(form?.querySelector('button[name=format]'));
+    else if (pm) {
+      // $pmWindow.find('button[name=format]').val(): the first one – normally the challenge form's
+      const b = pm.querySelector('button[name=format]');
+      challengeFormat = b && b.closest('.challenge') ? fmtValue(b) : null;
+      if (challengeFormat && name === 'makeChallenge') {
+        // a draft adds these as custom rules when they are ticked (MainMenuRoom.makeChallenge)
+        const checked = (n: string) => !!(pm.querySelector(`input[name=${n}]`) as HTMLInputElement | null)?.checked;
+        const rules: string[] = [];
+        const bestOf = (pm.querySelector('input[name=bestofvalue]') as HTMLInputElement | null)?.value;
+        if (checked('bestof') && bestOf) rules.push(`Best of = ${bestOf}`);
+        if (checked('terapreview')) rules.push('Tera Type Preview');
+        if (checked('itemclause')) rules.push('Item Clause = 1');
+        if (rules.length) challengeFormat += `${challengeFormat.includes('@@@') ? ', ' : '@@@'}${rules.join(', ')}`;
+      }
+    } else challengeFormat = fmtValue(el.closest('.challenge form, form.battleform')?.querySelector('button[name=format]'));
     return {
       tag,
       name,
@@ -699,6 +872,7 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
         !!popup &&
         (tag === 'button' || (tag === 'input' && ['button', 'submit'].includes(type))) &&
         /^work offline$/i.test(collapse(he.innerText || el.textContent || (tag === 'input' ? input.value : ''))),
+      challengeFormat,
     };
   };
 
@@ -740,23 +914,28 @@ export function guardProbe(root: Element, req: GuardProbeRequest): GuardProbeRes
 /* eslint-enable */
 
 export const SECRET_ON_SCREEN =
-  'The configured password is shown on the page right now (as the value of a text field, or as text), so no screenshot is taken. ' +
-  'Clear or close that field first; never type or paste the password yourself.';
+  'The configured password is shown on the page right now, or another secret the operator configured is (as the value of a text field, ' +
+  'or as text), so no screenshot is taken. Clear or close that field first; never type or paste a password yourself.';
 
 /**
- * Whether `secret` (the configured password) is visible on the page: the value of a field that is not
- * a password field, or text. Screenshots would show it (text results are redacted, images cannot be).
+ * Whether a secret (the configured password, or another secret such as `serve`'s passphrase) is visible
+ * on the page: the value of a field that is not a password field, or text. Screenshots would show it
+ * (text results are redacted, images cannot be). Secrets shorter than 4 characters are not looked for.
  */
-export async function secretOnScreen(page: Page, secret: string | undefined): Promise<boolean> {
-  if (!secret || secret.length < 4) return false;
+export async function secretOnScreen(page: Page, secret: string | readonly (string | undefined)[] | undefined): Promise<boolean> {
+  // compared with whitespace runs collapsed on both sides (innerText shows "a  b" as "a b")
+  const list = (Array.isArray(secret) ? secret : [secret])
+    .filter((s): s is string => typeof s === 'string' && s.trim().length >= 4)
+    .map((s) => s.replace(/\s+/g, ' ').trim());
+  if (!list.length) return false;
   return page
-    .evaluate((s) => {
-      for (const el of Array.from(document.querySelectorAll('input, textarea'))) {
-        const f = el as HTMLInputElement;
-        if (f.type !== 'password' && typeof f.value === 'string' && f.value.includes(s)) return true;
-      }
-      return (document.body?.innerText ?? '').includes(s);
-    }, secret)
+    .evaluate((secrets) => {
+      const fields = Array.from(document.querySelectorAll('input, textarea')) as HTMLInputElement[];
+      const text = (document.body?.innerText ?? '').replace(/\s+/g, ' ');
+      return secrets.some(
+        (s) => text.includes(s) || fields.some((f) => f.type !== 'password' && typeof f.value === 'string' && f.value.replace(/\s+/g, ' ').includes(s)),
+      );
+    }, list)
     .catch(() => false);
 }
 
@@ -822,12 +1001,20 @@ export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | unde
   if (e.workOffline) return WORK_OFFLINE_REFUSED;
   const button = e.tag === 'button';
   // the client calls the room's method named like the button, wherever the button is (a bot's PM included)
-  if (button && e.name === 'search' && !policy.allowLadder) return LADDER_DISABLED;
+  if (button && e.name === 'search') {
+    if (!policy.allowLadder) return LADDER_DISABLED;
+    if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
+    const f = policy.allowedFormats?.length ? formatRefusal(policy, e.challengeFormat, 'search the ladder') : undefined;
+    if (f) return f;
+  }
   if (button && (e.name === 'forfeit' || e.name === 'leaveBattle' || e.name === 'replacePlayer') && !policy.allowForfeit) return FORFEIT_DISABLED;
   if (button && e.name === 'logout' && !policy.allowForfeit) return RENAME_FORFEITS;
-  if (button && e.name === 'joinBattle' && !(policy.allowLadder && !policy.allowedOpponents?.length)) return MATCHMAKING_DISABLED;
+  if (button && e.name === 'joinBattle' && !matchmakingAllowed(policy)) return MATCHMAKING_DISABLED;
   if (button && e.name === 'saveReplay' && opts.localServer) return LOCAL_REPLAY_REFUSED;
+  // the battle's "Rematch" opens a challenge draft for the opponent (sending it is a makeChallenge click)
+  if (button && e.name === 'closeAndRematch' && !newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
   if (e.name === 'acceptChallenge' || e.name === 'makeChallenge') {
+    if (!newBattlesAllowed(policy)) return NEW_BATTLES_DISABLED;
     const verb = e.name === 'acceptChallenge' ? 'accept challenges from' : 'challenge';
     if (e.pmUser) {
       const r = opponentRefusal(policy, e.pmUser, verb);
@@ -835,9 +1022,13 @@ export function clickRefusal(policy: ToolPolicy, e: ElementContext | null | unde
     } else if (policy.allowedOpponents?.length) {
       return `That button is not in a PM window, so it is not clear whom it would ${verb === 'challenge' ? 'challenge' : 'accept'}; you may only battle ${policy.allowedOpponents.join(', ')}.`;
     }
+    if (policy.allowedFormats?.length) {
+      const r = formatRefusal(policy, e.challengeFormat, e.name === 'acceptChallenge' ? 'accept challenges' : 'challenge');
+      if (r) return r;
+    }
   }
   // the tournament box's Join / Ready! buttons send /tournament join | challenge | acceptchallenge
-  if (e.tournament && !(policy.allowLadder && !policy.allowedOpponents?.length)) return MATCHMAKING_DISABLED;
+  if (e.tournament && !matchmakingAllowed(policy)) return MATCHMAKING_DISABLED;
   if (!policy.allowForfeit && forfeitConfirm(e)) return FORFEIT_DISABLED;
   if (e.sendText !== null) {
     const r = sendRefusal(policy, e.sendText, opts, e);

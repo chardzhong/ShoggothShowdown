@@ -1055,6 +1055,42 @@ describe('end of turn with unfinished work (agent-4)', () => {
   });
 });
 
+describe('FMT-2: a battle that starts during the run in a format that is not allowed', () => {
+  const room = 'battle-gen9challengecup1v1-7';
+  const note = 'The battle that started (battle-gen9challengecup1v1-7: gen9challengecup1v1) is not in a format the operator allows: forfeited.';
+
+  it('is not recorded as the run\'s battle; the harness note reaches Claude with the tool results of that turn', async () => {
+    calls.length = 0;
+    const checked: string[] = [];
+    const fake = new FakeAnthropic([{ content: [toolUse('echo', { text: 'clicked Accept' })] }, { content: [toolUse('echo', { text: 'next' })] }, done('ok')]);
+    const battles = {
+      // the room opens while the first tool call runs (e.g. a challenge swapped right before the server took the accept)
+      ...battleProbe({ rooms: () => (calls.length ? [room] : []) }),
+      refuseStarted: async (id: string) => {
+        checked.push(id);
+        return note;
+      },
+    };
+    const { agent, events } = makeAgent(fake, { battles, policy: { allowLadder: false, allowChat: false, allowForfeit: false, allowedFormats: ['random'] } });
+    const res = await agent.run('Accept the challenge.');
+    assert.deepEqual(checked, [room], 'checked once');
+    assert.deepEqual(lastUserTexts(fake.requests[1]!.params), [`[harness] ${note}`]);
+    assert.deepEqual(res.battles, [], 'never counted as a battle of the run');
+    assert.ok(events.some((e) => e.type === 'warning' && e.message === note));
+  });
+
+  it('without a format restriction nothing is checked', async () => {
+    calls.length = 0;
+    let asked = 0;
+    const fake = new FakeAnthropic([{ content: [toolUse('echo', { text: 'a' })] }, done('ok')]);
+    const battles = { ...battleProbe({ rooms: () => (calls.length ? [room] : []) }), refuseStarted: async () => (asked++, note) };
+    const { agent } = makeAgent(fake, { battles });
+    const res = await agent.run('Go.');
+    assert.equal(asked, 0);
+    assert.deepEqual(res.battles.map((b) => b.roomId), [room]);
+  });
+});
+
 describe('cost estimate (agent-5)', () => {
   it('prices current models, normalizes ids, and prices unknown models at the highest known rates', () => {
     const m = { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };

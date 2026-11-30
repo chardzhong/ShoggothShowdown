@@ -1,3 +1,5 @@
+import { describeAllowedFormats } from './policy-guard.js';
+
 /**
  * System prompt for the Claude agent. Kept frozen (no timestamps, no per-run data) so prompt caching
  * works; run-specific instructions go in the first user message. There are two variants, chosen once
@@ -78,6 +80,10 @@ export function goalMessage(opts: {
   allowLadder: boolean;
   allowChat: boolean;
   allowedOpponents?: string[];
+  /** The operator's allowedFormats (format ids and/or "random"). */
+  allowedFormats?: string[];
+  /** false: only the battle already running may be played (ToolPolicy.allowNewBattles). */
+  allowNewBattles?: boolean;
   serverNote?: string;
   /** Whether the browser toolset is offered (default true); false = the generic page tools. */
   browserToolset?: boolean;
@@ -89,6 +95,10 @@ export function goalMessage(opts: {
   lines.push(opts.allowLadder ? 'Laddering (Battle! / find_battle) is allowed.' : 'Do NOT search the ladder; only battle via challenges.');
   lines.push(opts.allowChat ? 'You may send short, friendly chat messages.' : 'Do not send chat messages (chat commands that only read data, like /dt, are fine).');
   if (opts.allowedOpponents?.length) lines.push(`Only battle these users: ${opts.allowedOpponents.join(', ')}. Reject other challenges.`);
+  if (opts.allowedFormats?.length) {
+    lines.push(`Only play these formats: ${describeAllowedFormats(opts.allowedFormats)}. Reject challenges in other formats (and with custom rules).`);
+  }
+  if (opts.allowNewBattles === false) lines.push('Play only the battle you were given: challenging, accepting or searching for another battle is refused.');
   if (opts.serverNote) lines.push(opts.serverNote);
   lines.push(
     browserToolset

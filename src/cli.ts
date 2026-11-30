@@ -3,6 +3,7 @@
  * shoggoth – command line for ShoggothShowdown.
  *
  *   shoggoth play        a Claude agent plays Pokémon Showdown through the real web client
+ *   shoggoth serve       stay online under one name; Claude plays whoever challenges it (passphrase-gated)
  *   shoggoth mcp         MCP server (stdio) exposing the same browser tools to any MCP client
  *   shoggoth observe     print what the page / a battle looks like (no LLM)
  *   shoggoth selfplay    two local players (heuristic or Claude) battle on a LOCAL server
@@ -23,7 +24,8 @@ import { SiteData } from './data/site-data.js';
 import { portInUse, startLocalServer, type LocalServer } from './dev/local-server.js';
 import { ClaudeAgent, GOAL_IMPOSSIBLE, browserGoneReason, type AnthropicLike, type ClaudeAgentOptions, type RunExtra } from './llm/agent.js';
 import { playHeuristicBattle } from './llm/heuristic.js';
-import type { AgentEvent, AgentRunResult, CredentialsProvider, Effort, ToolPolicy } from './llm/tool-types.js';
+import { describeAllowedFormats, formatAllowed } from './llm/policy-guard.js';
+import { redactSecrets, type AgentEvent, type AgentRunResult, type CredentialsProvider, type Effort, type ToolPolicy } from './llm/tool-types.js';
 import { runMcpStdio } from './mcp/server.js';
 import { navigate } from './site/actions.js';
 import { activeBattles, leaveBattle, observeBattle, renderBattle } from './site/battle.js';
@@ -32,6 +34,27 @@ import { observeSite, renderSiteObservation } from './site/observe.js';
 import { ShowdownSite, launchBrowser } from './site/site.js';
 import type { BattleObservation, Logger, ServerOverride, SiteOptions } from './types.js';
 import { createLogger, type LogLevel } from './util/logger.js';
+import {
+  DEFAULT_AUTH_MINUTES,
+  DEFAULT_MAX_COST_PER_GAME_USD,
+  DEFAULT_SERVE_FORMATS,
+  MIN_PASSPHRASE_LENGTH,
+  PASSPHRASE_ENV,
+  ServeFatalError,
+  createServeClient,
+  describeAccess,
+  howToPlay,
+  passphraseProblem,
+  renderServeSummary,
+  runServe,
+  serveGoal,
+  type GameOutcome,
+  type GameStart,
+  type ServeClient,
+  type ServeClientOptions,
+  type ServeConfig,
+  type ServeResult,
+} from './serve.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -81,6 +104,8 @@ export interface PlayOptions extends BrowserFlags {
   server: ServerChoice;
   allowChat: boolean;
   allowLadder: boolean;
+  /** --formats: ToolPolicy.allowedFormats (format ids and/or "random"); unset = any format. */
+  formats?: string[];
   browserToolset: boolean;
   showThinking: boolean;
   json: boolean;
@@ -90,8 +115,25 @@ export interface McpCliOptions extends BrowserFlags {
   server: ServerChoice;
   allowLadder: boolean;
   allowChat: boolean;
+  /** --formats: ToolPolicy.allowedFormats; unset = any format. */
+  formats?: string[];
   username?: string;
   password?: string;
+}
+
+/** `serve`: who may play comes from ServeConfig; the passphrase only ever from the environment. */
+export interface ServeCliOptions extends BrowserFlags, ServeConfig {
+  password?: string;
+  /** The environment variable the passphrase was read from. */
+  passphraseEnv: string;
+  model: string;
+  effort: Effort;
+  maxSteps?: number;
+  server: ServerChoice;
+  allowChat: boolean;
+  browserToolset: boolean;
+  showThinking: boolean;
+  json: boolean;
 }
 
 export interface ObserveOptions extends BrowserFlags {
@@ -125,7 +167,8 @@ export type ParsedCli =
   | { command: 'mcp'; options: McpCliOptions; notices: string[] }
   | { command: 'observe'; options: ObserveOptions; notices: string[] }
   | { command: 'selfplay'; options: SelfplayOptions; notices: string[] }
-  | { command: 'local-server'; port: number; verbose: boolean; notices: string[] };
+  | { command: 'serve'; options: ServeCliOptions; notices: string[] }
+  | { command: 'local-server'; port: number; verbose: boolean; autoconfirm?: boolean; notices: string[] };
 
 export interface CliIO {
   out(text: string): void;
@@ -159,6 +202,15 @@ export interface CliDeps {
     roomId: string,
     opts: { signal?: AbortSignal; onDecision?: (text: string) => void },
   ) => Promise<Pick<BattleObservation, 'ended'>>;
+  /** `serve`: the client the loop drives (tests inject a fake; default createServeClient over openSite). */
+  createServeClient?: (opts: ServeClientOptions) => ServeClient;
+  /** `serve`: how often the idle loop looks at PMs and challenges (default 1000 ms). */
+  servePollMs?: number;
+  /**
+   * `serve` on the official server: whether the name a passphrase came from is registered (default: its
+   * public profile on pokemonshowdown.com, SiteData.registered).
+   */
+  senderRegistered?: (user: string) => Promise<boolean>;
 }
 
 /** What `play` needs from the agent. */
@@ -189,6 +241,7 @@ Usage: shoggoth <command> [options]
 
 Commands:
   play          a Claude agent plays on play.pokemonshowdown.com (or a local server)
+  serve         stay online under one name and let people challenge it; Claude plays each battle
   mcp           run an MCP server (stdio) so any MCP client can drive the browser
   observe       print what the page or a battle looks like (no LLM)
   selfplay      two local players (heuristic or Claude) battle on a LOCAL server
@@ -198,13 +251,15 @@ Commands:
 Examples:
   shoggoth play --challenge SomeFriend --games 1 --headed
   shoggoth play --accept SomeFriend --format gen9randombattle
+  SHOGGOTH_PASSPHRASE=… shoggoth serve --username ShoggothBot
   shoggoth mcp --headed
   shoggoth selfplay --games 1
   shoggoth observe --screenshot page.png
 
-Environment: ANTHROPIC_API_KEY (play/selfplay with Claude), PS_USERNAME / PS_PASSWORD (account),
-SHOGGOTH_LOG (debug|info|warn|error|silent), HTTPS_PROXY. A .env file in the current directory is loaded
-(for mcp: the .env in the ShoggothShowdown directory, not in the MCP client's working directory).
+Environment: ANTHROPIC_API_KEY (play/serve/selfplay with Claude), PS_USERNAME / PS_PASSWORD (account),
+SHOGGOTH_PASSPHRASE (serve), SHOGGOTH_LOG (debug|info|warn|error|silent), HTTPS_PROXY. A .env file in
+the current directory is loaded (for mcp: the .env in the ShoggothShowdown directory, not in the MCP
+client's working directory).
 Run "shoggoth help <command>" for the options of a command.`,
 
   play: `Usage: shoggoth play [options]
@@ -218,7 +273,9 @@ What to do (one of these, or --goal):
   --ladder               play ladder games (implies --allow-ladder; on the official server, read the
                          notice it prints)
   --games N              number of battles (default 1)
-  --format F             format id (default ${DEFAULT_FORMAT})
+  --format F             format id (default ${DEFAULT_FORMAT}; must be one of --formats when given)
+  --formats LIST         only play these formats: comma-separated format ids and/or "random" (any Random
+                         Battle format); challenges in other formats or with custom rules are refused
 
 Account:
   --username U           account name (default $PS_USERNAME); without one the agent picks a free name
@@ -261,6 +318,7 @@ Serve the browser tools over MCP (stdio). The browser opens on the first tool ca
 ${SERVER_HELP}
   --allow-ladder         allow ladder searches (find_battle); off by default
   --allow-chat           allow chat messages; off by default
+  --formats LIST         only play these formats: comma-separated format ids and/or "random"
   --username U           account for the login tool (default $PS_USERNAME; password from $PS_PASSWORD
                          unless PS_USERNAME names a different account)
   -v, --verbose          debug logging (stderr)
@@ -304,16 +362,102 @@ log in with two names, P1 challenges P2, P2 accepts, both play through the web U
   --json                 print the results as JSON on stdout
   -v, --verbose          print every decision`,
 
+  serve: `Usage: shoggoth serve --username NAME [options]
+
+Stay online on Pokémon Showdown as NAME and let people challenge it: Claude (default model ${DEFAULT_MODEL})
+plays every battle it accepts, one at a time. While it waits, only the harness runs: it reads private
+messages and challenges about once a second and makes no API calls. It is online only while this runs.
+
+How people play it: on play.pokemonshowdown.com, "Find a user" → NAME → "Chat": send the passphrase as a
+private message → "Challenge" → choose a Random Battle format (or one of --formats) → "Challenge".
+Showdown only delivers private messages to registered names: for a passphrase, NAME must be a registered
+account (its password in $PS_PASSWORD; register it in the client's Options menu). The passphrase must come
+from a registered name too (autoconfirmed users may PM from unregistered alts, but anyone could take such a
+name later, so serve ignores a passphrase from one). An unregistered NAME works with --from or --anyone,
+but sends no replies.
+
+Who may play (one of these is required):
+  ${PASSPHRASE_ENV}=…  the passphrase, from the environment only (never a command-line value): a user
+                         who sends the bot a private message whose text, trimmed, is exactly the passphrase
+                         (case-sensitive, at least ${MIN_PASSPHRASE_LENGTH} characters, no tabs or runs of spaces) may play;
+                         5 wrong ones within 15 minutes and their PMs are ignored for 15 minutes; 20 wrong ones
+                         from everyone within 15 minutes pause all passphrase checks for 15 minutes
+  --passphrase-env VAR   read the passphrase from the environment variable VAR instead
+  --from USER[,USER…]    only these users (with a passphrase: they must also have sent it)
+  --anyone               neither: anyone who finds the name may play, at your API cost
+  --auth-minutes N       how long a correct passphrase lets its sender play (default ${DEFAULT_AUTH_MINUTES}); a battle that
+                         started in time is always played to its end
+
+Account:
+  --username NAME        the name to play under (default $PS_USERNAME; required); an unregistered name needs
+                         no password, a registered one uses $PS_PASSWORD
+
+Games:
+  --formats LIST         allowed formats: comma-separated format ids and/or "random" (default: random – any
+                         Random Battle format); other formats and custom rules are rejected
+  --games N              stop after N battles (default: no limit)
+  --max-cost-per-game USD  the agent's cost cap for one battle (default ${DEFAULT_MAX_COST_PER_GAME_USD}); a battle Claude
+                         leaves unfinished is played out by the harness's heuristic player
+  --max-cost USD         stop once the games together cost USD (the battle in progress is finished first)
+  --quiet                send no replies (by default the harness answers in a private message, at most
+                         once per user and kind every 10 minutes: passphrase accepted, challenge rejected
+                         and why, locked out, busy; never the model, and wrong passphrases get no answer)
+  --model M, --effort E, --max-steps N, --no-browser-toolset, --show-thinking   (the agent)
+  --allow-chat           let the agent chat (short, friendly messages); off by default
+
+Browser / server:
+  --headed, --slow-mo MS
+${SERVER_HELP}
+
+Output:
+  --json                 print the summary of all games as JSON on stdout
+  -v, --verbose          more detail
+
+Laddering stays off and chat stays off for the model (unless --allow-chat), and it may only play the battle
+it was given (no other challenge, accept or search); the harness's fixed replies are not model output. The
+battle that starts is checked as well (Showdown's accept takes whatever challenge is pending): one in a
+format that is not allowed is forfeited by the harness, never played. The name is identifiable as a bot: the official client marks automated play.
+The passphrase never reaches the model or the logs: a correct one is cleared from the PM window at once.
+Stop with Ctrl-C or SIGTERM (a battle in progress is not forfeited). To keep it running after you log
+out, start it with setsid and a log file (see the README).
+Exit status: 0 stopped (signal, --games or --max-cost); 1 fatal error (cannot open the browser, log in or
+stay online); 2 usage or configuration error (no API key, no passphrase / --from / --anyone, a passphrase
+for an unregistered name on the official server, bad options).`,
+
   'local-server': `Usage: shoggoth local-server [PORT]
 
 Run a local Pokémon Showdown server (from the pokemon-showdown devDependency) on 127.0.0.1:PORT
-(default 8000) until Ctrl-C. Use it with --server-port PORT, or selfplay --port PORT.`,
+(default 8000) until Ctrl-C. Use it with --server-port PORT, or selfplay --port PORT.
+
+  --autoconfirm          treat every named user as autoconfirmed (like a registered account), so test
+                         users can send each other private messages (serve's passphrase needs them)`,
 };
 
 export const LADDER_NOTICE =
   'Notice: laddering is enabled. The official Showdown client marks automated play (it attaches interaction telemetry to every ' +
   'choice), and Showdown lets players opt out of being matched with bots, so this account will be identifiable as a bot. ' +
   'Only ladder with an account you are comfortable having identified as a bot, keep it sportsmanlike, and follow https://pokemonshowdown.com/rules.';
+export const PASSPHRASE_FLAG_REFUSED =
+  'serve takes no --passphrase on the command line (other users of this machine can read command lines in process lists). ' +
+  `Put it in the environment instead: export ${PASSPHRASE_ENV}=… (or name another variable with --passphrase-env VAR).`;
+export const SERVE_NEEDS_ACCESS =
+  'serve needs to know who may play. Set a passphrase in the environment (export ' + PASSPHRASE_ENV + '=…; people then send it to the bot in a ' +
+  'private message before they challenge it), and/or list the users with --from USER[,USER…]. To let anyone who finds the name play, pass --anyone.';
+export const ANYONE_NOTICE =
+  'Notice: --anyone – anyone who finds this name can challenge it and make Claude play, at your API cost. ' +
+  'Use a passphrase (' + PASSPHRASE_ENV + ') or --from to limit who may play, and --max-cost / --max-cost-per-game to cap the spend.';
+/** serve with a passphrase under an unregistered name on the official server: nobody could PM it the passphrase. */
+export function unregisteredPassphraseError(username: string, passphraseEnv = PASSPHRASE_ENV): string {
+  return (
+    `${username} is an unregistered name (no password is configured), and Showdown does not deliver private messages to unregistered names ` +
+    `("That user is unregistered and cannot be PMed"), so nobody could send it the passphrase from ${passphraseEnv}. Register the name ` +
+    '(in the client: Options → Register; it is free), then give its password in PS_PASSWORD – or, without a passphrase, ' +
+    'let only certain users play with --from USER[,USER…] (registered names cannot be taken by others), or everyone with --anyone.'
+  );
+}
+export const SERVE_BOT_NOTICE =
+  'Notice: the official client marks automated play (it attaches interaction telemetry to every choice), so this name is identifiable as a bot. ' +
+  'Laddering stays off; it only plays users who challenge it. Follow https://pokemonshowdown.com/rules.';
 export const PASSWORD_FLAG_WARNING =
   'Warning: --password is visible to other users of this machine in process lists and may end up in your shell history. Prefer the PS_PASSWORD environment variable.';
 
@@ -354,9 +498,10 @@ const SPECS: Record<string, Record<string, OptSpec>> = {
     games: { type: 'string' },
     'allow-chat': { type: 'boolean' },
     'allow-ladder': { type: 'boolean' },
+    formats: { type: 'string' },
     json: { type: 'boolean' },
   },
-  mcp: { ...COMMON, ...BROWSER, ...SERVER, ...ACCOUNT, 'allow-ladder': { type: 'boolean' }, 'allow-chat': { type: 'boolean' } },
+  mcp: { ...COMMON, ...BROWSER, ...SERVER, ...ACCOUNT, 'allow-ladder': { type: 'boolean' }, 'allow-chat': { type: 'boolean' }, formats: { type: 'string' } },
   observe: { ...COMMON, ...BROWSER, ...SERVER, ...ACCOUNT, battle: { type: 'string' }, screenshot: { type: 'string' }, json: { type: 'boolean' } },
   selfplay: {
     ...COMMON,
@@ -369,7 +514,24 @@ const SPECS: Record<string, Record<string, OptSpec>> = {
     port: { type: 'string' },
     json: { type: 'boolean' },
   },
-  'local-server': { ...COMMON },
+  'local-server': { ...COMMON, autoconfirm: { type: 'boolean' } },
+  serve: {
+    ...COMMON,
+    ...BROWSER,
+    ...SERVER,
+    ...ACCOUNT,
+    ...MODEL,
+    'passphrase-env': { type: 'string' },
+    from: { type: 'string' },
+    anyone: { type: 'boolean' },
+    'auth-minutes': { type: 'string' },
+    formats: { type: 'string' },
+    games: { type: 'string' },
+    'max-cost-per-game': { type: 'string' },
+    quiet: { type: 'boolean' },
+    'allow-chat': { type: 'boolean' },
+    json: { type: 'boolean' },
+  },
 };
 
 /** Options whose value is optional: "--local" / "--local 8000", "--accept" / "--accept USER". */
@@ -405,6 +567,7 @@ type Values = Record<string, string | boolean | string[] | undefined>;
 
 function parseFlags(command: string, argv: string[]): { values: Values; positionals: string[] } {
   const options = SPECS[command]!;
+  if (command === 'serve' && argv.some((a) => a === '--passphrase' || a.startsWith('--passphrase='))) throw new CliError(PASSPHRASE_FLAG_REFUSED);
   try {
     const r = parseArgs({ args: normalizeOptionalValues(argv), options, allowPositionals: true, strict: true });
     return { values: r.values as Values, positionals: r.positionals };
@@ -467,6 +630,36 @@ function formatOf(v: Values): string {
   if (f === undefined) return DEFAULT_FORMAT;
   if (!toID(f)) throw new CliError('--format needs a format such as gen9randombattle.');
   return f;
+}
+
+/** --formats LIST: comma-separated format ids and/or "random" (toID'd, duplicates dropped); undefined without the flag. */
+export function formatsOf(v: Values): string[] | undefined {
+  const s = str(v, 'formats');
+  if (s === undefined) return undefined;
+  const out: string[] = [];
+  for (const part of s.split(',')) {
+    const f = part.trim();
+    if (!f) continue;
+    if (f.includes('@@@')) throw new CliError(`--formats takes format ids without custom rules (got "${f}").`);
+    const id = toID(f);
+    if (!id) throw new CliError(`--formats: "${f}" is not a format id.`);
+    if (!out.includes(id)) out.push(id);
+  }
+  if (!out.length) throw new CliError('--formats needs a comma-separated list of format ids and/or "random" (any Random Battle format), e.g. --formats random or --formats gen9randombattle,gen9ou.');
+  return out;
+}
+
+/** --from USER[,USER…] */
+function usersOf(v: Values, key: string): string[] | undefined {
+  const s = str(v, key);
+  if (s === undefined) return undefined;
+  const users = s.split(',').map((u) => u.trim()).filter(Boolean);
+  if (!users.length) throw new CliError(`--${key} needs one or more user names (comma-separated).`);
+  for (const u of users) {
+    if (!toID(u)) throw new CliError(`--${key}: "${u}" is not a user name.`);
+    if (u.length > 18) throw new CliError(`--${key}: "${u}" is longer than 18 characters, so it is not a user name.`);
+  }
+  return users;
 }
 
 function playerOf(v: Values, key: 'p1' | 'p2'): PlayerKind {
@@ -542,9 +735,9 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
   if (first === undefined || first === '-h' || first === '--help') return { command: 'help' };
   if (first === '--version' || first === '-V' || first === 'version') return { command: 'version' };
   if (first === 'help') return { command: 'help', topic: args[1] };
-  if (first.startsWith('-')) throw new CliError(`Unknown option "${first}" – give a command first (play, mcp, observe, selfplay, local-server).`);
+  if (first.startsWith('-')) throw new CliError(`Unknown option "${first}" – give a command first (play, serve, mcp, observe, selfplay, local-server).`);
   const command = first;
-  if (!SPECS[command]) throw new CliError(`Unknown command "${command}". Commands: play, mcp, observe, selfplay, local-server.`);
+  if (!SPECS[command]) throw new CliError(`Unknown command "${command}". Commands: play, serve, mcp, observe, selfplay, local-server.`);
   const { values: v, positionals } = parseFlags(command, args.slice(1));
   if (bool(v, 'help')) return { command: 'help', topic: command };
   const notices: string[] = [];
@@ -572,6 +765,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       const server = serverOf(v);
       if (allowLadder && server.kind === 'official') notices.push(LADDER_NOTICE);
       const account = resolveAccount(v, env, notices);
+      const formats = formatsOf(v);
       const goal = str(v, 'goal');
       if (goal !== undefined && !goal.trim()) throw new CliError('--goal needs some text.');
       if (goal !== undefined && str(v, 'games') !== undefined) notices.push('Note: --games is ignored with --goal; say how many games to play in the goal text.');
@@ -588,6 +782,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
         server,
         allowChat: bool(v, 'allow-chat'),
         allowLadder,
+        ...(formats ? { formats } : {}),
         browserToolset: !bool(v, 'no-browser-toolset'),
         showThinking: bool(v, 'show-thinking'),
         json: bool(v, 'json'),
@@ -595,6 +790,12 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
         slowMo: int(v, 'slow-mo', 0, 10_000),
         verbose,
       };
+      if (formats && !formatAllowed({ allowedFormats: formats }, options.format)) {
+        throw new CliError(
+          `--format ${options.format} is not one of the allowed --formats (${describeAllowedFormats(formats)}). Give a --format that is` +
+            `${str(v, 'format') === undefined ? ` (the default is ${DEFAULT_FORMAT})` : ''}.`,
+        );
+      }
       buildGoal(options); // validates that there is something to do
       return { command, options, notices };
     }
@@ -602,10 +803,12 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       const server = serverOf(v);
       const allowLadder = bool(v, 'allow-ladder');
       if (allowLadder && server.kind === 'official') notices.push(LADDER_NOTICE);
+      const formats = formatsOf(v);
       const options: McpCliOptions = {
         server,
         allowLadder,
         allowChat: bool(v, 'allow-chat'),
+        ...(formats ? { formats } : {}),
         ...resolveAccount(v, env, notices),
         headed: bool(v, 'headed'),
         slowMo: int(v, 'slow-mo', 0, 10_000),
@@ -654,13 +857,93 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       };
       return { command, options, notices };
     }
+    case 'serve':
+      return { command, options: parseServe(v, env, notices, verbose), notices };
     case 'local-server': {
       if (positionals.length > 1) throw new CliError(`local-server: unexpected argument "${positionals[1]}".`);
-      return { command, port: positionals[0] === undefined ? 8000 : port(positionals[0], 'local-server PORT'), verbose, notices };
+      return { command, port: positionals[0] === undefined ? 8000 : port(positionals[0], 'local-server PORT'), verbose, ...(bool(v, 'autoconfirm') ? { autoconfirm: true } : {}), notices };
     }
     default:
       throw new CliError(`Unknown command "${command}".`);
   }
+}
+
+/** `serve`'s options (see HELP.serve). The passphrase comes only from the environment. */
+function parseServe(v: Values, env: NodeJS.ProcessEnv, notices: string[], verbose: boolean): ServeCliOptions {
+  const account = resolveAccount(v, env, notices);
+  if (!account.username) throw new CliError('serve needs the name to play under: --username NAME (or PS_USERNAME). An unregistered name needs no password.');
+  const envFlag = str(v, 'passphrase-env');
+  const passphraseEnv = envFlag?.trim() || PASSPHRASE_ENV;
+  if (envFlag !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(passphraseEnv)) {
+    throw new CliError(`--passphrase-env needs the name of an environment variable, such as ${PASSPHRASE_ENV} (got "${envFlag}").`);
+  }
+  const raw = env[passphraseEnv];
+  if (envFlag !== undefined && !raw) throw new CliError(`--passphrase-env ${passphraseEnv}: the environment variable ${passphraseEnv} is not set (or empty).`);
+  const passphrase = raw ? raw : undefined;
+  if (passphrase) {
+    const problem = passphraseProblem(passphrase);
+    if (problem) throw new CliError(`${passphraseEnv}: ${problem}`);
+  }
+  const from = usersOf(v, 'from');
+  const anyone = bool(v, 'anyone');
+  if (!passphrase && !from && !anyone) throw new CliError(SERVE_NEEDS_ACCESS);
+  if (anyone && (passphrase || from)) {
+    const what = passphrase ? `a passphrase is set (${passphraseEnv})` : '--from is given';
+    throw new CliError(`--anyone lets everyone play, but ${what} as well. Drop --anyone${passphrase ? `, or unset ${passphraseEnv}` : ', or --from'}.`);
+  }
+  if (anyone) notices.push(ANYONE_NOTICE);
+  const server = serverOf(v);
+  let quiet = bool(v, 'quiet');
+  if (server.kind === 'official') {
+    notices.push(SERVE_BOT_NOTICE);
+    // Showdown only delivers PMs to registered (or autoconfirmed) names, and only they can send them
+    if (passphrase && !account.password) throw new CliError(unregisteredPassphraseError(account.username, passphraseEnv));
+    if (!account.password && !quiet) {
+      quiet = true;
+      notices.push(`Note: ${account.username} is an unregistered name (no password), and Showdown does not let unregistered names send private messages, so no replies are sent (as with --quiet).`);
+    }
+    if (passphrase) {
+      notices.push(
+        'Note: only registered names can send the passphrase successfully: Showdown lets autoconfirmed users PM from unregistered alts, ' +
+          'but serve ignores a passphrase from an unregistered name, since anyone could take that name afterwards.',
+      );
+    }
+  } else if (server.kind === 'existing' && passphrase) {
+    notices.push(
+      `Note: Showdown only delivers private messages between registered or autoconfirmed users. A local test server has no accounts, so the passphrase only ` +
+        `works if that server was started with "shoggoth local-server ${server.port} --autoconfirm" (serve --local does this itself).`,
+    );
+  }
+  const maxCostUsd = money(v, 'max-cost');
+  const maxCostPerGameUsd = money(v, 'max-cost-per-game') ?? DEFAULT_MAX_COST_PER_GAME_USD;
+  if (maxCostUsd !== undefined && maxCostUsd < maxCostPerGameUsd) {
+    notices.push(`Note: --max-cost (USD ${maxCostUsd}) is below the per-game cap (USD ${maxCostPerGameUsd}); the battle that reaches it is still played to its end.`);
+  }
+  return {
+    username: account.username,
+    ...(account.password ? { password: account.password } : {}),
+    ...(passphrase ? { passphrase } : {}),
+    passphraseEnv,
+    ...(from ? { from } : {}),
+    anyone,
+    authMinutes: int(v, 'auth-minutes', 1, 7 * 24 * 60) ?? DEFAULT_AUTH_MINUTES,
+    formats: formatsOf(v) ?? [...DEFAULT_SERVE_FORMATS],
+    games: int(v, 'games', 1, 100_000),
+    maxCostPerGameUsd,
+    maxCostUsd,
+    quiet,
+    model: str(v, 'model')?.trim() || DEFAULT_MODEL,
+    effort: effortOf(v),
+    maxSteps: int(v, 'max-steps', 1, 100_000),
+    server,
+    allowChat: bool(v, 'allow-chat'),
+    browserToolset: !bool(v, 'no-browser-toolset'),
+    showThinking: bool(v, 'show-thinking'),
+    json: bool(v, 'json'),
+    headed: bool(v, 'headed'),
+    slowMo: int(v, 'slow-mo', 0, 10_000),
+    verbose,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -694,19 +977,23 @@ function indent(text: string, pad = '  '): string {
     .join('\n');
 }
 
-/** Never print a configured password. */
-function redactor(secret?: string): (text: string) => string {
-  if (!secret || secret.length < 3) return (t) => t;
-  return (t) => t.split(secret).join('[redacted]');
+/**
+ * Never print a configured password (or another configured secret, such as serve's passphrase); runs of
+ * whitespace in a secret also match collapsed whitespace (text read from the page shows "a  b" as "a b").
+ */
+export function redactor(secret?: string | readonly (string | undefined)[]): (text: string) => string {
+  const list = (Array.isArray(secret) ? secret : [secret]).filter((x): x is string => typeof x === 'string' && x.trim().length >= 3);
+  if (!list.length) return (t) => t;
+  return (t) => redactSecrets(t, list);
 }
 
 /** Turns AgentEvents into readable stderr lines. */
 export function agentEventPrinter(
   io: CliIO,
-  opts: { verbose?: boolean; showThinking?: boolean; prefix?: string; localPort?: number; password?: string } = {},
+  opts: { verbose?: boolean; showThinking?: boolean; prefix?: string; localPort?: number; password?: string; secrets?: readonly string[] } = {},
 ): (e: AgentEvent) => void {
   const p = opts.prefix ? `${opts.prefix} ` : '';
-  const red = redactor(opts.password);
+  const red = redactor([opts.password, ...(opts.secrets ?? [])]);
   const say = (t: string) => io.err(red(t));
   return (e) => {
     switch (e.type) {
@@ -827,7 +1114,7 @@ interface ServerTarget {
   stop(): Promise<void>;
 }
 
-async function resolveServer(choice: ServerChoice, io: CliIO, verbose: boolean): Promise<ServerTarget> {
+async function resolveServer(choice: ServerChoice, io: CliIO, verbose: boolean, local: { autoconfirm?: boolean } = {}): Promise<ServerTarget> {
   switch (choice.kind) {
     case 'official':
       return { describe: 'play.pokemonshowdown.com (official server)', stop: async () => {} };
@@ -838,7 +1125,7 @@ async function resolveServer(choice: ServerChoice, io: CliIO, verbose: boolean):
       return { serverOverride: { host: 'localhost', port: choice.port }, localPort: choice.port, describe: `the local server on port ${choice.port}`, stop: async () => {} };
     }
     case 'local': {
-      const server = await startLocal(choice.port, io, verbose);
+      const server = await startLocal(choice.port, io, verbose, local);
       return {
         serverOverride: { host: 'localhost', port: server.port },
         localPort: server.port,
@@ -849,10 +1136,10 @@ async function resolveServer(choice: ServerChoice, io: CliIO, verbose: boolean):
   }
 }
 
-async function startLocal(p: number | undefined, io: CliIO, verbose: boolean): Promise<LocalServer> {
+async function startLocal(p: number | undefined, io: CliIO, verbose: boolean, extra: { autoconfirm?: boolean } = {}): Promise<LocalServer> {
   io.err(`Starting a local Showdown server${p ? ` on port ${p}` : ''}…`);
   try {
-    const server = await startLocalServer({ port: p, log: verbose ? (l) => io.err(`[server] ${l.trimEnd()}`) : undefined });
+    const server = await startLocalServer({ port: p, log: verbose ? (l) => io.err(`[server] ${l.trimEnd()}`) : undefined, ...(extra.autoconfirm ? { autoconfirm: true } : {}) });
     io.err(`Local Showdown server ready on 127.0.0.1:${server.port}.`);
     return server;
   } catch (err) {
@@ -942,7 +1229,12 @@ async function cmdPlay(o: PlayOptions, c: Ctx): Promise<number> {
       c.io.err(`Logged in as ${username}.`);
     }
     const opponents = o.mode?.kind === 'challenge' ? [o.mode.user] : o.mode?.kind === 'accept' && o.mode.from ? [o.mode.from] : undefined;
-    const policy: Partial<ToolPolicy> = { allowChat: o.allowChat, allowLadder: o.allowLadder, ...(opponents ? { allowedOpponents: opponents } : {}) };
+    const policy: Partial<ToolPolicy> = {
+      allowChat: o.allowChat,
+      allowLadder: o.allowLadder,
+      ...(opponents ? { allowedOpponents: opponents } : {}),
+      ...(o.formats?.length ? { allowedFormats: o.formats } : {}),
+    };
     const credentials: CredentialsProvider = o.username ? { username: o.username, password: o.password } : {};
     const agentOptions: ClaudeAgentOptions = {
       site,
@@ -1048,13 +1340,115 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message || err.name : String(err);
 }
 
+/**
+ * `serve`: log in as the name and wait for challenges (no API calls while idle); every accepted battle
+ * is played by a fresh Claude agent, and finished by the heuristic player if the agent stops before
+ * it is over (never after Ctrl-C). Returns 0 when stopped by a signal, --games or --max-cost; a
+ * client that cannot be opened or kept online is exit 1.
+ */
+async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
+  if (!c.deps.client && !c.deps.createAgent && !hasApiKey(c.env)) throw new CliError(NO_API_KEY.replace(/ Without a key.*$/, ''), 2);
+  // a local server started for serve lets its (unregistered) test users PM each other, as registered accounts can
+  const target = await resolveServer(o.server, c.io, o.verbose, { autoconfirm: true });
+  const red = redactor([o.password, o.passphrase]);
+  const say = (t: string) => c.io.err(red(t));
+  try {
+    const siteOptions = siteOptionsFor(o, target, c.logger('site', 'warn'));
+    const client = (c.deps.createServeClient ?? createServeClient)({ username: o.username, password: o.password, openSite: () => (c.deps.openSite ?? openSite)(siteOptions) });
+    const where = target.localPort !== undefined ? `the local test server (port ${target.localPort})` : 'play.pokemonshowdown.com';
+    const credentials: CredentialsProvider = { username: o.username, password: o.password, secrets: o.passphrase ? [o.passphrase] : [] };
+    const onEvent = agentEventPrinter(c.io, { verbose: o.verbose, showThinking: o.showThinking, localPort: target.localPort, password: o.password, secrets: o.passphrase ? [o.passphrase] : [] });
+    const playGame = async (g: GameStart): Promise<GameOutcome> => {
+      const agentOptions: ClaudeAgentOptions = {
+        site: g.site,
+        client: c.deps.client,
+        model: o.model,
+        effort: o.effort,
+        maxCostUsd: o.maxCostPerGameUsd,
+        maxSteps: o.maxSteps,
+        // this battle only (no other challenge, accept or search), the challenger only, the allowed formats only;
+        // no ladder, no forfeiting (or renaming), chat only with --allow-chat
+        policy: { allowLadder: false, allowChat: o.allowChat, allowForfeit: false, allowNewBattles: false, allowedOpponents: [g.opponent], allowedFormats: o.formats },
+        credentials,
+        useBrowserToolset: o.browserToolset,
+        showThinking: o.showThinking,
+        logger: c.logger('agent', 'info'),
+        onEvent,
+        signal: c.signal,
+      };
+      const agent = c.deps.createAgent ? c.deps.createAgent(agentOptions) : new ClaudeAgent(agentOptions);
+      const run = await agent.run(serveGoal(g.roomId, g.format, g.opponent), { format: g.format, username: o.username, games: 1 });
+      // the served battle is Claude's even when the run did not record it (e.g. it failed at once)
+      const own = run.battles.some((b) => b.roomId === g.roomId) ? run : { ...run, battles: [...run.battles, { roomId: g.roomId, url: g.site.roomUrl(g.roomId) }] };
+      const aborted = c.signal.aborted || run.stopReason === 'aborted';
+      const leftover = aborted ? { battles: own.battles, left: [] as string[], finished: [] as HarnessFinish[] } : await finishLeftBattles(g.site, own, c, o.verbose);
+      const battle = leftover.battles.find((b) => b.roomId === g.roomId);
+      const harness = leftover.finished.find((h) => h.roomId === g.roomId);
+      return {
+        result: battle?.result,
+        costUsd: run.totalCostUsd,
+        steps: run.steps,
+        stopReason: run.stopReason,
+        ...(harness?.result !== undefined ? { harnessFinished: true } : {}),
+        ...(run.error || harness?.error ? { error: red(run.error ?? harness?.error ?? '') } : {}),
+      };
+    };
+    say(`Opening the web client – game server: ${target.describe}${o.headed ? ' (headed)' : ''}…`);
+    let result: ServeResult;
+    try {
+      result = await runServe(o, {
+        client,
+        playGame,
+        // on the official server a passphrase only counts from a registered name (a local server has no accounts)
+        ...(target.localPort === undefined ? { senderRegistered: c.deps.senderRegistered ?? ((u: string) => new SiteData(client.site, { logger: c.logger('site', 'warn') }).registered(u)) } : {}),
+        log: say,
+        result: (t) => (o.json ? say(t) : c.io.out(red(t))),
+        signal: c.signal,
+        pollMs: c.deps.servePollMs,
+        roomUrl: (roomId) => (target.localPort !== undefined ? undefined : client.site.roomUrl(roomId)),
+        onOnline: () => {
+          say(`Logged in as ${o.username}. Who may play: ${describeAccess(o, o.passphraseEnv)}.`);
+          say(howToPlay(o, where));
+          say(
+            `Waiting for challenges (no API calls while waiting; up to ~$${o.maxCostPerGameUsd} per game${o.maxCostUsd !== undefined ? `, ~$${o.maxCostUsd} in all` : ''}` +
+              `${o.games !== undefined ? `, ${o.games} game${o.games === 1 ? '' : 's'}` : ''}). Press Ctrl-C to stop.`,
+          );
+        },
+      });
+    } catch (err) {
+      if (c.signal.aborted) {
+        say('Stopped.');
+        return 0;
+      }
+      if (err instanceof ServeFatalError) throw new CliError(red(err.message), 1);
+      throw err;
+    }
+    const summary = renderServeSummary(result);
+    if (o.json) {
+      say(summary);
+      c.io.out(
+        red(
+          JSON.stringify(
+            { username: o.username, formats: o.formats, access: describeAccess(o, o.passphraseEnv), stopReason: result.stopReason, totalCostUsd: result.totalCostUsd, games: result.games },
+            null,
+            2,
+          ),
+        ),
+      );
+    } else c.io.out(red(summary));
+    return 0;
+  } finally {
+    await target.stop().catch(() => {});
+  }
+}
+
 async function cmdMcp(o: McpCliOptions, c: Ctx): Promise<number> {
   const target = await resolveServer(o.server, c.io, o.verbose);
   try {
     const logger = c.logger('mcp', 'info');
     await runMcpStdio({
       siteOptions: siteOptionsFor(o, target, c.logger('site', 'warn')),
-      policy: { allowLadder: o.allowLadder, allowChat: o.allowChat },
+      policy: { allowLadder: o.allowLadder, allowChat: o.allowChat, ...(o.formats?.length ? { allowedFormats: o.formats } : {}) },
       credentials: o.username ? { username: o.username, password: o.password } : {},
       logger,
       signal: c.signal,
@@ -1309,8 +1703,9 @@ async function selfplayGame(
   return { game, roomId, winner: end?.winner, winnerSide, turns: Math.max(finals[0]!.turn, finals[1]!.turn), costUsd, notes };
 }
 
-async function cmdLocalServer(p: number, verbose: boolean, c: Ctx): Promise<number> {
-  const server = await startLocal(p, c.io, verbose);
+async function cmdLocalServer(p: number, verbose: boolean, c: Ctx, autoconfirm = false): Promise<number> {
+  const server = await startLocal(p, c.io, verbose, { autoconfirm });
+  if (autoconfirm) c.io.err('Every named user counts as autoconfirmed (like a registered account), so test users can send each other private messages.');
   c.io.err(`WebSocket: ${server.url}`);
   c.io.err(`Use it with: shoggoth play --server-port ${server.port} …, shoggoth mcp --server-port ${server.port}, shoggoth selfplay --port ${server.port}`);
   c.io.err('Press Ctrl-C to stop.');
@@ -1365,7 +1760,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   if (parsed.command === 'help') {
     const text = HELP[parsed.topic ?? 'main'];
     if (!text) {
-      io.err(`shoggoth: no help for "${parsed.topic}". Commands: play, mcp, observe, selfplay, local-server.`);
+      io.err(`shoggoth: no help for "${parsed.topic}". Commands: play, serve, mcp, observe, selfplay, local-server.`);
       return 2;
     }
     io.out(text);
@@ -1414,8 +1809,10 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
         return await cmdObserve(parsed.options, c);
       case 'selfplay':
         return await cmdSelfplay(parsed.options, c);
+      case 'serve':
+        return await cmdServe(parsed.options, c);
       case 'local-server':
-        return await cmdLocalServer(parsed.port, parsed.verbose, c);
+        return await cmdLocalServer(parsed.port, parsed.verbose, c, parsed.autoconfirm === true);
       default:
         return 2;
     }
