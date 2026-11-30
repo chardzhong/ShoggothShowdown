@@ -610,4 +610,43 @@ describe('heuristic: playing a battle in a page (real Chromium, fixture page)', 
     assert.ok(log.some((l) => /^Turn 1: ERROR The server rejected your last choice .*\[Invalid choice\] Can't move/.test(l)), log.join('\n'));
     assert.ok(log.some((l) => /^Turn 1: Heuristic: Surf \(instead of Earthquake, which the server rejected\)/.test(l)), log.join('\n'));
   });
+
+  it('F6: an opponent who does not move gets the battle timer turned on (once, not counted as a timeout) before the heuristic gives up', { timeout: 60_000 }, async () => {
+    const roomId = 'battle-gen9randombattle-507';
+    const html = readFileSync(new URL('../fixtures/battle/singles-waiting.html', import.meta.url), 'utf8');
+    await page.setContent(
+      `<html><body>${html}<script>
+        // the timer is off; like the client, Timer opens a popup and "Start timer" makes the button show the clock
+        const timerButton = document.querySelector('#room-${roomId} button[name=openTimer]');
+        timerButton.className = 'button timerbutton';
+        timerButton.textContent = 'Timer';
+        window.__timer = [];
+        document.addEventListener('click', (e) => {
+          const b = e.target.closest('button');
+          if (!b) return;
+          if (b.name === 'openTimer') {
+            window.__timer.push('open');
+            const p = document.createElement('div');
+            p.className = 'ps-popup';
+            p.innerHTML = '<p><button name="timerOn">Start timer</button></p>';
+            document.body.appendChild(p);
+          }
+          if (b.name === 'timerOn') {
+            window.__timer.push('on');
+            b.closest('.ps-popup').remove();
+            const t = document.querySelector('#room-${roomId} button[name=openTimer]');
+            t.className = 'button timerbutton timerbutton-on';
+            t.textContent = '5:00 | 5:00 total';
+          }
+        }, true);
+      </script></body></html>`,
+      { waitUntil: 'domcontentloaded' },
+    );
+    const data = { entry: async () => undefined, typeChart: async () => { throw new Error('no type chart'); } } as unknown as SiteData;
+    const log: string[] = [];
+    // the opponent never moves: the timer is turned on after the first wait, then the heuristic gives up after 5 more
+    await assert.rejects(playHeuristicBattle(site, data, roomId, { turnTimeoutMs: 300, onDecision: (t) => log.push(t) }), /^BattleActionError: Timed out after|Timed out after/);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __timer: string[] }).__timer), ['open', 'on']);
+    assert.deepEqual(log, ['The opponent has not moved: turned the battle timer on.']);
+  });
 });

@@ -29,7 +29,8 @@ src/
                       serverOverride (rewrites config.js to use a local server + local-server
                       compatibility shim), waitConnected (a name from the server, then up to 10 s
                       for app.user.loaded), disable animations via Options, close; a headed
-                      launch without a display fails with one line (NO_DISPLAY_MESSAGE)
+                      launch without a display fails with one line (NO_DISPLAY_MESSAGE); `crashed`:
+                      the tab's renderer crashed (its 'crash' event; the page still looks open)
     refs.ts           element refs (data-shoggoth-ref="e12"), collectElements(), formatElements()
     actions.ts        human primitives: click, typeText, pressKey, hover(+tooltip), selectOption,
                       scroll, navigate, wait, screenshot (JPEG); connectionState / reconnect (the
@@ -39,11 +40,11 @@ src/
     lobby.ts          UI macros outside battles: login, selectFormat, searchBattle, cancelSearch,
                       challenge, accept/reject/cancel challenge, waitForBattleStart, rooms,
                       sendChat, runCommand ("/dt pikachu" → the output it produced), readChat;
-                      for harness code: readPrivateMessages, clearPrivateMessages ("/clear"),
-                      sendPrivateMessage, dismissCancelledChallenges
+                      for harness code: readPrivateMessages, pmWindowsMatching, clearPrivateMessages
+                      ("/clear"), sendPrivateMessage, dismissCancelledChallenges, setBlockChallenges
     battle.ts         observeBattle() → BattleObservation; renderBattle(); waitForTurn();
                       chooseMove/chooseSwitch/chooseTeamPreview/undoChoice; inspect (hover tooltips);
-                      setTimer, forfeit, saveReplay, leaveBattle, activeBattles
+                      setTimer, forfeit, saveReplay, leaveBattle, activeBattles, expiredBattles
   browser/
     toolset.ts        BrowserToolsetExecutor: client side of browser_toolset_20260801 (read_page/find
                       refs, clicks, hover with Showdown tooltips, type/key, scroll, JPEG screenshot/zoom,
@@ -69,10 +70,12 @@ src/
     agent.ts          ClaudeAgent: manual tool-use loop (append-only history, browser toolset +
                       custom tools, halt rule, context editing, refusal fallback, cost/step limits,
                       turn-timer safety net with stale-action guard, end-of-turn nudges, conversation
-                      rollover, stop when the browser is gone)
+                      rollover, stop when the browser is gone: browserGoneReason, a crashed tab
+                      included; AgentRunResult.apiStatus, persistentApiError)
     heuristic.ts      non-LLM player over BattleObservation (selfplay demo, timer safety net, the CLI
                       finishing battles the agent left unfinished); no optional switch while the
-                      client warns "You might be trapped"
+                      client warns "You might be trapped"; when a whole wait (turnTimeoutMs, 3 min)
+                      brings no turn it turns the battle timer on once, then gives up after 5 more
   mcp/server.ts       MCP stdio server exposing the tool registry (+ status/open_site)
   dev/local-server.ts runs a local Showdown server (pokemon-showdown devDependency or SHOGGOTH_PS_DIR),
                       local-test settings applied in memory by a preload (optionally: every named user
@@ -291,12 +294,20 @@ export async function readChat(site, roomId: string, opts?: { cursor?: number; l
 export async function waitForRoom(site, roomId: string, timeoutMs?: number): Promise<void>;
 // for harness code (serve), not offered to the model as tools:
 export async function readPrivateMessages(site): Promise<PrivateMessage[]>;   // { userid, name, text } written by the PM partner since the last call
+export async function pmWindowsMatching(site, pattern: RegExp): Promise<string[]>; // user ids of the PM windows (hidden ones too) whose whole
+  // log text (whitespace collapsed) matches: "/me" lines, nested lines and links included; ids only, never text
 export async function clearPrivateMessages(site, user: string): Promise<void>; // types the client's own "/clear" into that PM box
+  // (closes popups and shows the main menu first; a hidden window is shown again through the user's card; no window: nothing to do;
+  // done once the lines shown before are gone – a line that arrives meanwhile may stay)
 export async function sendPrivateMessage(site, user: string, text: string): Promise<void>; // a message (never a command) through sendChat
 export async function dismissCancelledChallenges(site): Promise<number>;
+export async function setBlockChallenges(site, on: boolean, opts?: { timeoutMs?: number }): Promise<void>;
+  // Options (gear) → "Block Challenges" → close; waits until the server's settings (|updateuser|) say so
 ```
 `login` fills the password only into the client's own password popup for that name (a child of
-`<body>`, with no `data-submitsend` form), never into a look-alike box in room HTML. `acceptChallenge`'s
+`<body>`, with no `data-submitsend` form), never into a look-alike box in room HTML; a popup that only says
+'The room "…" does not exist' (a room the client tries to rejoin after a reconnect) is closed and the
+wait for the name goes on, instead of being reported as the name change failing. `acceptChallenge`'s
 `check` is asked about the challenge as it is shown right before the click (re-read); a reason it returns
 is thrown as a SiteActionError and nothing is clicked. `readPrivateMessages` returns only plain messages
 (see above) that are direct children of a window's log and attributed to that window's partner by
@@ -482,7 +493,9 @@ Which policy flag governs what:
 * `/challenge`, `/makecustomchallenge`, `/invitebattle`, `/addplayer`, `/accept` and `/acceptbattle`
   follow `allowedOpponents`.
 * `allowedFormats` (format ids compared by toID, an id without a generation read as gen 9, and/or the token
-  `random`: any format whose id contains "random"; unset = any format): `/challenge USER, FORMAT` (and
+  `random`: any format whose id contains "random" and is one battle between two players – not
+  `NOT_ONE_VS_ONE_FORMAT` (`freeforall`, `multi`: a challenge battle there waits for more players; a
+  built-in best-of `…boN`: its later games), `isOneVsOneRandomFormat`; unset = any format): `/challenge USER, FORMAT` (and
   `/chal`, `/chall`, in a PM box `/challenge FORMAT`) checks FORMAT – without one it only opens the draft
   form, whose sending is a guarded click; `/makecustomchallenge` checks its `format=` and counts any other
   argument as custom rules; `/search FORMAT` and `/battle! FORMAT` check FORMAT; `/accept` and
@@ -599,52 +612,129 @@ Appends `response.content` unchanged; handles `refusal`, `max_tokens`, `pause_tu
 ```ts
 export function passphraseMatches(text: string, passphrase: string): boolean;   // trimmed, exact, SHA-256 digests + timingSafeEqual
 export function passphraseProblem(p: string): string | undefined;              // ≥ 12 characters, one line, no chat formatting, tabs,
-                                                                                //   runs of spaces or invisible characters …
-export class PassphraseGate { onMessage(user, text, now): 'accepted' | 'wrong' | 'not-an-attempt' | 'locked-now' | 'ignored'
-  | 'paused-now' | 'paused' | 'no-passphrase'; authorizedUntil(user); isAuthorized(user, now); lockedOut(user, now); paused(now); revoke(user) }
+                                                                                //   runs of spaces or invisible characters …; no "." / "@"
+                                                                                //   between letters or digits (the client links web and
+                                                                                //   e-mail addresses: a separate element, masking misses it);
+                                                                                //   letters and a digit, no "gen9" / "battle" / "random" (never
+                                                                                //   page text: it is masked and blocks screenshots while on screen)
+export class PassphraseGate { onMessage(user, text, now): 'accepted' | 'wrong' | 'not-an-attempt' | 'chat' | 'locked-now' | 'ignored'
+  | 'paused-now' | 'paused' | 'no-passphrase'; authorizedUntil(user); isAuthorized(user, now); lockedOut(user, now);
+  lockedUntil(user, now); paused(now); pausedUntil(now); revoke(user) }
   // 5 wrong from one user within 15 min → their PMs ignored for 15 min; 20 wrong from all users within 15 min → no PM compared
-  // for 15 min (authorized users still play); chat shorter than 12 characters or on several lines is not an attempt
+  // for 15 min ('paused'; authorized users are still compared: they renew, and still play); chat shorter than 12 characters or
+  // on several lines is not an attempt, and nothing a user authorized right now writes is ('chat')
+export function servePlayable(format: string): boolean;   // not a 4-player or best-of format (NOT_ONE_VS_ONE_FORMAT), whatever --formats says
 export function decideChallenge(config: DecisionConfig, challenge: IncomingChallenge, now: number, busy: boolean): ChallengeDecision;
-  // accept, or reject with reason 'not-listed' | 'locked' | 'not-authorized' | 'format' | 'busy' (checked in that order)
-export function replyText(kind: 'accepted' | 'not-authorized' | 'locked' | 'unregistered' | 'format' | 'busy', config): string;   // fixed texts
+  // accept, or reject with reason 'not-listed' | 'locked' | 'paused' | 'not-authorized' | 'invite' | 'format' | 'rules' | 'busy'
+  // (checked in that order; 'paused': not authorized while every check is paused; 'invite': the form's first line is not
+  // "<user> wants to battle!" – an invitation to join a running battle (/addplayer), whose Accept runs /acceptbattle;
+  // 'format': not allowed, unknown, or not servePlayable; 'rules': an allowed format with "@@@" custom rules, e.g. a ticked Best-of)
+export function replyText(kind: 'accepted' | 'not-authorized' | 'locked' | 'paused' | 'unregistered' | 'invite' | 'format' | 'rules' | 'busy'
+  | 'failed', config, opts?: { minutes?: number }): string;   // fixed texts ('locked' / 'paused': the minutes it still lasts;
+                                                              //   'failed': an accept that failed twice)
 export class ReplyLimiter { take(user, kind, now): boolean }                    // one per user and kind per 10 min
-export interface ServeClient { site; open(); reopen(); close(); gone(); disconnected(); reconnect(); currentName(); login();
-  readPrivateMessages(); clearPrivateMessages(user); sendPrivateMessage(user, text); challenges(); accept(user, check); reject(user);
-  dismissCancelled(); cancelOutgoing(user); openBattles(); waitForBattle(ignore, timeoutMs, signal); battle(roomId); leaveBattle(roomId);
-  customRules(roomId); forfeitBattle(roomId); closePrivateWindow(user) }
+export interface ServeClient { site; open(); reopen(); close(); gone(); disconnected(); reconnect(); currentName(); login(); closePopups();
+  readPrivateMessages(); pmWindowsShowing(pattern) /* user ids only */; clearPrivateMessages(user); sendPrivateMessage(user, text);
+  challenges(); accept(user, check); reject(user);
+  dismissCancelled(); cancelOutgoing(user); blockChallenges(on); openBattles() /* not expired ones */; expiredBattles();
+  waitForBattle(ignore, timeoutMs, signal);
+  battle(roomId) /* ended, controls, you, opponent, format, timer, logCursor */; setTimer(roomId, on); sendBattleMessage(roomId, text);
+  leaveBattle(roomId); customRules(roomId); forfeitBattle(roomId); closePrivateWindow(user) }
 export function createServeClient(o: { username; password?; openSite(): Promise<ShowdownSite> }): ServeClient;   // the lobby / battle macros
 export async function runServe(config: ServeConfig, deps: ServeDeps): Promise<ServeResult>;   // throws ServeFatalError
+export class ServeFatalError extends Error { result?: ServeResult }   // the games so far (stopReason 'fatal', error); none if open() failed
 ```
 `runServe` opens the client (a failure is a ServeFatalError), then loops about once a second until the
 signal aborts, `games` battles were played or `maxCostUsd` is used up (checked between battles): health
-(reopen a dead browser, reconnect, log in again when the name was lost), new PMs (PassphraseGate; a correct
-passphrase is cleared from its window with "/clear" before anything else, and answered; with `--from`, PMs
-from other users are only checked for the passphrase to clear it, never counted; with
+(reopen a dead browser – `gone()` is `browserGoneReason`, which also reports a tab whose renderer crashed
+(`ShowdownSite.crashed`): it still looks open, but every evaluate fails until it is reopened –, reconnect,
+log in again when the name was lost; then `closePopups` – stray popups
+such as "The room … does not exist" after a server restart would take every click in the PM windows – and,
+after the start or a reconnect, or when it failed after a battle, the battle rooms the bot only watches are
+left (the observation's `spectator`, else `controls.state` "spectating", and neither side shows its
+name – waited for up to 2 s –: a player there could seat it with `/addplayer` once challenges are not
+blocked) and then `blockChallenges(false)`; a recovery after a "Problem:" line is
+logged as "Back to normal"; operator log lines carry only an error's first line, without ANSI codes or the
+site layer's hints for the model, `operatorText`), new PMs (PassphraseGate; every PM that shows the
+passphrase – whatever its verdict: locked out, paused, not in `--from` – and every PM window whose log shows
+it anywhere (`pmWindowsShowing` / `pmWindowsMatching`: the log's whole text, so "/me" lines, nested lines
+and links that readPrivateMessages skips or splits count too, never judged as attempts) is cleared from its
+window with "/clear" after the batch was judged and before the replies; a failed clear is retried every
+round, and no battle is accepted or resumed while one is pending; `clearPrivateMessages` closes popups and
+shows the main menu first; a locked-out user gets the `locked` reply with the minutes left, also for a PM
+sent while locked out; a PM during a pause gets the `paused` reply with the minutes left (logged once per
+user and pause); a reply refused because the user is unregistered ("cannot be PMed") is logged once in words;
+with `--from`, PMs from other users are only checked for the passphrase to clear it, never counted; with
 `ServeDeps.senderRegistered` – the CLI sets it on the official server, from the public profile
 `users/NAME.json` – a passphrase from an unregistered name, or one whose lookup failed, authorizes nobody,
 since the authorization belongs to the name), the incoming challenges (first a challenge draft or a sent
 challenge of the bot is dismissed / cancelled with `cancelOutgoing`: serve challenges nobody, and a draft
-makes the client hold back that user's challenges; then decideChallenge each; all but the one to accept are
-rejected – the others that were acceptable as `busy` – with a rate-limited reply, none for `not-listed`),
-then accepting the chosen one (decided again on the challenge as shown right before the click, failing
-closed) and `waitForBattleStart` ignoring the rooms already open. The battle that started is checked again
+makes the client hold back that user's challenges; then decideChallenge each, one whose accept failed
+before last; all but the one to accept are rejected with a rate-limited reply, none for `not-listed`,
+except the others that were acceptable: they wait until the chosen one's battle has started (then they are
+rejected as `busy`), so that one of them is next if the accept fails or the battle is forfeited), then
+accepting the chosen one (decided again on the challenge as shown right before the click, failing closed;
+once the signal has aborted, the check refuses it) and `waitForBattleStart` ignoring the rooms already
+open. A challenge whose accept fails `ACCEPT_ATTEMPTS` (2) times in a row while it is still shown (by user
+and format) is rejected with the `failed` reply. A battle that starts as the signal aborts (the click went
+through) is found among the new rooms, recorded as an `aborted` game (`interrupted`) and handed off, never
+played. The battle that started is checked again
 (the server accepts whatever is pending): a room without a readable format (a best-of series' room), with
-custom rules, with unreadable custom rules or in a format that is not allowed is forfeited by the harness
-(`forfeitBattle`), answered with the `format` reply and never handed to `playGame`.
-`ServeDeps.playGame` plays the battle; afterwards the room is left only if it has ended (never a running
-battle) and cancelled challenges are dismissed. While a battle runs the loop does not touch the page
-(PM windows and Reject buttons live on the main menu: using them would switch away from the battle room);
-challenges still waiting afterwards are decided then. While idle, PM windows without activity for 10 minutes are
-closed and finished battle rooms that are still open are left. Errors back off (2 s, doubling, ≤ 5 min)
-and 30 in a row are a ServeFatalError. The passphrase is never logged and never given to the model: the
-CLI passes it as `credentials.secrets` (agent, tools, browser toolset) and to its own redactor.
+custom rules, with unreadable custom rules or in a format that is not allowed (or not `servePlayable`) is
+forfeited by the harness (`forfeitBattle`), answered with the `rules` reply (an allowed format with custom
+rules) or the `format` reply, and never handed to `playGame`. Then the battle's opponent (the far side's
+name, read until it shows, ≤ 15 s) must be the challenger: otherwise – an invitation swapped in after the
+check would seat the bot in someone else's battle – it is forfeited the same way, with the `invite` reply
+(an unreadable name: the `failed` reply). `GameStart.opponent` is the name the battle shows, and the room
+becomes one this run may play (`adoptable`).
+Before the challenges, in the round after a reopen, reconnect or login (and 5 s later again, while the
+server is still putting the name back into its rooms; else every 30 s, and in the next round when the busy
+check finds such a room) the loop looks for a battle the bot is still a player in that
+nobody plays, and plays it first (`GameStart.resumed`, the same `playGame`, counted for `--games`) – but
+only one this run has a claim to (`adoptable`): a battle it accepted, or one found within `REJOIN_GRACE_MS`
+(30 s) after the client was opened, reopened, reconnected or logged in (after a restart the server puts the
+name back into its battles). Any other battle the name is a player in (another client of the name – the
+server joins every connection of a user to its battles –, or a player who seated the bot with `/addplayer`)
+is never played or forfeited: it is logged once, its timer is turned on and it keeps the loop busy until it
+ends; so is an adoptable one in a format that is not allowed (it may be another client's: no forfeit). A
+leftover waits while a PM window still shows the passphrase (looked for again every round).
+`ServeDeps.playGame` plays the battle. Right before it, `blockChallenges(true)` (Showdown's "Block
+Challenges" option: the server itself answers new challenges with "The user 'NAME' is not accepting
+challenges right now."); while it runs, a watch reads the room every 10 s and turns the battle timer on
+when the opponent has not moved for 2 minutes while our choice is in (`controls.state` "waiting" and the
+same `logCursor`). Afterwards (unless stopped) the battle rooms the bot only watches are left (the agent
+may have opened one), then `blockChallenges(false)` at once, then the room – if it is
+still open: the agent may have closed it – is left only if it has ended (never a running battle); one still
+running while the client is disconnected (or gone) is taken up again once the next round has reconnected
+(`MAX_RESUMES_PER_BATTLE`, 3, times per room; nobody could move for the bot meanwhile); any other one still
+running gets its timer turned on and keeps the loop busy until it ends (never adopted again), and cancelled
+challenges are dismissed. A `GameOutcome.fatal` (the CLI sets it for `persistentApiError`), or `API_FAILURE_GAMES` (3) games in a row
+whose agent stopped on an Anthropic API error before its first request (`stopReason` 'error', 0 steps), is a
+ServeFatalError after these steps – also when the signal aborted meanwhile (then right away): every later
+game would only be played by the heuristic player. Apart from that watch, the loop does not touch the page while a battle runs (PM
+windows and Reject buttons live on the main menu: using them would switch away from the battle room);
+challenges and PMs still waiting afterwards are handled then. While idle, PM windows without activity for 10
+minutes are closed (not one that still shows the passphrase: closing only hides it), finished battle
+rooms that are still open are left, and so are watched ones (every 30 s), and rooms the server has expired (`expiredBattles`: destroyed after a
+long time without activity; the client keeps them, and closing one forfeits nothing) are closed – they
+never count as busy (none of this runs once the signal has aborted). Errors back off (2 s, doubling,
+≤ 5 min) and 30 in a row are a ServeFatalError; every ServeFatalError after the client was opened carries
+the games played so far (`result`, stopReason 'fatal', `error`; the CLI reports them and exits 1 even
+when Ctrl-C came while serve was stopping). When the loop stops for any reason, a battle the bot still plays
+(one this run played, accepted or would adopt) is never forfeited or left: its timer is turned on, `STOPPED_BATTLE_TEXT` is posted in it (not with `--quiet`, and
+only if the timer is on), and its `GameRecord.leftUnfinished` is set (`timerOff` too if the timer could not
+be turned on; each step bounded, 10 s); then the client closes. The browser closing makes the server count
+the name as disconnected, so such a battle is normally lost on time (a challenge's 300 s disconnection
+bank, counted while a choice is due) unless serve is back in time. The passphrase is
+never logged and never given to the model: the CLI passes it as `credentials.secrets` (agent, tools,
+browser toolset) and to its own redactor.
 
 ### `mcp/server.ts` and `cli.ts`
 `createMcpServer(opts)` / `runMcpStdio(opts)` register every registry tool plus `status` and
 `open_site`; every registry tool call (data tools and `wait` included) and `open_site` run one at a
 time through a single queue, so a lookup sent in parallel waits behind a running `wait_for_turn`;
 only `status` never waits. The browser opens on the first registry call (a data tool's too) and is
-reopened if it crashed. A failed browser launch comes back as a short error (no ANSI codes, no
+reopened if it crashed (a tab whose renderer crashed too: `ShowdownSite.crashed`). A failed browser launch comes back as a short error (no ANSI codes, no
 Playwright call log); a headed one without a display says so and suggests `open_site` with
 `headed: false`. `open_site` refuses while a battle is running unless `force` is set, and `force` is
 refused too unless `allowForfeit` (abandoning a battle to the timer is forfeiting it).
@@ -669,16 +759,24 @@ such a run exits 1.
 `serve` (`cmdServe`): `--username` (or `PS_USERNAME`) is required; the passphrase comes only from
 `$SHOGGOTH_PASSPHRASE` or `--passphrase-env VAR` (a `--passphrase` flag is refused); without a passphrase,
 `--from` or `--anyone` it is a usage error, and so is a passphrase for a name without a password on the
-official server (nobody could PM it). `--formats` defaults to `random`. Each accepted battle gets a fresh
+official server (nobody could PM it). `--formats` defaults to `random` and may only name Random Battle
+formats (ids containing "random"): serve's browser is a fresh profile without teams, and the client
+refuses to accept a challenge in a format that needs one. The startup text (`howToPlay`)
+names `http://localhost:PORT/` as the client to open for a local test server. Each accepted battle gets a fresh
 agent built like `play`'s (model, effort, browser toolset, the event printer, the signal) with the policy
 `{ allowLadder: false, allowChat: --allow-chat, allowForfeit: false, allowNewBattles: false,
 allowedOpponents: [challenger], allowedFormats }`, `maxCostUsd` = `--max-cost-per-game` (default 5), the
-goal from `serveGoal` and `RunExtra` `{ format, username, games: 1 }`; a battle it leaves in progress goes
-through `finishLeftBattles` (never after Ctrl-C). On the official server it passes `senderRegistered`
+goal from `serveGoal` (`resumed` for a battle found in progress) and `RunExtra` `{ format, username, games: 1 }`,
+and a signal that also aborts after `--max-game-minutes` (default 60, `CliDeps.serveMaxGameMs` in tests;
+reported as stop reason `max_time`); a battle it leaves in progress goes through `finishLeftBattles` (never
+after Ctrl-C; after the time cap it does). A run that stopped on a `persistentApiError` (`AgentRunResult.apiStatus`
+401, 403 or 404, or a credit-balance error) gives the outcome `fatal`, so serve stops after that game.
+`--formats` naming a 4-player or best-of format is a usage error. On the official server it passes `senderRegistered`
 (`SiteData.registered`, or `CliDeps.senderRegistered` in tests); not for a local server, which has no
 accounts. `serve --local` starts its local server with `autoconfirm`. Exit codes: 0 stopped (signal,
-`--games`, `--max-cost`), 1 fatal (ServeFatalError), 2 usage or configuration. Tests inject
-`CliDeps.createServeClient` / `servePollMs` (and `createAgent`, `openSite` …).
+`--games`, `--max-cost`), 1 fatal (ServeFatalError: the summary of its `result`, or the JSON with
+`stopReason` "fatal" and `error`, is printed first), 2 usage or configuration. Tests inject
+`CliDeps.createServeClient` / `servePollMs` / `serveMaxFailures` (and `createAgent`, `openSite` …).
 
 ### `dev/local-server.ts`
 `startLocalServer({ port?, log?, timeoutMs?, root? })` → `{ port, url, process, stop() }`. The server

@@ -22,9 +22,9 @@ import { parseArgs } from 'node:util';
 import { DEFAULT_FORMAT, DEFAULT_MODEL, toID } from './config.js';
 import { SiteData } from './data/site-data.js';
 import { portInUse, startLocalServer, type LocalServer } from './dev/local-server.js';
-import { ClaudeAgent, GOAL_IMPOSSIBLE, browserGoneReason, type AnthropicLike, type ClaudeAgentOptions, type RunExtra } from './llm/agent.js';
+import { ClaudeAgent, GOAL_IMPOSSIBLE, browserGoneReason, persistentApiError, type AnthropicLike, type ClaudeAgentOptions, type RunExtra } from './llm/agent.js';
 import { playHeuristicBattle } from './llm/heuristic.js';
-import { describeAllowedFormats, formatAllowed } from './llm/policy-guard.js';
+import { NOT_ONE_VS_ONE_FORMAT, RANDOM_FORMATS_TOKEN, describeAllowedFormats, formatAllowed } from './llm/policy-guard.js';
 import { redactSecrets, type AgentEvent, type AgentRunResult, type CredentialsProvider, type Effort, type ToolPolicy } from './llm/tool-types.js';
 import { runMcpStdio } from './mcp/server.js';
 import { navigate } from './site/actions.js';
@@ -37,6 +37,7 @@ import { createLogger, type LogLevel } from './util/logger.js';
 import {
   DEFAULT_AUTH_MINUTES,
   DEFAULT_MAX_COST_PER_GAME_USD,
+  DEFAULT_MAX_GAME_MINUTES,
   DEFAULT_SERVE_FORMATS,
   MIN_PASSPHRASE_LENGTH,
   PASSPHRASE_ENV,
@@ -126,6 +127,8 @@ export interface ServeCliOptions extends BrowserFlags, ServeConfig {
   password?: string;
   /** The environment variable the passphrase was read from. */
   passphraseEnv: string;
+  /** The longest Claude plays one battle (minutes); the heuristic player then finishes it. */
+  maxGameMinutes: number;
   model: string;
   effort: Effort;
   maxSteps?: number;
@@ -206,6 +209,10 @@ export interface CliDeps {
   createServeClient?: (opts: ServeClientOptions) => ServeClient;
   /** `serve`: how often the idle loop looks at PMs and challenges (default 1000 ms). */
   servePollMs?: number;
+  /** `serve`: the longest Claude plays one battle, in ms (tests; default --max-game-minutes). */
+  serveMaxGameMs?: number;
+  /** `serve`: failed loop rounds in a row after which it gives up (tests; default 30). */
+  serveMaxFailures?: number;
   /**
    * `serve` on the official server: whether the name a passphrase came from is registered (default: its
    * public profile on pokemonshowdown.com, SiteData.registered).
@@ -251,7 +258,7 @@ Commands:
 Examples:
   shoggoth play --challenge SomeFriend --games 1 --headed
   shoggoth play --accept SomeFriend --format gen9randombattle
-  SHOGGOTH_PASSPHRASE=… shoggoth serve --username ShoggothBot
+  SHOGGOTH_PASSPHRASE=… PS_USERNAME=ShoggothBot PS_PASSWORD=… shoggoth serve   (see help serve)
   shoggoth mcp --headed
   shoggoth selfplay --games 1
   shoggoth observe --screenshot page.png
@@ -368,20 +375,31 @@ Stay online on Pokémon Showdown as NAME and let people challenge it: Claude (de
 plays every battle it accepts, one at a time. While it waits, only the harness runs: it reads private
 messages and challenges about once a second and makes no API calls. It is online only while this runs.
 
-How people play it: on play.pokemonshowdown.com, "Find a user" → NAME → "Chat": send the passphrase as a
-private message → "Challenge" → choose a Random Battle format (or one of --formats) → "Challenge".
+How people play it: on play.pokemonshowdown.com, log in with a registered name, then "Find a user" → NAME →
+"Chat": send the passphrase as a private message → "Challenge" → choose a 1-vs-1 Random Battle format (or
+one of --formats), leave "Best-of" unticked → "Challenge".
 Showdown only delivers private messages to registered names: for a passphrase, NAME must be a registered
-account (its password in $PS_PASSWORD; register it in the client's Options menu). The passphrase must come
-from a registered name too (autoconfirmed users may PM from unregistered alts, but anyone could take such a
-name later, so serve ignores a passphrase from one). An unregistered NAME works with --from or --anyone,
-but sends no replies.
+account (its password in $PS_PASSWORD, with PS_USERNAME unset or NAME; register it in the client's Options
+menu, then log out of it there). The passphrase must come from a registered name too (autoconfirmed users
+may PM from unregistered alts, but anyone could take such a name later, so serve ignores a passphrase from
+one). To play the bot yourself, use your own registered account: NAME cannot challenge itself. An
+unregistered NAME works with --from or --anyone, but sends no replies.
+Do not use NAME in another client (a browser, shoggoth play / mcp) while serve runs: Showdown joins every
+client of a name to its battles, and serve plays a battle the name is in when it logs in as its own; any
+other battle of the name is never played (it keeps serve busy until it ends).
 
 Who may play (one of these is required):
   ${PASSPHRASE_ENV}=…  the passphrase, from the environment only (never a command-line value): a user
                          who sends the bot a private message whose text, trimmed, is exactly the passphrase
-                         (case-sensitive, at least ${MIN_PASSPHRASE_LENGTH} characters, no tabs or runs of spaces) may play;
-                         5 wrong ones within 15 minutes and their PMs are ignored for 15 minutes; 20 wrong ones
-                         from everyone within 15 minutes pause all passphrase checks for 15 minutes
+                         (case-sensitive) may play. It needs at least ${MIN_PASSPHRASE_LENGTH} characters with letters and a
+                         digit, no tabs or runs of spaces, no "." or "@" between letters or digits (the client
+                         shows web and e-mail addresses as links), and must never be text the page shows (no
+                         Pokémon, move, item or format name, no "gen9", "battle" or "random"): it is masked
+                         from the model, and screenshots are refused while it is on screen. 5 PMs within 15
+                         minutes that are not the passphrase from a user who is not authorized at the moment
+                         (chat of ${MIN_PASSPHRASE_LENGTH}+ characters on one line counts) and that user's PMs are ignored for 15
+                         minutes; 20 such PMs from everyone within 15 minutes pause all passphrase checks for
+                         15 minutes (the senders are told)
   --passphrase-env VAR   read the passphrase from the environment variable VAR instead
   --from USER[,USER…]    only these users (with a passphrase: they must also have sent it)
   --anyone               neither: anyone who finds the name may play, at your API cost
@@ -393,15 +411,22 @@ Account:
                          no password, a registered one uses $PS_PASSWORD
 
 Games:
-  --formats LIST         allowed formats: comma-separated format ids and/or "random" (default: random – any
-                         Random Battle format); other formats and custom rules are rejected
+  --formats LIST         allowed formats: comma-separated Random Battle format ids (they contain "random")
+                         and/or "random" (default: random – any 1-vs-1 Random Battle format); serve's browser
+                         has no teams, so other formats cannot be named; challenges in other formats,
+                         4-player (Free-For-All, Multi) and best-of formats, and custom rules (a ticked
+                         "Best-of") are rejected
   --games N              stop after N battles (default: no limit)
   --max-cost-per-game USD  the agent's cost cap for one battle (default ${DEFAULT_MAX_COST_PER_GAME_USD}); a battle Claude
                          leaves unfinished is played out by the harness's heuristic player
+  --max-game-minutes N   the longest Claude plays one battle (default ${DEFAULT_MAX_GAME_MINUTES}); the heuristic player then
+                         finishes it
   --max-cost USD         stop once the games together cost USD (the battle in progress is finished first)
   --quiet                send no replies (by default the harness answers in a private message, at most
                          once per user and kind every 10 minutes: passphrase accepted, challenge rejected
-                         and why, locked out, busy; never the model, and wrong passphrases get no answer)
+                         and why (an invitation to join a battle too), locked out (also to a locked-out user
+                         who writes again), checks paused, busy, a challenge that could not be accepted;
+                         never the model, and wrong passphrases get no answer)
   --model M, --effort E, --max-steps N, --no-browser-toolset, --show-thinking   (the agent)
   --allow-chat           let the agent chat (short, friendly messages); off by default
 
@@ -417,17 +442,32 @@ Laddering stays off and chat stays off for the model (unless --allow-chat), and 
 it was given (no other challenge, accept or search); the harness's fixed replies are not model output. The
 battle that starts is checked as well (Showdown's accept takes whatever challenge is pending): one in a
 format that is not allowed is forfeited by the harness, never played. The name is identifiable as a bot: the official client marks automated play.
-The passphrase never reaches the model or the logs: a correct one is cleared from the PM window at once.
-Stop with Ctrl-C or SIGTERM (a battle in progress is not forfeited). To keep it running after you log
-out, start it with setsid and a log file (see the README).
+While a battle runs, Showdown's own "Block Challenges" option is on (challengers are told "The user 'NAME'
+is not accepting challenges right now."), and when the opponent has not moved for 2 minutes while Claude's
+choice is in, the harness turns the battle timer on. A battle the name is still playing when serve starts
+(the server puts it back in), or one whose connection was lost while it ran, is played to the end first.
+Battle rooms the bot only watches are closed before challenges are allowed again (a player there could
+seat it with /addplayer), and invitations to join a battle are rejected: it only plays its challenger.
+The passphrase never reaches the model or the logs: a PM window whose log shows it is cleared as soon as
+the idle loop reads it (retried until that works; no battle is accepted or resumed while it is shown).
+Stop with Ctrl-C or SIGTERM. A battle in progress is not forfeited, but the browser closes, so the server
+counts the name as disconnected: the harness turns the battle timer on and one fixed line in the battle
+says so, and the battle is normally lost on time once the name's disconnection time runs out (300 s in a
+challenge, counted while it owes a choice), unless serve is started again with the same name before
+that (it then plays the battle to the end). To keep a battle, stop between battles (e.g. with --games).
+To keep it running after you log out, start it with setsid and a log file (see the README).
 Exit status: 0 stopped (signal, --games or --max-cost); 1 fatal error (cannot open the browser, log in or
-stay online); 2 usage or configuration error (no API key, no passphrase / --from / --anyone, a passphrase
-for an unregistered name on the official server, bad options).`,
+stay online, or the Anthropic API refuses every request: a bad key, no credit, an unknown --model; the
+summary of the games played until then is still printed, also when Ctrl-C comes while it stops); 2 usage
+or configuration error (no API key, no passphrase / --from / --anyone, a passphrase for an unregistered
+name on the official server, bad options). Run through "npm run", a Ctrl-C makes npm itself exit 130 even
+though serve stopped cleanly: use "node dist/cli.js serve …" when the exit status matters. A second Ctrl-C
+quits at once (130), without the summary or the battle hand-off.`,
 
   'local-server': `Usage: shoggoth local-server [PORT]
 
 Run a local Pokémon Showdown server (from the pokemon-showdown devDependency) on 127.0.0.1:PORT
-(default 8000) until Ctrl-C. Use it with --server-port PORT, or selfplay --port PORT.
+(default 8000) until Ctrl-C. Use it with --server-port PORT (play, serve, mcp, observe), or selfplay --port PORT.
 
   --autoconfirm          treat every named user as autoconfirmed (like a registered account), so test
                          users can send each other private messages (serve's passphrase needs them)`,
@@ -528,6 +568,7 @@ const SPECS: Record<string, Record<string, OptSpec>> = {
     formats: { type: 'string' },
     games: { type: 'string' },
     'max-cost-per-game': { type: 'string' },
+    'max-game-minutes': { type: 'string' },
     quiet: { type: 'boolean' },
     'allow-chat': { type: 'boolean' },
     json: { type: 'boolean' },
@@ -645,7 +686,7 @@ export function formatsOf(v: Values): string[] | undefined {
     if (!id) throw new CliError(`--formats: "${f}" is not a format id.`);
     if (!out.includes(id)) out.push(id);
   }
-  if (!out.length) throw new CliError('--formats needs a comma-separated list of format ids and/or "random" (any Random Battle format), e.g. --formats random or --formats gen9randombattle,gen9ou.');
+  if (!out.length) throw new CliError('--formats needs a comma-separated list of format ids and/or "random" (any 1-vs-1 Random Battle format), e.g. --formats random or --formats gen9randombattle,gen9ou.');
   return out;
 }
 
@@ -897,6 +938,14 @@ function parseServe(v: Values, env: NodeJS.ProcessEnv, notices: string[], verbos
   if (server.kind === 'official') {
     notices.push(SERVE_BOT_NOTICE);
     // Showdown only delivers PMs to registered (or autoconfirmed) names, and only they can send them
+    const envUser = env.PS_USERNAME?.trim();
+    if (passphrase && !account.password && env.PS_PASSWORD && envUser && toID(envUser) !== toID(account.username)) {
+      // (the usual cause: PS_USERNAME still names another account, e.g. from the Quick start)
+      throw new CliError(
+        `PS_PASSWORD is set, but it belongs to PS_USERNAME=${envUser}, not to --username ${account.username}, so it is not used and ` +
+          `${account.username} counts as unregistered. Set PS_USERNAME=${account.username} (or unset PS_USERNAME) so that PS_PASSWORD is used for ${account.username}.`,
+      );
+    }
     if (passphrase && !account.password) throw new CliError(unregisteredPassphraseError(account.username, passphraseEnv));
     if (!account.password && !quiet) {
       quiet = true;
@@ -914,6 +963,23 @@ function parseServe(v: Values, env: NodeJS.ProcessEnv, notices: string[], verbos
         `works if that server was started with "shoggoth local-server ${server.port} --autoconfirm" (serve --local does this itself).`,
     );
   }
+  const formats = formatsOf(v) ?? [...DEFAULT_SERVE_FORMATS];
+  // serve's browser is a fresh profile without teams: the client refuses to accept a challenge in a format
+  // that needs one ("You need to go into the Teambuilder …"), so only Random Battle formats can be played
+  const needTeam = formats.filter((f) => f !== RANDOM_FORMATS_TOKEN && !f.includes('random'));
+  if (needTeam.length) {
+    throw new CliError(
+      `--formats ${needTeam.join(', ')}: serve's browser has no teams, so it can only play Random Battle formats ` +
+        '(use --formats random, or ids that contain "random", such as gen9randombattle).',
+    );
+  }
+  const unplayable = formats.find((f) => NOT_ONE_VS_ONE_FORMAT.test(f));
+  if (unplayable) {
+    throw new CliError(
+      `--formats ${unplayable}: serve only plays 1-vs-1 single battles, and this is a 4-player (Free-For-All, Multi) or best-of format ` +
+        '(a challenge battle in a 4-player format waits for more players; the later games of a series would not be played).',
+    );
+  }
   const maxCostUsd = money(v, 'max-cost');
   const maxCostPerGameUsd = money(v, 'max-cost-per-game') ?? DEFAULT_MAX_COST_PER_GAME_USD;
   if (maxCostUsd !== undefined && maxCostUsd < maxCostPerGameUsd) {
@@ -927,9 +993,10 @@ function parseServe(v: Values, env: NodeJS.ProcessEnv, notices: string[], verbos
     ...(from ? { from } : {}),
     anyone,
     authMinutes: int(v, 'auth-minutes', 1, 7 * 24 * 60) ?? DEFAULT_AUTH_MINUTES,
-    formats: formatsOf(v) ?? [...DEFAULT_SERVE_FORMATS],
+    formats,
     games: int(v, 'games', 1, 100_000),
     maxCostPerGameUsd,
+    maxGameMinutes: int(v, 'max-game-minutes', 1, 24 * 60) ?? DEFAULT_MAX_GAME_MINUTES,
     maxCostUsd,
     quiet,
     model: str(v, 'model')?.trim() || DEFAULT_MODEL,
@@ -1120,7 +1187,10 @@ async function resolveServer(choice: ServerChoice, io: CliIO, verbose: boolean, 
       return { describe: 'play.pokemonshowdown.com (official server)', stop: async () => {} };
     case 'existing': {
       if (!(await portInUse(choice.port))) {
-        throw new CliError(`No server is listening on 127.0.0.1:${choice.port}. Start one with "shoggoth local-server ${choice.port}" or use --local.`, 1);
+        throw new CliError(
+          `No server is listening on 127.0.0.1:${choice.port}. Start one with "shoggoth local-server ${choice.port}${local.autoconfirm ? ' --autoconfirm' : ''}" or use --local.`,
+          1,
+        );
       }
       return { serverOverride: { host: 'localhost', port: choice.port }, localPort: choice.port, describe: `the local server on port ${choice.port}`, stop: async () => {} };
     }
@@ -1284,6 +1354,7 @@ async function finishLeftBattles(
   run: AgentRunResult,
   c: Ctx,
   verbose: boolean,
+  why: string = run.stopReason,
 ): Promise<{ battles: AgentRunResult['battles']; left: string[]; finished: HarnessFinish[] }> {
   const battles = run.battles.map((b) => ({ ...b }));
   const left: string[] = [];
@@ -1316,7 +1387,7 @@ async function finishLeftBattles(
     if (now?.controls.state === 'spectating') continue;
     left.push(b.roomId);
     c.io.err(
-      `[harness] Claude stopped (${run.stopReason}) while ${b.roomId} was still in progress. The harness is playing it to the end with its ` +
+      `[harness] Claude stopped (${why}) while ${b.roomId} was still in progress. The harness is playing it to the end with its ` +
         'built-in heuristic player (not Claude), so that it is not lost on the timer…',
     );
     data ??= new SiteData(site, { logger: c.logger('site', 'warn') });
@@ -1359,6 +1430,8 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
     const credentials: CredentialsProvider = { username: o.username, password: o.password, secrets: o.passphrase ? [o.passphrase] : [] };
     const onEvent = agentEventPrinter(c.io, { verbose: o.verbose, showThinking: o.showThinking, localPort: target.localPort, password: o.password, secrets: o.passphrase ? [o.passphrase] : [] });
     const playGame = async (g: GameStart): Promise<GameOutcome> => {
+      // the longest Claude plays one battle: then the heuristic player finishes it (an agent waiting for an opponent who left would cost API calls for hours)
+      const timeCap = AbortSignal.timeout(c.deps.serveMaxGameMs ?? o.maxGameMinutes * 60_000);
       const agentOptions: ClaudeAgentOptions = {
         site: g.site,
         client: c.deps.client,
@@ -1374,31 +1447,43 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
         showThinking: o.showThinking,
         logger: c.logger('agent', 'info'),
         onEvent,
-        signal: c.signal,
+        signal: AbortSignal.any([c.signal, timeCap]),
       };
       const agent = c.deps.createAgent ? c.deps.createAgent(agentOptions) : new ClaudeAgent(agentOptions);
-      const run = await agent.run(serveGoal(g.roomId, g.format, g.opponent), { format: g.format, username: o.username, games: 1 });
+      const run = await agent.run(serveGoal(g.roomId, g.format, g.opponent, { resumed: g.resumed }), { format: g.format, username: o.username, games: 1 });
+      const timedOut = !c.signal.aborted && timeCap.aborted;
+      const stopReason = timedOut ? 'max_time' : run.stopReason;
+      if (timedOut) say(`[harness] Claude played ${g.roomId} for ${o.maxGameMinutes} minutes (--max-game-minutes): stopping it.`);
       // the served battle is Claude's even when the run did not record it (e.g. it failed at once)
       const own = run.battles.some((b) => b.roomId === g.roomId) ? run : { ...run, battles: [...run.battles, { roomId: g.roomId, url: g.site.roomUrl(g.roomId) }] };
-      const aborted = c.signal.aborted || run.stopReason === 'aborted';
-      const leftover = aborted ? { battles: own.battles, left: [] as string[], finished: [] as HarnessFinish[] } : await finishLeftBattles(g.site, own, c, o.verbose);
+      // only Ctrl-C (not the time cap) skips the heuristic finish
+      const aborted = c.signal.aborted || (run.stopReason === 'aborted' && !timedOut);
+      const leftover = aborted ? { battles: own.battles, left: [] as string[], finished: [] as HarnessFinish[] } : await finishLeftBattles(g.site, own, c, o.verbose, stopReason);
       const battle = leftover.battles.find((b) => b.roomId === g.roomId);
       const harness = leftover.finished.find((h) => h.roomId === g.roomId);
+      // a revoked key, no credit, an unknown model: every later game would fail the same way (this one was still finished above)
+      const fatal = persistentApiError(run)
+        ? `the Anthropic API refuses every request (${red(run.error ?? '')}): check ANTHROPIC_API_KEY, the account's credit and --model`
+        : undefined;
       return {
         result: battle?.result,
         costUsd: run.totalCostUsd,
         steps: run.steps,
-        stopReason: run.stopReason,
+        stopReason,
         ...(harness?.result !== undefined ? { harnessFinished: true } : {}),
         ...(run.error || harness?.error ? { error: red(run.error ?? harness?.error ?? '') } : {}),
+        ...(fatal ? { fatal } : {}),
       };
     };
     say(`Opening the web client – game server: ${target.describe}${o.headed ? ' (headed)' : ''}…`);
     let result: ServeResult;
+    /** Why serve could not go on (exit 1, after the summary of the games played until then). */
+    let fatal: string | undefined;
     try {
       result = await runServe(o, {
         client,
         playGame,
+        maxFailures: c.deps.serveMaxFailures,
         // on the official server a passphrase only counts from a registered name (a local server has no accounts)
         ...(target.localPort === undefined ? { senderRegistered: c.deps.senderRegistered ?? ((u: string) => new SiteData(client.site, { logger: c.logger('site', 'warn') }).registered(u)) } : {}),
         log: say,
@@ -1408,7 +1493,7 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
         roomUrl: (roomId) => (target.localPort !== undefined ? undefined : client.site.roomUrl(roomId)),
         onOnline: () => {
           say(`Logged in as ${o.username}. Who may play: ${describeAccess(o, o.passphraseEnv)}.`);
-          say(howToPlay(o, where));
+          say(howToPlay(o, where, target.localPort !== undefined ? { localPort: target.localPort } : {}));
           say(
             `Waiting for challenges (no API calls while waiting; up to ~$${o.maxCostPerGameUsd} per game${o.maxCostUsd !== undefined ? `, ~$${o.maxCostUsd} in all` : ''}` +
               `${o.games !== undefined ? `, ${o.games} game${o.games === 1 ? '' : 's'}` : ''}). Press Ctrl-C to stop.`,
@@ -1416,12 +1501,19 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
         },
       });
     } catch (err) {
-      if (c.signal.aborted) {
-        say('Stopped.');
-        return 0;
+      if (err instanceof ServeFatalError && err.result) {
+        // a fatal stop decided before (or while) Ctrl-C arrived: the games and the reason are still reported (exit 1)
+        result = err.result;
+        fatal = red(err.message);
+      } else {
+        if (c.signal.aborted) {
+          say('Stopped.');
+          return 0;
+        }
+        if (!(err instanceof ServeFatalError)) throw err;
+        // the client could not even be opened: no games to report
+        throw new CliError(red(err.message), 1);
       }
-      if (err instanceof ServeFatalError) throw new CliError(red(err.message), 1);
-      throw err;
     }
     const summary = renderServeSummary(result);
     if (o.json) {
@@ -1429,13 +1521,22 @@ async function cmdServe(o: ServeCliOptions, c: Ctx): Promise<number> {
       c.io.out(
         red(
           JSON.stringify(
-            { username: o.username, formats: o.formats, access: describeAccess(o, o.passphraseEnv), stopReason: result.stopReason, totalCostUsd: result.totalCostUsd, games: result.games },
+            {
+              username: o.username,
+              formats: o.formats,
+              access: describeAccess(o, o.passphraseEnv),
+              stopReason: result.stopReason,
+              ...(result.error ? { error: result.error } : {}),
+              totalCostUsd: result.totalCostUsd,
+              games: result.games,
+            },
             null,
             2,
           ),
         ),
       );
     } else c.io.out(red(summary));
+    if (fatal) throw new CliError(fatal, 1);
     return 0;
   } finally {
     await target.stop().catch(() => {});
@@ -1707,7 +1808,10 @@ async function cmdLocalServer(p: number, verbose: boolean, c: Ctx, autoconfirm =
   const server = await startLocal(p, c.io, verbose, { autoconfirm });
   if (autoconfirm) c.io.err('Every named user counts as autoconfirmed (like a registered account), so test users can send each other private messages.');
   c.io.err(`WebSocket: ${server.url}`);
-  c.io.err(`Use it with: shoggoth play --server-port ${server.port} …, shoggoth mcp --server-port ${server.port}, shoggoth selfplay --port ${server.port}`);
+  c.io.err(
+    `Use it with: shoggoth play --server-port ${server.port} …, shoggoth serve --server-port ${server.port} …` +
+      `${autoconfirm ? '' : ' (with a passphrase, start this server with --autoconfirm)'}, shoggoth mcp --server-port ${server.port}, shoggoth selfplay --port ${server.port}`,
+  );
   c.io.err('Press Ctrl-C to stop.');
   let onExit: ((code: number | null) => void) | undefined;
   try {

@@ -327,7 +327,8 @@ class SiteSession {
 
 function alive(site: ShowdownSite): boolean {
   try {
-    return !site.page.isClosed() && site.browser.isConnected();
+    // a crashed tab ("Aw, Snap") still looks open, but every call fails until it is reopened
+    return !site.page.isClosed() && site.browser.isConnected() && !site.crashed;
   } catch {
     return false;
   }

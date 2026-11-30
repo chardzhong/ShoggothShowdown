@@ -385,6 +385,7 @@ export function friendlyError(err: unknown, what = 'The action'): string {
     return `${what} timed out after ${secs}s.`;
   }
   if (/Target page, context or browser has been closed|Target closed/i.test(first)) return 'The tab was closed while the action ran.';
+  if (/Target crashed|Page crashed/i.test(first)) return 'The tab crashed; nothing works in it until it is opened again.';
   if (/Execution context was destroyed/i.test(first)) return 'The page navigated away while the action ran; read the page again.';
   return oneLine(first || msg, 1000);
 }

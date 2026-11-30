@@ -511,7 +511,8 @@ async function trySnapshot(page: Page): Promise<ClientSnapshot | undefined> {
 export async function reconnect(site: ShowdownSite, opts: { timeoutMs?: number; force?: boolean } = {}): Promise<string> {
   const { page } = site;
   const timeout = Math.max(1000, opts.timeoutMs ?? 45_000);
-  const deadline = Date.now() + timeout;
+  const started = Date.now();
+  const deadline = started + timeout;
   const left = () => Math.max(0, deadline - Date.now());
   const before = await clientSnapshot(page);
   if (!before.conn.disconnected && !opts.force) {
@@ -596,8 +597,10 @@ export async function reconnect(site: ShowdownSite, opts: { timeoutMs?: number; 
   const first = await waitFor(isConnected, left());
   if (!first || !isConnected(first)) {
     const shown = first?.conn.popup ? ` It shows: "${first.conn.popup.text.slice(0, 160)}".` : '';
+    // the time actually waited: the client gives up at once when it shows that it could not connect
+    const waited = Math.round((Date.now() - started) / 1000);
     throw new SiteActionError(
-      `${how}, but the client is still NOT connected to the game server after ${Math.round(timeout / 1000)}s.${shown} ` +
+      `${how}, but the client is still NOT connected to the game server ${first?.conn.popup ? `(it gave up after ${waited}s)` : `after ${waited}s`}.${shown} ` +
         'The server may be down or restarting: wait a little, then reconnect again. Nothing you do in the client reaches the server until then.',
     );
   }

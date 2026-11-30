@@ -414,16 +414,18 @@ export function staleActionText(fallbacks: readonly TimerFallback[]): string {
 }
 
 /**
- * Why the site's browser can no longer be used – the browser disconnected (closed or crashed), or
- * the browser context or the Showdown tab was closed – or undefined while it is usable (or when that
- * cannot be told: a probe that throws, or a stand-in site without these objects).
+ * Why the site's browser can no longer be used – the browser disconnected (closed or crashed), the
+ * browser context or the Showdown tab was closed, or the tab's renderer crashed (its page still looks
+ * open, but every evaluate fails) – or undefined while it is usable (or when that cannot be told: a
+ * probe that throws, or a stand-in site without these objects).
  */
-export function browserGoneReason(site: Partial<Pick<ShowdownSite, 'browser' | 'context' | 'page'>>): string | undefined {
+export function browserGoneReason(site: Partial<Pick<ShowdownSite, 'browser' | 'context' | 'page' | 'crashed'>>): string | undefined {
   try {
     const { browser, context, page } = site;
     if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) return 'the browser was closed or crashed';
     if (context && typeof context.isClosed === 'function' && context.isClosed()) return 'the browser context was closed';
     if (page && typeof page.isClosed === 'function' && page.isClosed()) return 'the Pokémon Showdown tab was closed';
+    if (site.crashed === true) return 'the Pokémon Showdown tab crashed';
   } catch {
     return undefined;
   }
@@ -770,9 +772,28 @@ function contentBlocks(m: BetaMessageParam | undefined): BetaContentBlockParam[]
 }
 
 class StopRun extends Error {
-  constructor(readonly reason: AgentRunResult['stopReason'], message?: string) {
+  constructor(
+    readonly reason: AgentRunResult['stopReason'],
+    message?: string,
+    /** The HTTP status of the API error that stopped the run. */
+    readonly status?: number,
+  ) {
     super(message ?? reason);
   }
+}
+
+/** API errors that every later request would hit as well: a bad or revoked key (401), no permission (403), an unknown model (404). */
+const PERSISTENT_API_STATUS: readonly number[] = [401, 403, 404];
+
+/**
+ * Whether a run stopped on an Anthropic API error that every later run would hit as well (a bad or
+ * revoked key, no permission, an unknown model, no credit left): running another agent is pointless
+ * until the operator fixes it.
+ */
+export function persistentApiError(run: Pick<AgentRunResult, 'stopReason' | 'apiStatus' | 'error'>): boolean {
+  if (run.stopReason !== 'error') return false;
+  if (run.apiStatus !== undefined && PERSISTENT_API_STATUS.includes(run.apiStatus)) return true;
+  return run.apiStatus !== undefined && /credit balance/i.test(run.error ?? '');
 }
 
 export class ClaudeAgent {
@@ -985,7 +1006,7 @@ export class ClaudeAgent {
     };
     this.lastMessages = run.messages;
     this.pushMessage(run, { role: 'user', content: firstText });
-    const finish = (stopReason: AgentRunResult['stopReason'], error?: string): AgentRunResult => {
+    const finish = (stopReason: AgentRunResult['stopReason'], error?: string, apiStatus?: number): AgentRunResult => {
       const result: AgentRunResult = {
         finalText: run.lastText,
         stopReason,
@@ -994,6 +1015,7 @@ export class ClaudeAgent {
         battles: [...run.battles.values()].map((b) => (b.result !== undefined ? { roomId: b.roomId, url: b.url, result: b.result } : { roomId: b.roomId, url: b.url })),
       };
       if (error) result.error = error;
+      if (apiStatus !== undefined) result.apiStatus = apiStatus;
       this.logger.info(`agent stopped: ${stopReason} after ${run.steps} step(s), ~$${run.totalCostUsd.toFixed(4)}${error ? ` – ${error}` : ''}`);
       return result;
     };
@@ -1002,7 +1024,7 @@ export class ClaudeAgent {
       await this.loop(run);
       return finish('end_turn');
     } catch (err) {
-      if (err instanceof StopRun) return finish(err.reason, err.reason === 'error' ? err.message : undefined);
+      if (err instanceof StopRun) return finish(err.reason, err.reason === 'error' ? err.message : undefined, err.status);
       if (this.signal?.aborted) return finish('aborted');
       const msg = errorMessage(err);
       this.emit({ type: 'error', message: msg });
@@ -1127,7 +1149,7 @@ export class ClaudeAgent {
       else msg = `Anthropic API request failed: ${errorMessage(err)}`;
       this.logger.error(msg);
       this.emit({ type: 'error', message: msg });
-      throw new StopRun('error', msg);
+      throw new StopRun('error', msg, err instanceof Anthropic.APIError && typeof err.status === 'number' ? err.status : undefined);
     } finally {
       // the net never acts while Claude's own tool calls run: wait for an in-flight check to finish
       await watcher?.stop();

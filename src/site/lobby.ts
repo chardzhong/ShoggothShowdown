@@ -255,6 +255,12 @@ export async function login(site: ShowdownSite, name: string, password?: string,
       if (p.inputs.includes('username')) {
         throw new SiteActionError(`Could not use the name "${target}": ${sentence(p.error || popupMessage(p))}. Choose a different name.`);
       }
+      // a room the client tries to rejoin after a reconnect (an expired battle) says so in a popup: that is not
+      // about the name, so it is closed and the wait goes on
+      if (!p.inputs.length && /^The room "[^"]*" does not exist/.test(popupMessage(p))) {
+        await markPopups(page);
+        continue;
+      }
       throw new SiteActionError(`Changing name to "${target}" failed: ${popupMessage(p)}`);
     }
     // Enter did not submit (focus lost?) → press the "Choose name" button once
@@ -1161,21 +1167,50 @@ export async function readPrivateMessages(site: ShowdownSite): Promise<PrivateMe
 }
 
 /**
+ * The user ids of the PM windows (hidden ones too) whose log, as one text with whitespace collapsed,
+ * matches `pattern` – whatever kind of line shows it: "/me" lines, lines nested in others and links, which
+ * readPrivateMessages skips or splits. Returns ids only, never text (for clearing a secret off the page).
+ */
+export async function pmWindowsMatching(site: ShowdownSite, pattern: RegExp): Promise<string[]> {
+  return site.page.evaluate(
+    ({ source, flags }) => {
+      const re = new RegExp(source, flags);
+      return Array.from(document.querySelectorAll('[id="room-"] .pmbox .pm-window[data-userid]'))
+        .filter((pm) => re.test((pm.querySelector(':scope > .pm-log > .inner')?.textContent ?? '').replace(/\s+/g, ' ')))
+        .map((pm) => pm.getAttribute('data-userid') ?? '')
+        .filter(Boolean);
+    },
+    { source: pattern.source, flags: pattern.flags.replace(/[gy]/g, '') },
+  );
+}
+
+/**
  * Clear the log of the PM window with `user` the way a human does: type the client's own "/clear" into
- * that window's box (the client empties the log itself and sends nothing to the server).
+ * that window's box (the client empties the log itself and sends nothing to the server). Popups are
+ * closed and the main menu is shown first (PM windows live there: they are hidden while a battle tab is
+ * focused, and a popup's overlay would take the click). Nothing to do when there is no such window.
  */
 export async function clearPrivateMessages(site: ShowdownSite, user: string): Promise<void> {
   const uid = toID(user);
   if (!uid) throw new SiteActionError('clearPrivateMessages needs a user.');
-  const t = await resolveChatTarget(site, `pm-${uid}`);
+  await closePopups(site);
+  await ensureHome(site);
+  if (!(await pmWindow(site.page, uid).count())) return;
+  // (a window its × hid keeps its log: it is shown again through the user's card)
+  const t = await resolveChatTarget(site, `pm-${uid}`, { openPm: true });
   await focusChatTarget(site, t);
   const box = await chatBox(site, t);
+  // the lines shown now must go (a line that arrives meanwhile, e.g. "X wants to battle!", may stay)
+  const mark = 'data-shoggoth-clearing';
+  await site.page.evaluate(({ sel, mark }) => {
+    for (const el of Array.from(document.querySelector(sel)?.children ?? [])) el.setAttribute(mark, '1');
+  }, { sel: t.logSel, mark });
   await typeIntoChat(box, '/clear');
   const deadline = Date.now() + 3000;
   for (;;) {
-    const left = await site.page.evaluate((sel) => document.querySelector(sel)?.children.length ?? 0, t.logSel);
+    const left = await site.page.evaluate(({ sel, mark }) => document.querySelector(sel)?.querySelectorAll(`:scope > [${mark}]`).length ?? 0, { sel: t.logSel, mark });
     if (!left) return;
-    if (Date.now() > deadline) throw new SiteActionError(`Typed /clear into the PM window with ${uid}, but its log still shows ${left} line${left === 1 ? '' : 's'}.`);
+    if (Date.now() > deadline) throw new SiteActionError(`Typed /clear into the PM window with ${uid}, but its log still shows ${left} of the line${left === 1 ? '' : 's'} it had.`);
     await sleep(POLL_MS);
   }
 }
@@ -1204,6 +1239,53 @@ export async function dismissCancelledChallenges(site: ShowdownSite): Promise<nu
     n++;
   }
   return n;
+}
+
+/**
+ * Showdown's own "Block Challenges" option, set the way a human does: Options (the gear in the top bar)
+ * → "Block Challenges" → close the menu. While it is on, the server turns every challenge down itself
+ * (the challenger sees "The user 'NAME' is not accepting challenges right now."). Waits until the
+ * server confirmed the setting. Needs a name (the client only shows the option then).
+ */
+export async function setBlockChallenges(site: ShowdownSite, on: boolean, opts: { timeoutMs?: number } = {}): Promise<void> {
+  const { page } = site;
+  await requireNamed(site, 'block challenges');
+  const confirmed = () =>
+    page.evaluate(() => {
+      const app = (window as unknown as { app?: { user?: { get(k: string): unknown } } }).app;
+      const s = app?.user?.get('settings') as { blockChallenges?: unknown } | undefined;
+      return !!s?.blockChallenges;
+    });
+  if ((await confirmed()) === on) return;
+  await closePopups(site);
+  const gear = page.locator('button[name=openOptions]').first();
+  if (!(await gear.count())) throw new SiteActionError('The Options button (the gear in the top bar) is not on the page.');
+  await gear.click({ timeout: 5000 });
+  const box = page.locator(`${POPUP} input[name=blockchallenges]`).first();
+  try {
+    try {
+      await box.waitFor({ state: 'visible', timeout: 5000 });
+    } catch {
+      throw new SiteActionError('The Options menu shows no "Block Challenges" box.');
+    }
+    if ((await box.isChecked()) !== on) await box.click({ timeout: 5000 });
+    // the client sends /blockchallenges or /unblockchallenges; the server answers with the new settings
+    const deadline = Date.now() + (opts.timeoutMs ?? 8000);
+    while ((await confirmed()) !== on) {
+      if (Date.now() > deadline) {
+        throw new SiteActionError(`Clicked "Block Challenges", but the server did not confirm it: challenges are still ${on ? 'accepted' : 'blocked'}.`);
+      }
+      await sleep(POLL_MS);
+    }
+  } finally {
+    await page.keyboard.press('Escape').catch(() => {});
+    await page
+      .locator(POPUP)
+      .filter({ has: page.locator('input[name=blockchallenges]') })
+      .first()
+      .waitFor({ state: 'detached', timeout: 2000 })
+      .catch(() => {});
+  }
 }
 
 /** Wait (without clicking anything) until the client shows the given room. */

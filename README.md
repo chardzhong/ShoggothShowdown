@@ -144,7 +144,7 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 | `--accept [USER]` | Accept the next challenge(s), only from USER if given. |
 | `--ladder` | Play ladder games. Implies `--allow-ladder`; on the official server it also prints a notice about bot identification. |
 | `--games N`, `--format F` | Number of battles (default 1), format id (default `gen9randombattle`). |
-| `--formats LIST` | Only play these formats: comma-separated format ids and/or `random` (any format whose id contains "random": gen9randombattle, gen9randomdoublesbattle, gen8randombattle, …). Challenges in other formats or with custom rules are refused by the tools and the page guard; `--format` must be one of them. Default: any format. |
+| `--formats LIST` | Only play these formats: comma-separated format ids and/or `random` (any 1-vs-1, single-game format whose id contains "random": gen9randombattle, gen9randomdoublesbattle, gen8randombattle, …; not the 4-player Free-For-All and Multi formats or best-of "…boN" ones). Challenges in other formats or with custom rules are refused by the tools and the page guard; `--format` must be one of them. Default: any format. |
 | `--username U`, `--password P` | Account (default `$PS_USERNAME` / `$PS_PASSWORD`). Prefer the environment: arguments are visible in process lists. `$PS_PASSWORD` is used for `--username` too, unless `$PS_USERNAME` names a different account (a notice says so; for a password from `.env`, see [Configuration](#configuration)). |
 | `--model M`, `--effort E` | Model (default `claude-opus-5-5`), effort `low`/`medium`/`high`/`xhigh`/`max` (default `medium`). |
 | `--max-cost USD`, `--max-steps N` | Stop when the estimated spend reaches USD / after N API calls (default 400). |
@@ -156,8 +156,8 @@ shoggoth play --ladder --games 2               # see "Responsible use" first
 
 If Claude stops for any reason other than Ctrl-C while one of its battles is still in progress, the
 harness plays that battle to the end with its built-in heuristic player and says so on stderr and in the
-summary (`--json`: `harnessFinished`), so the battle is not lost on the timer. If the browser is closed or
-crashes, the run stops before the next API call.
+summary (`--json`: `harnessFinished`), so the battle is not lost on the timer. If the browser or its tab is
+closed or crashes, the run stops before the next API call.
 
 Exit codes: `0` goal done; `1` failure: an error, a refusal, a final reply that starts with "Goal impossible:",
 fewer battles with a result than `--games` (goals built from `--challenge`/`--accept`/`--ladder`), or a
@@ -224,10 +224,14 @@ at it by rewriting the client's `config.js` in the browser; nothing is changed o
 passphrase in a private message and challenge it to a Random Battle; Claude plays each battle it accepts,
 one at a time. While it waits only the harness runs: it reads private messages and challenges about once
 a second and makes **no API calls**. The bot is online only while the process runs.
+`--formats`, default `random`, means any 1-vs-1 Random Battle format: Free-For-All and Multi (4 players)
+and best-of series are not played. Only Random Battle formats can be named there: serve's browser has no
+teams, so the client could not accept a challenge in a format that needs one.
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...           # the Claude agent's key
 export SHOGGOTH_PASSPHRASE='purple-teapot-42' # who may play: people send this in a PM first
+export PS_USERNAME=ShoggothBot                # must match --username, or PS_PASSWORD is not used
 export PS_PASSWORD=...                        # the bot's account password (see "registered name" below)
 npm run shoggoth -- serve --username ShoggothBot
 npm run shoggoth -- serve --username ShoggothBot --games 10 --max-cost 20 --max-cost-per-game 3
@@ -238,17 +242,30 @@ The variables can also go in the `.env` file (see [Configuration](#configuration
 ever read from the environment (`SHOGGOTH_PASSPHRASE`, or the variable `--passphrase-env VAR` names), never
 from a command-line value: other users of the machine can read command lines in process lists.
 
-**How people play it** (it prints this when it starts): on play.pokemonshowdown.com, click "Find a user",
+**How people play it** (it prints this when it starts): on play.pokemonshowdown.com, log in with a
+registered name ("Choose name" → the name, then its password; only registered names can send the
+passphrase: to register one, choose a name, then Options (the gear) → "Register", free), click "Find a user",
 type the bot's name, click "Chat" and send the passphrase as a private message (the bot answers
 "Passphrase accepted – challenge me to a Random Battle within 60 minutes."), then click "Challenge", choose
-a Random Battle format (e.g. [Gen 9] Random Battle) and click "Challenge".
+a 1-vs-1 Random Battle format (e.g. [Gen 9] Random Battle), leave "Best-of" unticked and click "Challenge".
+While the bot is in a battle, Showdown answers a challenge with "The user 'ShoggothBot' is not accepting
+challenges right now.": challenge it again when that battle is over. On a local test server (`--local`,
+`--server-port`), step 1 is: in a browser on the same machine, open `http://localhost:PORT/` (it opens the
+Showdown client connected to that server; allow access to devices on the local network if the browser
+asks) and choose a name.
 
 **The bot's name must be registered for the passphrase.** Showdown only delivers private messages to
 registered (or autoconfirmed) names ("That user is unregistered and cannot be PMed"), and only registered
 users can send them. So nobody could PM an unregistered name such as a fresh `ShoggothBot`: register it
-once in the client (Options → Register; free) and put its password in `PS_PASSWORD`. On the official
-server, `serve` refuses a passphrase for a name without a password (exit 2). The people who play it must
-send the passphrase from a registered name, too: Showdown lets autoconfirmed users PM from unregistered
+once in the client (Options → Register; free) and put its password in `PS_PASSWORD` (with `PS_USERNAME`
+unset or set to the same name: a `PS_PASSWORD` that belongs to another `PS_USERNAME` is not used, and serve
+says so). Registering logs that browser in as ShoggothBot, and the client stays logged in on later visits.
+Log out of it there (user card → Log out) before you start serve, and do not log in as the bot elsewhere
+while it runs: such a tab shares the bot's PMs, challenges and battles, and logging out from it logs the
+bot out too. To play the bot yourself, use your own registered account, for example in another browser or
+a private window: the bot's own name cannot challenge it, and only registered names can send the
+passphrase. On the official server, `serve` refuses a passphrase for a name without a password (exit 2).
+The people who play it must send the passphrase from a registered name, too: Showdown lets autoconfirmed users PM from unregistered
 alts, but the authorization belongs to the name the passphrase came from (for `--auth-minutes`), and an
 unregistered name is free for anyone once its holder leaves it. So on the official server the harness looks
 the sender up (the read-only public profile `pokemonshowdown.com/users/NAME.json`) and ignores a passphrase
@@ -261,35 +278,78 @@ names cannot be taken by others) or `--anyone`, but it cannot send replies (they
 **Who may play** (one is required):
 
 * A passphrase: a user may play once they send the bot a private message whose text, trimmed, is exactly
-  the passphrase (case-sensitive, at least 12 characters, compared in constant time). It lets them play for
-  `--auth-minutes` (default 60) from their last correct passphrase; a battle that started in time is always
-  played to its end. After 5 wrong ones within 15 minutes, that user's PMs are ignored for 15 minutes (they
-  are told once: "Too many wrong passphrases – try again in 15 minutes."); 20 wrong ones from all users
-  together within 15 minutes pause every passphrase check for 15 minutes (logged as a warning; users
-  already authorized can still play). Chat that cannot be a passphrase (shorter than 12 characters, or
-  several lines) does not count as an attempt; with `--from`, PMs from other users are not compared at all.
-  Avoid Showdown's chat formatting in it (`**`, `__`, `~~`, `||`, links …), tabs, runs of spaces and
-  invisible characters: it is compared, shown and masked the way the PM window shows it, and such
-  passphrases are refused at startup.
+  the passphrase (case-sensitive, compared in constant time). It lets them play for `--auth-minutes`
+  (default 60) from their last correct passphrase; a battle that started in time is always played to its
+  end. Every PM of 12 or more characters on one line that is not the passphrase, from a user who is not
+  authorized at the moment, counts as a wrong one, chat included; shorter chat or several lines do not
+  count, and neither does anything a user who is authorized right now writes ("good luck, have fun!", "gg,
+  that was fun"): they know the passphrase. After 5 wrong ones within 15 minutes, that user's
+  PMs are ignored for 15 minutes, the passphrase included (they are told at once "Too many messages that
+  were not the passphrase – I'm ignoring your private messages for 15 minutes. After that, send me the
+  passphrase on its own.", and when they write or challenge again later, once more with the minutes left);
+  20 wrong ones from all users together within 15 minutes pause every passphrase check for 15 minutes
+  (logged as a warning; users already authorized can still play and renew their time). A passphrase sent
+  during the pause is not checked, and its sender is told so: "Passphrase checks are paused for N minutes
+  because of too many wrong guesses – send it again on its own after that."; their challenge is turned down
+  with that reason, too. With `--from`, PMs from other users are not compared at all.
+  The passphrase needs at least 12 characters with letters and at least one digit, and must never be text
+  the page shows: no Pokémon, move, item or format name, and no `gen9`, `battle` or `random`. It is masked
+  in everything the model sees and screenshots are refused while it is on screen, so page text would blind
+  the agent. Avoid Showdown's chat formatting in it (`**`, `__`, `~~`, `||` …), tabs, runs of spaces and
+  invisible characters, too: it is compared, shown and masked the way the PM window shows it. No "." or
+  "@" between letters or digits either (`kiwi7.net`, `a@b.cc`): the client shows web and e-mail addresses
+  as links, a separate part of the page that the masking would miss.
+  Such passphrases are refused at startup (exit 2).
 * `--from USER[,USER…]`: only these users (with a passphrase, they must also have sent it).
 * `--anyone`: neither. It prints a notice: anyone who finds the name can make Claude play at your API cost.
 
 **What the harness does with a challenge**: it accepts it only from an authorized user (and one in `--from`),
-in an allowed format (`--formats`, default `random`: any Random Battle format; unknown formats and custom
-rules are rejected), while no other battle runs. Otherwise it clicks Reject and answers once per user and
-reason every 10 minutes (never with `--quiet`): "To play me, first send me the passphrase in a private
-message, then challenge me to a Random Battle.", "Too many wrong passphrases – try again in 15 minutes.",
-"I only play Random Battle formats – challenge me again in one of those." or "I'm in a battle right now –
-challenge me again when it is over.". Users not in `--from` and wrong passphrases get no answer. These
-replies are fixed texts the harness types into the PM box, not model output; chat stays off for the model
-(unless `--allow-chat`). Every decision is logged on stderr.
+as a plain challenge (an invitation to join a battle that is already running – a player's `/addplayer` for
+the bot – is rejected with "I only accept challenges, not invitations to join a battle – challenge me to a
+Random Battle."), in an allowed format (`--formats`, default `random`: any 1-vs-1 Random Battle format; unknown formats,
+4-player formats (Free-For-All, Multi) and best-of formats are rejected, even when `--formats` names one,
+and so are custom rules such as a ticked "Best-of"), while no other battle runs. Otherwise it clicks Reject
+and answers once per user and reason every 10 minutes (never with `--quiet`): "To play me, first send me
+the passphrase in a private message, then challenge me to a Random Battle.", "Too many messages that were
+not the passphrase – I'm ignoring your private messages for 15 minutes. After that, send me the passphrase
+on its own.", "I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me
+again in one of those.", "Please untick "Best-of" and any other extra rules – I only play single games with
+the standard rules. Challenge me again without them." or "I'm in a battle right now – challenge me again
+when it is over.". Users not in `--from` and wrong passphrases get no answer. These replies are fixed texts
+the harness types into the PM box, not model output; chat stays off for the model (unless `--allow-chat`).
+Every decision is logged on stderr. When two acceptable challenges are waiting, the first is accepted and
+the other is turned down as busy only once that battle has started; if the accept fails (the challenger
+cancelled it, say), the other one is next. A challenge whose Accept fails twice in a row while it is still
+shown is rejected with "Sorry – I could not accept that challenge. Please challenge me again to a Random
+Battle.", instead of being clicked again every second.
+
+**While a battle runs** the harness leaves the page to the agent: Showdown's own "Block Challenges" option
+(Options menu) is on, so the server itself turns new challenges down ("The user 'NAME' is not accepting
+challenges right now."), and it is switched off again right after. Another acceptable challenge that was
+already waiting when the battle started gets the "I'm in a battle right now" reply, and so does every
+challenge while a battle that was still not over after it was played keeps running. A PM sent during a
+battle (a passphrase too) is read and answered when the battle is over. When the opponent has not moved for 2 minutes
+while Claude's choice is in, the harness turns the battle timer on, so an opponent who left loses on time
+instead of keeping the bot in the battle. Claude plays one battle for at most `--max-game-minutes` (default
+60); the heuristic player then finishes it. If the connection drops during a battle, the harness reconnects
+and a fresh agent plays it to the end (up to 3 times per battle). A battle the bot is still a player in
+right after the client logged in (within 30 s: after a restart the server puts the name back into its
+battles) is played to the end first by a fresh agent, the same way; one still not over after that gets its
+timer turned on, and challenges are turned down as busy until it ends. Any other battle the name is a
+player in – one in a format that is not allowed, one that shows up later (another client of the name, or a
+player who seated the bot with `/addplayer`) – is never played and never forfeited: its timer is turned on
+and challenges are turned down as busy until it ends. So **do not use the bot's account in another client**
+(a browser, `shoggoth play` / `mcp`) while serve runs: Showdown joins every client of a name to its
+battles. Battle rooms the bot only watches (the agent may open one) are closed after every game and before
+challenges are allowed again, so that nobody can seat the bot in their battle.
 
 The challenge is read again right before Accept is clicked, and the click goes to the very Accept button
 whose challenge was checked: if it was withdrawn or replaced meanwhile, nothing is accepted. Showdown's
 accept takes whatever challenge the user has pending when it arrives (there is no accept that names the
 format), so the battle that starts is checked too: its format (from the room id), its custom rules (the
 "N custom rules" box the server adds when it starts) and best-of series. One that is not allowed is
-forfeited by the harness and closed, never played, with the "I only play …" reply. Serve challenges
+forfeited by the harness and closed, never played, with the "I only play …" reply. So is one whose opponent
+is not the challenger (an invitation swapped in after the check). Serve challenges
 nobody: a challenge draft left open in its client (which makes the client hold back that user's
 challenges) is dismissed, and a challenge it sent is cancelled.
 
@@ -297,22 +357,37 @@ challenges) is dismissed, and a challenge it sent is cancelled.
 accept or search for another one (refused by the tools and the page guard, Rematch included), and it plays
 no ladder, never forfeits and does not chat unless `--allow-chat`, with the cost cap `--max-cost-per-game`
 (default $5). If it stops before the battle is over (an error, the cost cap, a refusal …), the harness's heuristic
-player finishes it, as with `play` (never after Ctrl-C). Then it prints one line, leaves the room and waits
-again:
+player finishes it, as with `play` (never after Ctrl-C). Then it prints one line, leaves the room (unless
+the agent already closed it) and waits again:
 
 ```
 Game 2 vs SomeUser in gen9randombattle: SomeUser won (you lost) – ~$1.84, 63 API calls
 ```
 
-**The passphrase never reaches the model or the logs.** A correct one is cleared from the bot's PM window at
-once (the client's own `/clear`, which the client handles itself and never sends), and it is treated as a
-secret like the account password: redacted from tool output and the printed events, and screenshots are
-refused while it is on screen. The logs say "X sent the passphrase" / "X sent a PM that is not the
+When the Anthropic API refuses a request in a way every later game would hit as well (a bad or revoked
+`ANTHROPIC_API_KEY` (401), no permission (403), an unknown `--model` (404), or no credit left), the
+heuristic player still finishes that battle, the game line names the error ("Claude stopped (error:
+Anthropic API error 401: …); the harness's heuristic player finished it"), and serve stops with exit 1:
+"Stopping: the Anthropic API refuses every request (…): check ANTHROPIC_API_KEY, the account's credit and
+--model." It also stops after 3 games in a row in which Claude could not make a single API request (e.g.
+the API host cannot be reached). Otherwise every challenger would play the heuristic player instead of
+Claude.
+
+**The passphrase never reaches the model or the logs.** A PM window whose log shows it (a PM from anyone:
+locked-out users and users not in `--from` included; a `/me` line or a link too) is cleared as soon as the
+idle loop reads it (the client's own `/clear`, which the client handles itself and never sends); a failed
+clear is retried every second, and no battle is accepted or resumed while the passphrase is still shown. One sent during a battle stays
+in the PM window until that battle is over. It is treated as a secret like the account password: redacted
+from tool output and the printed events, and screenshots are refused while it is on screen. The logs say "X sent the passphrase" / "X sent a PM that is not the
 passphrase", never the text. PM text is untrusted data: the harness only compares it with the passphrase.
 
 While idle, the harness keeps the client healthy for hours: it reconnects after a lost connection, logs in
-again when the name was lost, reopens a crashed browser, closes PM windows nobody used for 10 minutes, and
-backs off on repeated errors (it gives up after 30 failures in a row). Laddering stays off, and the name is
+again when the name was lost, reopens a crashed browser or tab (a tab whose renderer crashed still looks
+open, but nothing works in it), closes stray popups (such as "The room … does not
+exist" after a server restart), PM windows nobody used for 10 minutes and battle rooms the server has
+expired, and backs off on repeated errors
+(a "Problem: …" line; "Back to normal: online as NAME." once it works again; it gives up after 30 failures
+in a row). Laddering stays off, and the name is
 identifiable as a bot: the official client's interaction telemetry is left untouched.
 
 | Option | Meaning |
@@ -320,33 +395,52 @@ identifiable as a bot: the official client's interaction telemetry is left untou
 | `--username NAME` | The name to play under (default `$PS_USERNAME`; required). Its password comes from `$PS_PASSWORD`, as for `play`. |
 | `--passphrase-env VAR` | Read the passphrase from `$VAR` instead of `$SHOGGOTH_PASSPHRASE`. |
 | `--from USER[,USER…]`, `--anyone`, `--auth-minutes N` | Who may play (see above). |
-| `--formats LIST` | Allowed formats: ids and/or `random` (default `random`). |
+| `--formats LIST` | Allowed formats: Random Battle format ids (they contain `random`) and/or `random` (default `random`: any 1-vs-1 Random Battle format). Other formats (serve's browser has no teams), 4-player and best-of formats are refused (exit 2). |
 | `--games N` | Stop after N battles (default: no limit). |
 | `--max-cost-per-game USD`, `--max-cost USD` | The agent's cost cap per battle (default 5); stop once all games together cost USD (the battle in progress is finished first). |
+| `--max-game-minutes N` | The longest Claude plays one battle (default 60); the heuristic player then finishes it. |
 | `--quiet` | Send no replies. |
 | `--model M`, `--effort E`, `--max-steps N`, `--no-browser-toolset`, `--show-thinking` | The agent, as for `play`. |
 | `--allow-chat` | Let the agent send short, friendly chat messages (off by default). |
 | `--headed`, `--slow-mo MS`, `--local [PORT]`, `--server-port PORT` | Browser and server, as for `play`. |
 | `--json`, `-v` | Print the summary of all games as JSON on stdout; more detail. |
 
-It stops on Ctrl-C or SIGTERM (a battle in progress is not forfeited: the abort reaches the agent and the
-browser closes), after `--games` battles, or once `--max-cost` is used up, and prints a summary of all
-games. Exit codes: `0` stopped (a signal, `--games` or `--max-cost`); `1` fatal error (the browser cannot be
-opened, the name cannot be logged in or kept online); `2` usage or configuration error (no API key, no
-passphrase / `--from` / `--anyone`, a passphrase for an unregistered name on the official server, bad options).
+It stops on Ctrl-C or SIGTERM, after `--games` battles, or once `--max-cost` is used up, and prints a summary
+of all games. Stopping during a battle does not forfeit it, but the browser closes, so the server counts
+the name as disconnected, and the battle is **normally lost on time**: the abort reaches the agent, the
+harness turns the battle's timer on and posts one fixed line in it ("Sorry – I'm being stopped and cannot
+finish this battle now. The battle timer is on: if I'm not back within a few minutes, you win on time.",
+none with `--quiet`), and the name loses once its disconnection time runs out (300 s in a challenge,
+counted only while it owes a choice). `serve` started again with the same name before that plays the
+battle to the end (the server puts the name back into it). If the timer cannot be turned on, the server
+forfeits the battle after an hour offline. The summary lists such a game as `interrupted` and names the
+room as left unfinished. To keep a battle, stop between battles (for example with `--games`). A challenge
+whose Accept is being clicked when the stop comes is not accepted; one accepted a moment before is
+reported as `interrupted` and handed over the same way.
+Exit codes: `0` stopped (a signal, `--games` or `--max-cost`); `1` fatal error (the browser cannot be
+opened, the name cannot be logged in or kept online, or the Anthropic API refuses every request); unless
+the client could not even be opened, the summary of the games so far (with `--json`: `stopReason`
+`"fatal"` and `error`) is still printed first, also when Ctrl-C comes while serve stops; `2` usage or
+configuration error (no API key, no passphrase / `--from` / `--anyone`, a passphrase for an unregistered
+name on the official server, bad options). Through `npm run`, a Ctrl-C makes npm itself exit 130 even
+though serve stopped cleanly: use `node dist/cli.js serve …` when the exit status matters. A second
+Ctrl-C quits at once (130), without the summary or the battle hand-off.
 
 **Running it in the background** with a log file, so it stays online after you log out (with `setsid` it
 gets no SIGHUP when the terminal closes; `nohup` would not help, since the CLI turns SIGHUP into a stop):
 
 ```bash
 npm run build
-setsid node dist/cli.js serve --username ShoggothBot >> serve.log 2>&1 < /dev/null &
-echo $! > serve.pid          # later: kill "$(cat serve.pid)"   (SIGTERM: a graceful stop)
+setsid sh -c 'echo $$ > serve.pid; exec node dist/cli.js serve --username ShoggothBot >> serve.log 2>&1 < /dev/null' &
+# later: kill "$(cat serve.pid)"   (SIGTERM: a graceful stop; exec keeps the PID)
 tail -f serve.log
 ```
 
-The environment variables must be set (exported, or in `.env` in that directory) in the shell you start it
-from. A `tmux` or `screen` session works as well.
+The process writes its own PID: `echo $! > serve.pid` would record the wrong one in an interactive shell
+(`setsid` forks when it is started as a job, and the PID `$!` names is gone at once). If `serve.pid` is
+lost, `pkill -TERM -f 'dist/cli.js serve'` stops it as well. The environment variables must be set
+(exported, or in `.env` in that directory) in the shell you start it from. A `tmux` or `screen` session
+works as well.
 
 ---
 

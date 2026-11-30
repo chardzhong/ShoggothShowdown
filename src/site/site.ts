@@ -139,6 +139,7 @@ export class ShowdownSite {
   /** Recent console output of the client (it logs protocol traffic as `<<`/`>>`). */
   readonly consoleLines: string[] = [];
   private closed = false;
+  private crashedFlag = false;
 
   private constructor(
     readonly browser: Browser,
@@ -179,6 +180,14 @@ export class ShowdownSite {
     return this.options.clientUrl;
   }
 
+  /**
+   * The tab's renderer crashed ("Aw, Snap", e.g. out of memory). The page, its context and the browser
+   * still look open, but every evaluate and goto fails until the site is opened again.
+   */
+  get crashed(): boolean {
+    return this.crashedFlag;
+  }
+
   /** URL a human can open to watch a room (only meaningful on the official server). */
   roomUrl(roomId: string): string {
     return roomUrl(this.options.clientUrl, roomId);
@@ -192,6 +201,10 @@ export class ShowdownSite {
       if (this.consoleLines.length > 500) this.consoleLines.splice(0, this.consoleLines.length - 500);
     });
     page.on('pageerror', (err) => this.logger.debug('page error:', err.message));
+    page.on('crash', () => {
+      this.crashedFlag = true;
+      this.logger.warn('the Pokémon Showdown tab crashed');
+    });
     if (options.blockAds) {
       await page.route(BLOCKED_REQUEST_PATTERN, (route) => route.abort());
     }

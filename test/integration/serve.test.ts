@@ -11,6 +11,18 @@
  * draft for them is open in the bot's client (FR-1: the draft is dismissed and the challenge answered),
  * and swap the challenge after serve checked it, so that the server starts the swapped one (FMT-2:
  * Challenge Cup and a best-of series are forfeited by the harness, never played).
+ *
+ * And the real loop around a battle: while it runs, Showdown itself turns other challenges down (F5),
+ * the timer is turned on when the opponent does not move (F6), Ctrl-C mid-battle turns it on and says so
+ * in the battle without forfeiting (F11), and serve started again with the same name plays that battle to
+ * the end first (F1).
+ *
+ * And what a player of another battle can do: the agent opened that battle to watch during a served game,
+ * and the harness leaves it before challenges are allowed again (G1: else /addplayer would seat the bot
+ * there at once); the player's /addplayer then reaches the bot as an invitation, which is rejected (G4).
+ *
+ * And the health check against a crashed tab (S1): its renderer crashes while serve is idle (the page
+ * still looks open), and the loop reopens the client and logs in again instead of failing until it gives up.
  */
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,9 +30,10 @@ import { battleEndSummary, main, type CliDeps } from '../../src/cli.js';
 import { toID } from '../../src/config.js';
 import { SiteData } from '../../src/data/site-data.js';
 import { playHeuristicBattle } from '../../src/llm/heuristic.js';
+import { browserGoneReason } from '../../src/llm/agent.js';
 import type { AgentRunResult } from '../../src/llm/tool-types.js';
-import { PASSPHRASE_ENV, createServeClient, runServe, type GameStart } from '../../src/serve.js';
-import { activeBattles } from '../../src/site/battle.js';
+import { PASSPHRASE_ENV, STOPPED_BATTLE_TEXT, createServeClient, runServe, type GameStart, type ServeConfig } from '../../src/serve.js';
+import { activeBattles, chooseMove, observeBattle, waitForTurn } from '../../src/site/battle.js';
 import { acceptChallenge, challenge, listChallenges, login, sendChat, waitForBattleStart } from '../../src/site/lobby.js';
 import type { ChallengeInfo } from '../../src/site/observe.js';
 import type { ShowdownSite } from '../../src/site/site.js';
@@ -144,7 +157,7 @@ describe('serve (local server)', { timeout: 420_000 }, () => {
       // 4. a non-random format (random teams, but not a Random Battle): rejected, with the reply
       await humanChallenges(human, 'gen9hackmonscup');
       const fmt = await until('the format reply', async () => (await botLines(human)).find((l) => /I only play/.test(l)));
-      assert.equal(fmt, 'I only play Random Battle formats – challenge me again in one of those.');
+      assert.equal(fmt, 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.');
       assert.match(log(), new RegExp(`Rejecting ${HUMAN}'s challenge \\(gen9hackmonscup\\): gen9hackmonscup is not an allowed format\\.`));
       await until('the hackmons challenge to be gone', async () => !((await listChallenges(human)) as ChallengeInfo[]).some((c) => toID(c.user) === BOT_ID && c.direction === 'outgoing' && c.state === 'sent'));
 
@@ -262,7 +275,9 @@ describe('serve (local server)', { timeout: 420_000 }, () => {
       assert.equal(games.length, 1, 'the swapped battles were never handed to the agent');
       assert.match(log(), /started battle-gen9challengecup1v1-\d+ \(gen9challengecup1v1\), which is not an allowed format/);
       const fmtReply = await until('the format reply', async () => (await botLines(human, BOT2_ID)).find((l) => /I only play/.test(l)));
-      assert.equal(fmtReply, 'I only play Random Battle formats – challenge me again in one of those.');
+      assert.equal(fmtReply, 'I only play 1-vs-1 Random Battle formats (not Free-For-All, Multi or Best-of) – challenge me again in one of those.');
+      // F3: the best-of swap (custom rules on an allowed format) got the "untick Best-of" reply
+      await until('the "untick Best-of" reply', async () => (await botLines(human, BOT2_ID)).some((l) => /^Please untick "Best-of"/.test(l)));
       assert.ok(!log().includes(PASS), 'the passphrase is never logged');
     } catch (e) {
       console.error(`--- serve log ---\n${log()}`);
@@ -271,5 +286,246 @@ describe('serve (local server)', { timeout: 420_000 }, () => {
       ac.abort();
       await served;
     }
+  });
+  it('F5, F6, F11, F1 in the real loop: challenges blocked during a battle, the timer for an idle opponent, Ctrl-C hands off, a restart plays it to the end', async () => {
+    const BOT3 = `Bot3${suffix}`;
+    const BOT3_ID = toID(BOT3);
+    const HUM3 = `Hum3${suffix}`;
+    const OTHER = `Oth3${suffix}`;
+    const cfg: ServeConfig = { username: BOT3, passphrase: PASS, anyone: false, authMinutes: 60, formats: ['random'], maxCostPerGameUsd: 1, quiet: false };
+    const logs: string[] = [];
+    const log = () => logs.join('\n');
+    const human = await openLocalPlayer(env);
+    const other = await openLocalPlayer(env);
+    await login(human, HUM3);
+    await login(other, OTHER);
+    const notAccepting = () => other.page.locator('.ps-popup').filter({ hasText: `The user '${BOT3}' is not accepting challenges right now.` });
+    let room = '';
+    // run 1: the bot moves, the human never does; Ctrl-C during the battle
+    const ac1 = new AbortController();
+    let online = false;
+    const client1 = createServeClient({ username: BOT3, openSite: () => env.open() });
+    const run1 = runServe(cfg, {
+      client: client1,
+      log: (t) => logs.push(t),
+      signal: ac1.signal,
+      onOnline: () => (online = true),
+      opponentIdleMs: 3000,
+      idleWatchPollMs: 1000,
+      playGame: async (g) => {
+        room = g.roomId;
+        const obs = await waitForTurn(g.site, g.roomId, { timeoutMs: 30_000 });
+        await chooseMove(g.site, g.roomId, obs.controls.moves.find((m) => !m.disabled)!.name);
+        // F6: our choice is in and the opponent does not move: the harness turns the battle timer on
+        await until('the battle timer to be on', async () => (await observeBattle(g.site, g.roomId, { maxLogLines: 1 })).timer.on, 30_000);
+        // F5: meanwhile Showdown itself turns another challenge down
+        await send(other, `/challenge ${BOT3_ID}, gen9randombattle`);
+        await notAccepting().first().waitFor({ timeout: 15_000 });
+        await other.page.keyboard.press('Escape');
+        // Ctrl-C
+        ac1.abort();
+        return { costUsd: 0, steps: 0, stopReason: 'aborted' };
+      },
+    });
+    try {
+      await until('the third bot to be online', async () => online, 90_000);
+      await sendChat(human, `pm-${BOT3_ID}`, PASS);
+      await until('the passphrase to be accepted', async () => log().includes(`${HUM3} sent the passphrase: they may play for 60 minutes.`));
+      await send(human, `/challenge ${BOT3_ID}, gen9randombattle`);
+      const r1 = await run1;
+      assert.match(log(), new RegExp(`${HUM3} has not moved in ${room} for 3 s: turning the battle timer on`));
+      // F11: never forfeited; the timer is on and one fixed line says so in the battle; the summary names the room
+      assert.equal(r1.games[0]?.leftUnfinished, true);
+      assert.match(log(), new RegExp(`${room} is left unfinished \\(never forfeited\\): its battle timer is on, so ${HUM3} wins on time unless serve is started again`));
+      const humanView = await observeBattle(human, room, { maxLogLines: 1 });
+      assert.equal(humanView.ended, null, 'not forfeited');
+      assert.equal(humanView.timer.on, true);
+      await until('the fixed line in the battle', async () => (await human.page.locator(`#room-${room} .battle-log`).innerText()).includes(STOPPED_BATTLE_TEXT), 15_000);
+
+      // run 2: serve started again with the same name – the server puts it back into the battle, which is played first
+      const ac2 = new AbortController();
+      const games: GameStart[] = [];
+      const client2 = createServeClient({ username: BOT3, openSite: () => env.open() });
+      const run2 = runServe(cfg, {
+        client: client2,
+        log: (t) => logs.push(t),
+        signal: ac2.signal,
+        playGame: async (g) => {
+          games.push(g);
+          await send(human, '/forfeit', g.roomId);
+          await until('the battle to end', async () => (await client2.battle(g.roomId)).ended);
+          return { result: `${BOT3} won (you won)`, costUsd: 0, steps: 0, stopReason: 'end_turn' };
+        },
+      });
+      try {
+        await until('the leftover battle to be played', async () => games.length === 1, 90_000);
+        assert.equal(games[0]!.roomId, room);
+        assert.equal(games[0]!.resumed, true);
+        assert.equal(toID(games[0]!.opponent), toID(HUM3));
+        assert.match(log(), new RegExp(`${room} vs ${HUM3} is still in progress \\(left over from an earlier run or game\\): playing it to the end before taking new challenges\\.`));
+        await until('the bot to leave the finished room', async () => !(await activeBattles(client2.site)).includes(room), 30_000);
+        // F5: once the battle is over, challenges reach the bot again (the server no longer turns them down)
+        const rejected = () => log().includes(`Rejecting ${OTHER}'s challenge (gen9randombattle): ${OTHER} has not sent the passphrase.`);
+        await until('a challenge to reach the bot again', async () => {
+          if (rejected()) return true;
+          await other.page.keyboard.press('Escape');
+          await send(other, `/challenge ${BOT3_ID}, gen9randombattle`);
+          await new Promise((r) => setTimeout(r, 2000));
+          return rejected();
+        }, 30_000);
+      } finally {
+        ac2.abort();
+        await run2;
+      }
+      assert.ok(!log().includes(PASS), 'the passphrase is never logged');
+    } catch (e) {
+      console.error(`--- serve log ---\n${log()}`);
+      throw e;
+    } finally {
+      ac1.abort();
+      await run1.catch(() => undefined);
+    }
+  });
+
+  it('G1, G4 in the real loop: a battle the agent opened to watch is left before challenges are allowed again; an invitation to join a battle is rejected', async () => {
+    const BOT5 = `Bot5${suffix}`;
+    const BOT5_ID = toID(BOT5);
+    const ALICE = `Ali5${suffix}`;
+    const TOM = `Tom5${suffix}`;
+    const ac = new AbortController();
+    const logs: string[] = [];
+    const log = () => logs.join('\n');
+    let online = false;
+    const alice = await openLocalPlayer(env);
+    const tom = await openLocalPlayer(env);
+    const players = [alice, tom];
+    try {
+      await login(alice, ALICE);
+      await login(tom, TOM);
+      // a battle of Alice's own, with someone who never sent the passphrase
+      const before = await activeBattles(alice);
+      await send(alice, `/challenge ${toID(TOM)}, gen9randombattle`);
+      await until('Tom to see the challenge', async () => ((await listChallenges(tom)) as ChallengeInfo[]).find((c) => c.state === 'received' && toID(c.user) === toID(ALICE)));
+      await send(tom, `/accept ${toID(ALICE)}`);
+      const theirs = await waitForBattleStart(alice, { ignore: before, timeoutMs: 60_000 });
+
+      const client = createServeClient({ username: BOT5, openSite: () => env.open() });
+      const games: GameStart[] = [];
+      const served = runServe(
+        { username: BOT5, passphrase: PASS, anyone: false, authMinutes: 60, formats: ['random'], maxCostPerGameUsd: 1, quiet: false },
+        {
+          client,
+          log: (t) => logs.push(t),
+          signal: ac.signal,
+          onOnline: () => (online = true),
+          playGame: async (g) => {
+            games.push(g);
+            // the agent opens Alice's other battle to watch (its navigate tool, a link in the chat …)
+            await send(g.site, `/join ${theirs}`);
+            await until('the bot to watch their battle', async () => {
+              if (!(await activeBattles(g.site)).includes(theirs)) return false;
+              const o = await observeBattle(g.site, theirs, { maxLogLines: 1 });
+              return !!o.you.player && !!o.opponent.player;
+            });
+            await send(alice, '/forfeit', g.roomId);
+            await until('the served battle to end', async () => (await client.battle(g.roomId)).ended);
+            return { result: `${BOT5} won (you won)`, costUsd: 0, steps: 0, stopReason: 'end_turn' };
+          },
+        },
+      );
+      try {
+        await until('the fifth bot to be online', async () => online, 90_000);
+        await sendChat(alice, `pm-${BOT5_ID}`, PASS);
+        await until('the passphrase to be accepted', async () => log().includes(`${ALICE} sent the passphrase: they may play for 60 minutes.`));
+        await send(alice, `/challenge ${BOT5_ID}, gen9randombattle`);
+        await until('game 1 to be played', async () => games.length === 1, 60_000);
+        // G1: the watched room is closed before challenges are allowed again (else /addplayer would seat the bot there at once)
+        await until('the bot to leave the battle it watched', async () => !(await activeBattles(client.site)).includes(theirs), 30_000);
+        await until('the leave to be logged', async () => log().includes(`Left ${theirs}, a battle the bot was only watching (a player could seat it there).`), 15_000);
+        // G4: Alice leaves her seat and puts the bot into it. The bot is not in the room, so the server sends an invitation
+        // ("You're invited to join a battle (with …)"), whose Accept would run /acceptbattle: rejected
+        await send(alice, '/leavebattle', theirs);
+        const rejected = `Rejecting ${ALICE}'s challenge (gen9randombattle): ${ALICE} sent an invitation to join an existing battle, not a challenge.`;
+        await until(
+          'the invitation to be rejected',
+          async () => {
+            if (log().includes(rejected)) return true;
+            await alice.page.keyboard.press('Escape');
+            // (one slot is Tom's: that one only errors; the bot may still be blocking challenges for a moment)
+            for (const slot of ['p1', 'p2']) await send(alice, `/addplayer ${BOT5}, ${slot}`, theirs);
+            await new Promise((r) => setTimeout(r, 2000));
+            return log().includes(rejected);
+          },
+          45_000,
+        );
+        const reply = await until('the invitation reply', async () => (await botLines(alice, BOT5_ID)).find((l) => /not invitations/.test(l)));
+        assert.equal(reply, 'I only accept challenges, not invitations to join a battle – challenge me to a Random Battle.');
+        await new Promise((r) => setTimeout(r, 3000));
+        assert.equal(games.length, 1, 'never handed a battle it was invited into');
+        assert.ok(!(await activeBattles(client.site)).includes(theirs), 'not seated in their battle');
+        assert.ok(!/was not started by this serve run/.test(log()), log());
+        assert.ok(!log().includes(PASS), 'the passphrase is never logged');
+      } finally {
+        ac.abort();
+        await served;
+      }
+    } catch (e) {
+      console.error(`--- serve log ---\n${log()}`);
+      throw e;
+    } finally {
+      ac.abort();
+      for (const p of players) await p.close().catch(() => {});
+    }
+  });
+
+  it('S1: a tab whose renderer crashed while idle is reopened (it still looks open, but nothing works in it)', async () => {
+    const BOT4 = `Bot4${suffix}`;
+    const ac = new AbortController();
+    const logs: string[] = [];
+    const log = () => logs.join('\n');
+    let online = false;
+    const sites: ShowdownSite[] = [];
+    const client = createServeClient({
+      username: BOT4,
+      openSite: async () => {
+        const site = await env.open();
+        sites.push(site);
+        return site;
+      },
+    });
+    const served = runServe(
+      { username: BOT4, passphrase: PASS, anyone: false, authMinutes: 60, formats: ['random'], maxCostPerGameUsd: 1, quiet: false },
+      {
+        client,
+        playGame: async () => ({ costUsd: 0, steps: 0, stopReason: 'end_turn' }),
+        log: (t) => logs.push(t),
+        signal: ac.signal,
+        onOnline: () => (online = true),
+        // a crash that is not noticed fails every round: it must not get anywhere near this
+        maxFailures: 4,
+      },
+    );
+    try {
+      await until('the fourth bot to be online', async () => online, 90_000);
+      const first = sites[0]!;
+      const crashed = first.page.waitForEvent('crash', { timeout: 15_000 });
+      await first.page.goto('chrome://crash').catch(() => {});
+      await crashed;
+      assert.equal(first.page.isClosed(), false, 'a crashed tab still looks open');
+      assert.equal(first.crashed, true);
+      assert.equal(browserGoneReason(first), 'the Pokémon Showdown tab crashed');
+      await until('the client to be reopened', async () => log().includes(`Back online as ${BOT4}.`), 90_000);
+      assert.match(log(), new RegExp(`The web client is gone \\(the Pokémon Showdown tab crashed\\); opening it again and logging in as ${BOT4}…`));
+      assert.equal(sites.length, 2, 'a fresh tab');
+      assert.equal(toID(await client.currentName()), toID(BOT4));
+      assert.ok(!/Problem: .*Target crashed/.test(log()), 'no failing rounds before the reopen');
+    } catch (e) {
+      console.error(`--- serve log ---\n${log()}`);
+      throw e;
+    } finally {
+      ac.abort();
+    }
+    const r = await served;
+    assert.equal(r.stopReason, 'signal');
   });
 });

@@ -37,6 +37,7 @@ import {
   gamesUnfinishedNudge,
   isKnownModel,
   normalizeModelId,
+  persistentApiError,
   pricingFor,
   redactInput,
   responseCost,
@@ -584,6 +585,33 @@ describe('stop reasons and limits', () => {
     assert.equal(res.stopReason, 'error');
     assert.match(res.error ?? '', /400/);
     assert.ok(events.some((e) => e.type === 'error'));
+  });
+
+  it('S3: the run carries the API error\'s status; persistentApiError tells the ones every later run would hit (key, permission, model, credit)', async () => {
+    const run = async (err: () => Error) => makeAgent(new FakeAnthropic(() => {
+      throw err();
+    })).agent.run('Go.');
+    const auth = await run(() => new Anthropic.AuthenticationError(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }, 'invalid x-api-key', new Headers()));
+    assert.equal(auth.stopReason, 'error');
+    assert.equal(auth.apiStatus, 401);
+    assert.equal(auth.steps, 0);
+    assert.match(auth.error ?? '', /^Anthropic API error 401: /);
+    assert.equal(persistentApiError(auth), true);
+    const model = await run(() => new Anthropic.NotFoundError(404, { type: 'error', error: { type: 'not_found_error', message: 'model: nope' } }, 'model: nope', new Headers()));
+    assert.equal(model.apiStatus, 404);
+    assert.equal(persistentApiError(model), true);
+    const credit = await run(() => new Anthropic.BadRequestError(400, { type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API.' } }, 'Your credit balance is too low to access the Anthropic API.', new Headers()));
+    assert.equal(persistentApiError(credit), true);
+    const bad = await run(() => new Anthropic.BadRequestError(400, { type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long' } }, 'prompt is too long', new Headers()));
+    assert.equal(bad.apiStatus, 400);
+    assert.equal(persistentApiError(bad), false, 'about this request only');
+    const busy = await run(() => new Anthropic.InternalServerError(529, { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, 'Overloaded', new Headers()));
+    assert.equal(persistentApiError(busy), false, 'overloaded: it passes');
+    const net = await run(() => new Error('getaddrinfo ENOTFOUND api.anthropic.com'));
+    assert.equal(net.apiStatus, undefined);
+    assert.match(net.error ?? '', /^Anthropic API request failed: /);
+    assert.equal(persistentApiError(net), false);
+    assert.equal(persistentApiError({ stopReason: 'max_cost', apiStatus: 401 }), false);
   });
 
   it('abort while waiting for the API', async () => {
@@ -1333,6 +1361,9 @@ describe('the browser is gone', () => {
     assert.equal(browserGoneReason({ browser: { isConnected: () => false } } as never), 'the browser was closed or crashed');
     assert.equal(browserGoneReason({ browser: ok, context: { isClosed: () => true } } as never), 'the browser context was closed');
     assert.equal(browserGoneReason({ browser: ok, context: ok, page: { isClosed: () => true } } as never), 'the Pokémon Showdown tab was closed');
+    // S1: a crashed renderer ("Aw, Snap"): the page, context and browser still look open
+    assert.equal(browserGoneReason({ browser: ok, context: ok, page: ok, crashed: true } as never), 'the Pokémon Showdown tab crashed');
+    assert.equal(browserGoneReason({ browser: ok, context: ok, page: ok, crashed: false } as never), undefined);
     const throwing = {
       isConnected: () => {
         throw new Error('weird');
@@ -1346,6 +1377,8 @@ describe('the browser is gone', () => {
     const b = await launchBrowser({ proxy: null });
     try {
       const cases = [
+        // S1: a renderer crash (the real one: chrome://crash) leaves the page, context and browser looking open
+        ['crash', 'the Pokémon Showdown tab crashed'],
         ['tab', 'the Pokémon Showdown tab was closed'],
         ['context', 'the browser context was closed'],
         ['browser', 'the browser was closed or crashed'],
@@ -1353,14 +1386,22 @@ describe('the browser is gone', () => {
       for (const [how, reason] of cases) {
         const ctx = await b.newContext();
         const pg = await ctx.newPage();
-        const s = { ...site, browser: b, context: ctx, page: pg } as unknown as ShowdownSite;
+        // like ShowdownSite: its page's 'crash' event sets `crashed`
+        const s = { ...site, browser: b, context: ctx, page: pg, crashed: false } as unknown as ShowdownSite & { crashed: boolean };
+        pg.on('crash', () => (s.crashed = true));
         const closeIt = defineTool({
           name: 'close_it',
           kind: 'showdown',
           description: `Closes the ${how}.`,
           schema: z.object({}),
           run: async () => {
-            if (how === 'tab') await pg.close();
+            if (how === 'crash') {
+              const crashed = pg.waitForEvent('crash', { timeout: 10_000 });
+              await pg.goto('chrome://crash').catch(() => {});
+              await crashed;
+              assert.equal(pg.isClosed(), false, 'a crashed page still looks open');
+              assert.equal(b.isConnected(), true);
+            } else if (how === 'tab') await pg.close();
             else if (how === 'context') await ctx.close();
             else await b.close();
             return { text: 'closed' };

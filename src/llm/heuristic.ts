@@ -48,6 +48,7 @@ import {
   inspect,
   observeBattle,
   parseFieldTooltip,
+  setTimer,
   waitForTurn,
   type ActivePokemonDetail,
   type FieldDetail,
@@ -1318,6 +1319,18 @@ export function harnessDescription(d: HeuristicDecision): string {
   return `${d.choice}${d.gimmick ? ` + ${d.gimmick}` : ''}${d.target ? ` → foe slot ${d.target}` : ''}`;
 }
 
+/** Turn the battle timer on if it is off and the battle still runs (we are a player); whether it was turned on. */
+async function turnTimerOnIfOff(site: ShowdownSite, roomId: string): Promise<boolean> {
+  try {
+    const obs = await observeBattle(site, roomId, { maxLogLines: 1 });
+    if (obs.ended || obs.timer.on || obs.controls.state === 'spectating') return false;
+    await setTimer(site, roomId, true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * How many late "[Invalid choice]"s per turn playHeuristicBattle answers by choosing again
  * (a rejected choice is not repeated for the same turn and Pokémon) before it gives up.
@@ -1333,14 +1346,20 @@ export const MAX_LATE_REJECTIONS_PER_TURN = 3;
  * after the choice was shown as made (server lag); by then it has clicked Cancel and the decision
  * controls are back, so the battle goes on: the next decision avoids the rejected option (at most
  * MAX_LATE_REJECTIONS_PER_TURN times per turn).
+ *
+ * When the opponent has not moved for a whole wait (`turnTimeoutMs`, default 3 minutes), the battle
+ * timer is turned on once (if it is off), so that an opponent who left loses on time; that wait does not
+ * count. After 5 more waits in a row without a turn, it gives up (throws).
  */
 export async function playHeuristicBattle(
   site: ShowdownSite,
   data: SiteData,
   roomId?: string,
-  opts: { signal?: AbortSignal; maxDecisions?: number; onDecision?: (text: string) => void } = {},
+  opts: { signal?: AbortSignal; maxDecisions?: number; onDecision?: (text: string) => void; turnTimeoutMs?: number } = {},
 ): Promise<BattleObservation> {
   const maxDecisions = opts.maxDecisions ?? 1000;
+  const turnTimeoutMs = opts.turnTimeoutMs ?? 180_000;
+  let timerAsked = false;
   let room = roomId;
   let cursor: number | undefined;
   let decisions = 0;
@@ -1357,9 +1376,19 @@ export async function playHeuristicBattle(
     }
     let obs: BattleObservation;
     try {
-      obs = await waitForTurn(site, room, { signal: opts.signal, logCursor: cursor, timeoutMs: 180_000 });
+      obs = await waitForTurn(site, room, { signal: opts.signal, logCursor: cursor, timeoutMs: turnTimeoutMs });
     } catch (err) {
-      if (err instanceof BattleActionError && /^Timed out after/.test(err.message) && ++timeouts < 5) continue;
+      if (err instanceof BattleActionError && /^Timed out after/.test(err.message)) {
+        // the opponent has not moved: with the timer on, one who left loses on time (asked once)
+        if (!timerAsked && room) {
+          timerAsked = true;
+          if (await turnTimerOnIfOff(site, room)) {
+            opts.onDecision?.('The opponent has not moved: turned the battle timer on.');
+            continue;
+          }
+        }
+        if (++timeouts < 5) continue;
+      }
       if (err instanceof BattleActionError && /^The server rejected your last choice/.test(err.message)) {
         const turn = last?.turn ?? -1;
         if (late.turn !== turn) late = { turn, count: 0 };

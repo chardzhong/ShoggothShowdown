@@ -101,8 +101,23 @@ export function opponentRefusal(policy: ToolPolicy, user: string, verb: string):
 // Formats
 // ---------------------------------------------------------------------------
 
-/** The allowedFormats token that stands for every random-battle format (format ids containing "random"). */
+/**
+ * The allowedFormats token that stands for every 1-vs-1, single-game random-battle format (format ids
+ * containing "random", see isOneVsOneRandomFormat).
+ */
 export const RANDOM_FORMATS_TOKEN = 'random';
+
+/**
+ * Format ids that are not one battle between two players: 4-player formats (Free-For-All, Multi: a
+ * challenge battle in one waits for more players to be added) and built-in best-of series ("…bo5": the
+ * series goes on after its first game). The "random" token leaves them out, and serve plays none of them.
+ */
+export const NOT_ONE_VS_ONE_FORMAT = /freeforall|multi|bo\d+$/;
+
+/** Whether a format id is a 1-vs-1, single-game random-battle format (contains "random", not NOT_ONE_VS_ONE_FORMAT). */
+export function isOneVsOneRandomFormat(id: string): boolean {
+  return id.includes('random') && !NOT_ONE_VS_ONE_FORMAT.test(id);
+}
 
 /** "gen9randombattle" / "[Gen 9] Random Battle" → its id, with the client's "gen9" default for an id without a generation. */
 function formatIds(format: string): string[] {
@@ -115,7 +130,8 @@ function formatIds(format: string): string[] {
  * Whether `format` (a format id or shown name, e.g. "gen9randombattle" or "[Gen 9] Random Battle") may be
  * played under the policy's allowedFormats: always without a restriction; with one, the format must be
  * named there (compared by toID; the client reads an id without a generation as gen 9) or be a
- * random-battle format (id containing "random") when the list has the token "random". A format with
+ * 1-vs-1, single-game random-battle format (id containing "random"; not Free-For-All, Multi or a built-in
+ * best-of "…boN", see isOneVsOneRandomFormat) when the list has the token "random". A format with
  * custom rules ("FORMAT@@@rules") and an empty or unreadable format are never allowed under a restriction.
  */
 export function formatAllowed(policy: Pick<ToolPolicy, 'allowedFormats'>, format: string | null | undefined): boolean {
@@ -128,14 +144,17 @@ export function formatAllowed(policy: Pick<ToolPolicy, 'allowedFormats'>, format
   return allowed.some((a) => {
     const t = toID(a);
     if (!t) return false;
-    if (t === RANDOM_FORMATS_TOKEN) return ids.some((id) => id.includes('random'));
+    if (t === RANDOM_FORMATS_TOKEN) return ids.some(isOneVsOneRandomFormat);
     return formatIds(t).some((x) => ids.includes(x));
   });
 }
 
-/** The allowed formats in words ("any Random Battle format (format ids containing \"random\", e.g. gen9randombattle)", "gen9ou"). */
+/** What the "random" token allows, in words. */
+export const RANDOM_FORMATS_WORDS = 'any 1-vs-1 Random Battle format (format ids containing "random", e.g. gen9randombattle; not Free-For-All, Multi or best-of "boN" formats)';
+
+/** The allowed formats in words (RANDOM_FORMATS_WORDS for "random", "gen9ou"). */
 export function describeAllowedFormats(allowed: readonly string[]): string {
-  const parts = allowed.map((a) => (toID(a) === RANDOM_FORMATS_TOKEN ? 'any Random Battle format (format ids containing "random", e.g. gen9randombattle)' : toID(a))).filter(Boolean);
+  const parts = allowed.map((a) => (toID(a) === RANDOM_FORMATS_TOKEN ? RANDOM_FORMATS_WORDS : toID(a))).filter(Boolean);
   return [...new Set(parts)].join(', ');
 }
 

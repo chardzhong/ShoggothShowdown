@@ -164,4 +164,6 @@ export interface AgentRunResult {
   totalCostUsd: number;
   battles: Array<{ roomId: string; url: string; result?: string }>;
   error?: string;
+  /** The HTTP status of the Anthropic API error the run stopped on (stopReason 'error'), when it had one. */
+  apiStatus?: number;
 }

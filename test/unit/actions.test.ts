@@ -572,7 +572,8 @@ describe('actions: in the browser', () => {
     let started = Date.now();
     await assert.rejects(reconnect(site, { timeoutMs: 20_000 }), (e: unknown) => {
       assert.ok(e instanceof SiteActionError);
-      assert.match(e.message, /^Clicked "Reconnect" \(the page reloaded\), but the client is still NOT connected to the game server after 20s\. It shows: "Couldn't connect to server! \[Retry\] \[Work offline\]"\. The server may be down/);
+      // F9: the time actually waited (the client gave up at once), not the 20 s timeout
+      assert.match(e.message, /^Clicked "Reconnect" \(the page reloaded\), but the client is still NOT connected to the game server \(it gave up after [0-7]s\)\. It shows: "Couldn't connect to server! \[Retry\] \[Work offline\]"\. The server may be down/);
       return true;
     });
     assert.ok(Date.now() - started < 8000, 'gives up at once when the client shows that it could not connect');
@@ -583,7 +584,7 @@ describe('actions: in the browser', () => {
     // no name ever comes (the socket never opens): bounded by timeoutMs
     loads = await serveClient([appStub({ disconnected: true }) + reconnectPopup(), appStub({ name: '' })]);
     started = Date.now();
-    await assert.rejects(reconnect(site, { timeoutMs: 3000 }), /the client is still NOT connected to the game server after 3s\. The server may be down/);
+    await assert.rejects(reconnect(site, { timeoutMs: 3000 }), /the client is still NOT connected to the game server after [3-8]s\. The server may be down/);
     assert.ok(Date.now() - started < 9000, `bounded by the timeout (${Date.now() - started} ms)`);
     // the page itself does not load (no network)
     loads = await serveClient([appStub({ name: 'Tester', named: true, disconnected: true }), null]);

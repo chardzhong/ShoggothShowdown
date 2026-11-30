@@ -272,6 +272,8 @@ describe('result and state helpers', () => {
     );
     assert.match(friendlyError(intercept, 'left_click'), /^left_click timed out after 5s: another element covers the target \(<div class="ps-overlay"><\/div> intercepts pointer events\)/);
     assert.equal(friendlyError(new Error('page.goto: Target page, context or browser has been closed')), 'The tab was closed while the action ran.');
+    assert.equal(friendlyError(new Error('page.evaluate: Target crashed')), 'The tab crashed; nothing works in it until it is opened again.');
+    assert.equal(friendlyError(new Error('page.goto: Page crashed')), 'The tab crashed; nothing works in it until it is opened again.');
     assert.equal(friendlyError(new BrowserToolError('custom')), 'custom');
   });
 });

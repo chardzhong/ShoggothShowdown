@@ -1158,6 +1158,17 @@ async function readState(page: Page, roomId: string, sinceLog?: number, opts: { 
 }
 
 /** Open battle room ids, most recent first. */
+/**
+ * Battle rooms the server has expired ("|expire|": it destroyed the room after a long time without
+ * activity). The client keeps such a room open, and closing it forfeits nothing.
+ */
+export async function expiredBattles(site: ShowdownSite): Promise<string[]> {
+  return site.page.evaluate(() => {
+    const rooms = (window as unknown as { app?: { rooms?: Record<string, { expired?: unknown } | undefined> } }).app?.rooms ?? {};
+    return Object.keys(rooms).filter((id) => id.startsWith('battle-') && !!rooms[id]?.expired);
+  });
+}
+
 export async function activeBattles(site: ShowdownSite): Promise<string[]> {
   const r = await evalInPage<{ ordered: string[] }>(site.page, { op: 'rooms' });
   return [...r.ordered].reverse();

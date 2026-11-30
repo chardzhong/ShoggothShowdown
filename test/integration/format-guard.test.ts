@@ -139,7 +139,7 @@ describe('the format rule against swapped challenges (local server)', { timeout:
       await acceptChallenge(bot, HUM);
       const r = await runTool(wait, ctx, { timeout_seconds: 30 });
       assert.equal(r.isError, true, `${fmt}: ${r.text}`);
-      assert.match(r.text, /is not in a format the operator allows \(any Random Battle format.*\): the challenge was changed after it was checked\. Do not play in that room; the harness forfeited it and closed the room\./, fmt);
+      assert.match(r.text, /is not in a format the operator allows \(any 1-vs-1 Random Battle format.*\): the challenge was changed after it was checked\. Do not play in that room; the harness forfeited it and closed the room\./, fmt);
       assert.equal(ctx.state.currentBattle, undefined, 'not made the current battle');
       await until(`the bot to have left the ${fmt} rooms`, async () => (await gameRooms(bot)).every((x) => before.includes(x)), 20_000);
     }

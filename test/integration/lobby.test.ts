@@ -13,20 +13,24 @@ import {
   cancelChallenge,
   cancelSearch,
   challenge,
+  clearPrivateMessages,
   closeRoom,
   focusRoom,
   listChallenges,
   listRooms,
   login,
   readChat,
+  readPrivateMessages,
   rejectChallenge,
   runCommand,
   searchBattle,
   selectFormat,
   sendChat,
+  setBlockChallenges,
   waitForBattleStart,
 } from '../../src/site/lobby.js';
-import { hover, navigate, reconnect, screenshot } from '../../src/site/actions.js';
+import { toID } from '../../src/config.js';
+import { dismissBlockingPopups, hover, navigate, reconnect, screenshot } from '../../src/site/actions.js';
 import { observeSite, renderSiteObservation, type ChallengeInfo } from '../../src/site/observe.js';
 import type { ShowdownSite } from '../../src/site/site.js';
 import { startLocalSiteEnv, type LocalSiteEnv } from '../helpers/local-site.js';
@@ -335,5 +339,96 @@ describe('lobby: two tabs on a local server', { timeout: 240_000 }, () => {
     // closing it by hand brings the reconnect popup up; reconnect() is the way back either way
     assert.match(await reconnect(a), /connected again as /);
     assert.equal((await observeSite(a)).connected, true);
+  });
+});
+
+describe('lobby: PM windows, Block Challenges and a stray popup at login (local server, autoconfirm)', { timeout: 240_000 }, () => {
+  let env: LocalSiteEnv;
+  let a: ShowdownSite;
+  let b: ShowdownSite;
+  const sfx = Date.now().toString(36).slice(-5);
+  const nameA = `PmA${sfx}`;
+  let nameB = `PmB${sfx}`;
+  const send = (s: ShowdownSite, cmd: string, room = '') =>
+    s.page.evaluate(([c, r]) => (window as unknown as { app: { send(c: string, r?: string): void } }).app.send(c, r || undefined), [cmd, room] as const);
+  /** The lines of b's PM window with a. */
+  const pmLog = () => b.page.locator(`.pm-window[data-userid="${toID(nameA)}"] .pm-log .inner`);
+  const notExistPopup = (s: ShowdownSite) => s.page.locator('.ps-popup').filter({ hasText: /The room "battle-gen9randombattle-9999\d+" does not exist/ });
+
+  before(async () => {
+    // users may PM each other, as registered accounts can
+    env = await startLocalSiteEnv({ autoconfirm: true });
+    a = await env.open();
+    b = await env.open();
+    await login(a, nameA);
+    await login(b, nameB);
+  });
+  after(async () => {
+    await env?.close();
+  });
+
+  it('F9: a "room does not exist" popup that shows up during a name change is closed, and the name change still succeeds', async () => {
+    // a room the client tries to (re)join answers with that popup while the rename is on its way (as after a reconnect)
+    await b.page.evaluate(() => {
+      const app = (window as unknown as { app: { send(c: string, r?: string): void } }).app;
+      const orig = app.send.bind(app);
+      app.send = (c: string, r?: string) => {
+        if (c.startsWith('/trn ')) {
+          orig('/join battle-gen9randombattle-999991');
+          setTimeout(() => orig(c, r), 1500);
+          return;
+        }
+        orig(c, r);
+      };
+    });
+    const renamed = `PmC${sfx}`;
+    assert.deepEqual(await login(b, renamed, undefined, { timeoutMs: 20_000 }), { name: renamed });
+    nameB = renamed;
+    assert.equal(await notExistPopup(b).count(), 0, 'the popup was closed');
+  });
+
+  it('F5: setBlockChallenges – the server itself turns challenges down while it is on, and accepts them again once it is off', async () => {
+    await setBlockChallenges(b, true);
+    await send(a, `/challenge ${toID(nameB)}, gen9randombattle`);
+    await a.page.locator('.ps-popup').filter({ hasText: `The user '${nameB}' is not accepting challenges right now.` }).first().waitFor({ timeout: 10_000 });
+    await a.page.keyboard.press('Escape');
+    assert.equal(((await listChallenges(b)) as ChallengeInfo[]).filter((c) => c.direction === 'incoming').length, 0);
+    await setBlockChallenges(b, true); // already on: nothing to do
+    await setBlockChallenges(b, false);
+    assert.equal(await b.page.locator('.ps-popup').count(), 0, 'the Options menu was closed');
+    await send(a, `/challenge ${toID(nameB)}, gen9randombattle`);
+    const list = (await eventually(() => listChallenges(b), (l) => l.some((c) => c.direction === 'incoming'))) as ChallengeInfo[];
+    assert.ok(list.some((c) => c.direction === 'incoming' && toID(c.user) === toID(nameA)), JSON.stringify(list));
+    await rejectChallenge(b, nameA);
+  });
+
+  it('F7, F8: clearPrivateMessages works with a popup open (closed first), and dismissBlockingPopups closes such a popup', async () => {
+    await sendChat(a, `pm-${toID(nameB)}`, 'a message to be cleared 1');
+    await eventually(() => readPrivateMessages(b), (m) => m.some((x) => /to be cleared 1/.test(x.text)));
+    await send(b, '/join battle-gen9randombattle-999992');
+    await notExistPopup(b).first().waitFor({ timeout: 10_000 });
+    await clearPrivateMessages(b, nameA);
+    assert.equal(await pmLog().evaluate((el) => el.children.length), 0, 'the log is empty');
+    // createServeClient's closePopups (every idle round) closes a popup like that one
+    await send(b, '/join battle-gen9randombattle-999993');
+    await notExistPopup(b).first().waitFor({ timeout: 10_000 });
+    await dismissBlockingPopups(b.page);
+    assert.equal(await notExistPopup(b).count(), 0);
+    // no PM window with that user at all: nothing to do
+    await clearPrivateMessages(b, `Nobody${sfx}`);
+  });
+
+  it('F7: clearPrivateMessages works while a battle tab is focused (the PM windows are hidden then)', async () => {
+    await challenge(a, nameB, 'gen9randombattle');
+    await eventually(() => listChallenges(b), (l) => l.some((c) => c.direction === 'incoming'));
+    await acceptChallenge(b, nameA);
+    const room = await waitForBattleStart(b, { timeoutMs: 30_000 });
+    await focusRoom(b, room);
+    assert.equal(await b.page.locator('[id="room-"]').isVisible(), false, 'the main menu is hidden');
+    await sendChat(a, `pm-${toID(nameB)}`, 'a message to be cleared 2');
+    const read = await eventually(() => readPrivateMessages(b), (m) => m.some((x) => /to be cleared 2/.test(x.text)));
+    assert.ok(read.some((x) => /to be cleared 2/.test(x.text)), 'read while the window is hidden');
+    await clearPrivateMessages(b, nameA);
+    assert.equal(await pmLog().evaluate((el) => el.children.length), 0, 'the log is empty');
   });
 });
